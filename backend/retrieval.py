@@ -22,6 +22,7 @@
 """
 import collections
 import contextvars
+import json
 import logging
 import os
 import re
@@ -34,6 +35,26 @@ from . import config, query_lex
 from .doc_utils import product_label as _product_label
 
 log = logging.getLogger("pdfrag.retrieval")
+
+
+def _ensure_timing_logger() -> None:
+    """确保计时日志真的会写出来。
+
+    uvicorn 以子进程启动,`run_backend.py` 的 basicConfig 只作用于守护父进程;
+    `pdfrag.retrieval` 在子进程里没有 handler、有效级别是 WARNING,`log.info`
+    会被静默丢弃 —— 实测预检时记录为 0 条。这里只在没有 handler 时补一个到
+    stderr(容器内重定向进 backend.log),并把级别降到 INFO,不覆盖已有配置。
+    """
+    if log.handlers:
+        return
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.addHandler(handler)
+    if log.level > logging.INFO or log.level == logging.NOTSET:
+        log.setLevel(logging.INFO)
+
+
+_ensure_timing_logger()
 
 # ---------- 算法常量(不对外暴露,改这里需重跑评测) ----------
 # 供子串召回投影的列:不要把 768 维向量列一起物化。
@@ -1085,6 +1106,31 @@ def _search(table, query: str, category: str | None = None, top_k: int = 5,
     return out
 
 
+def _timing_record(diag: dict, mode: str, rerank: bool, structured: bool) -> dict:
+    """供汇总工具消费的计时记录。
+
+    只保留阶段耗时、缓存与调用计数、模式开关;不含 query 文本、文件名、正文或服务地址。
+    键名保持稳定,`tools/timing_report.py` 依赖它们。
+    """
+    timings = diag.get("timings_ms") or {}
+    upstream = diag.get("upstream") or {}
+    return {
+        "total_ms": timings.get("total"),
+        "stages_ms": {key: value for key, value in timings.items() if key != "total"},
+        "cached": bool(diag.get("cached")),
+        "degraded": list(diag.get("degraded") or []),
+        "mode": mode,
+        "rerank": bool(rerank),
+        "structured": bool(structured),
+        "embedding_cache_hits": upstream.get("embedding_cache_hits", 0),
+        "embedding_cache_misses": upstream.get("embedding_cache_misses", 0),
+        "upstream": {name: {"calls": item.get("calls"), "attempts": item.get("attempts"),
+                            "retries": item.get("retries"), "elapsed_ms": item.get("elapsed_ms")}
+                     for name, item in upstream.items()
+                     if name in ("embeddings", "rerank")},
+    }
+
+
 def search(table, query: str, category: str | None = None, top_k: int = 5,
            mode: str = "mixed", rerank: bool = True, file: str | None = None,
            max_per_doc: int = 0, diagnostics: dict | None = None,
@@ -1108,6 +1154,11 @@ def search(table, query: str, category: str | None = None, top_k: int = 5,
             "embedding_cache_hits": metrics["embedding_cache_hits"],
             "embedding_cache_misses": metrics["embedding_cache_misses"],
         }
+        # 被动留存:检索真实发生时逐条记录,供事后汇总 p50/p95。
+        # 缓存命中的记录单独标记,汇总时可排除,避免把 0.3ms 当成热检索成本。
+        log.info("retrieval_timing %s", json.dumps(
+            _timing_record(diag, mode, rerank, structured),
+            ensure_ascii=False, separators=(",", ":")))
 
 
 def _structured_facts(chunks: list[dict], query: str) -> list[dict]:

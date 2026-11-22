@@ -80,6 +80,8 @@ OCR 失败保留可用原生文本并在 `warnings` 中给出 `OCR_FAILED`；错
 
 `timings_ms` 是本次请求的阶段耗时（毫秒），可能包含 `result_cache_lookup`、`fts`、`substring`、`vector`、`structured`、`candidate_finalize`、`rerank`、`result_render` 和 `total`；未执行的阶段不出现。命中结果缓存时只保留本次缓存查找与总耗时，不复用原请求的阶段耗时。`upstream` 只报告本次请求的嵌入/重排调用次数、尝试次数、重试次数和累计耗时，以及查询向量缓存命中/未命中计数；不包含查询文本、正文、密钥或服务地址。它是性能诊断，不是上游可用性探测，也不代表答案质量。
 
+每次检索还会在服务端写一行 `retrieval_timing {json}` 日志，字段与响应中的计时同源，另带 `mode/rerank/structured/cached/degraded`；不含查询文本、文件名或正文。可用 `tools/timing_report.py` 汇总 p50/p95，默认排除结果缓存命中。
+
 `status` 中 `source_files` 是源目录内 PDF/Markdown 数，`indexed_files` 是索引文件数；
 `unindexed_files` 和 `missing_source_files` 分别表示未索引文件与失效索引引用。按格式计数、
 最多五个示例帮助定位，不返回整份差异清单。`source_status` 表示本次目录扫描是否完成；
