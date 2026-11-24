@@ -101,6 +101,95 @@ def _pick_model(parts: list[str]) -> str:
     return ""
 
 
+# ---------- 型号补救(仅当上面取不到时) ----------
+# 新批次手册的命名与旧约定不同,实测三类形态会漏提取:
+#   XTX_SPI_NOR_XT25BF128F-W_Rev 1.1.pdf   型号在第 4 段,且后缀带空格版本
+#   DS_HC32F334系列数据手册_Rev1.10.pdf     型号与中文文档词粘连
+#   Tastek LTE-EC71X OpenCPU ... .pdf       型号前有厂商词,中间是空格
+# 这些只在原逻辑返回空时尝试,已提取到的值一律不动,避免改变既有去重与检索行为。
+
+# 纯版本/修订形态,不是料号
+_REV_SUFFIX_RE = re.compile(r"[-_ ]?[Rr]ev\.?\s*[0-9A-Za-z.]+$")
+# 料号核心:字母+数字混合,允许 - + . / 等后缀
+_PART_CORE_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Za-z]{1,8}[0-9]{2,}[A-Za-z0-9\-+./]*|[0-9]{2,}[A-Za-z]{2,}[A-Za-z0-9\-+./]*)")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+# 粘在料号尾部的文档词,需循环剥离(可能出现 "HC32F334系列数据手册" 叠加)
+_TAIL_DOC_WORDS = ("系列", "数据手册", "规格书", "手册", "指南", "说明书", "应用指导",
+                   "开发指导", "用户手册", "参考手册")
+# 明确的通用术语/接口/文档词,整段等于其中之一时不算料号
+_NOT_PART_WORDS = {
+    "AT", "USB", "SPI", "NOR", "NAND", "MCU", "SOC", "IC", "PDF", "MD", "CN", "EN",
+    "OTA", "LTE", "BLE", "MESH", "I2C", "UART", "GPIO", "PWM", "ADC", "RTC", "SIM",
+    "SMS", "FS", "NV", "NW", "LBS", "MQTT", "HTTP", "HTTPS", "TCP", "FTP", "SSL",
+    "FOTA", "DFOTA", "SOTA", "PMU", "LWM2M", "GNSS", "FILE", "IPV6", "AEP", "VSIM",
+    "APP", "README", "MLCC", "PCB", "PD", "OC", "DS", "REV", "V", "PROTO", "EMCP",
+}
+
+
+def _strip_tail_words(token: str) -> str:
+    """剥掉料号尾部粘连的中文文档词与 Rev 后缀,循环到稳定。"""
+    token = _REV_SUFFIX_RE.sub("", token)
+    changed = True
+    while changed:
+        changed = False
+        for word in _TAIL_DOC_WORDS:
+            if token.endswith(word) and len(token) > len(word):
+                token = token[: -len(word)]
+                changed = True
+    return token
+
+
+def _is_fallback_part(token: str) -> bool:
+    """补救路径的料号判定,比 _is_part_like 更严:通用术语一律排除。"""
+    t = _strip_tail_words(token.strip()).strip()
+    if not t or not t.isascii() or t.isdigit():
+        return False
+    if _VER_LIKE_RE.match(t) or t.upper() in _NOT_PART_WORDS:
+        return False
+    if not (re.search(r"[A-Za-z]", t) and re.search(r"\d", t)):
+        return False
+    return not re.fullmatch(r"[Rr]ev[0-9A-Za-z.]*|[Vv][0-9.]*", t)
+
+
+def _fallback_tokens(stem: str) -> list[str]:
+    """括号内内容单独作候选,其余按下划线/空格切分。"""
+    tokens = list(re.findall(r"[（(]([^）)]*)[）)]", stem))
+    bare = re.sub(r"[（(][^）)]*[）)]", " ", stem)
+    tokens.extend(t for t in re.split(r"[_\s]+", bare) if t)
+    return tokens
+
+
+def fallback_model(rel: str) -> str:
+    """原逻辑取不到型号时的补救提取;仍然取不到就返回空串。
+
+    顺序:分段直接命中 → 中文粘连段里抠料号核心 → 目录名兜底。
+    目录兜底只取形如 `ML307R`、`Tastek-E27-R产品资料` 这类含料号的目录,
+    纯中文目录(如「厚膜贴片电阻」)不会凭空造出型号。
+    """
+    stem = os.path.splitext(os.path.basename(rel))[0]
+    for token in _fallback_tokens(stem):
+        cand = _strip_tail_words(token).strip()
+        if _is_fallback_part(cand):
+            return cand
+    for token in _fallback_tokens(stem):
+        for match in _PART_CORE_RE.finditer(token):
+            cand = _strip_tail_words(match.group(1).rstrip("-+./"))
+            if _is_fallback_part(cand):
+                return cand
+    for parent in reversed(rel.split("/")[:-1]):
+        cleaned = re.sub(r"[-_]?(产品资料|资料|文档|docs?)$", "", parent, flags=re.I)
+        if _CJK_RE.search(cleaned):
+            for match in _PART_CORE_RE.finditer(cleaned):
+                cand = _strip_tail_words(match.group(1).rstrip("-+./"))
+                if _is_fallback_part(cand):
+                    return cand
+            continue
+        if _is_fallback_part(cleaned):
+            return cleaned
+    return ""
+
+
 def parse_meta(rel: str, category_dir: str) -> dict:
     stem = os.path.splitext(os.path.basename(rel))[0]
     parts = stem.split("_")
@@ -115,6 +204,9 @@ def parse_meta(rel: str, category_dir: str) -> dict:
     # 型号疑似文档类型词 → 清空,避免去重时被错误型号干扰
     if model and any(w in model for w in DOC_TYPE_WORDS):
         model = ""
+    # 仍取不到时按新批次命名形态补救;已取到的值不参与,保持既有行为
+    if not model:
+        model = fallback_model(rel)
     category = category_dir or (parts[1] if c_id and len(parts) > 1 else "")
     return {"c_id": c_id, "category": category, "model_no": model,
             "version": parse_version(stem)}
