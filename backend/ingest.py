@@ -76,7 +76,11 @@ def _is_part_like(s: str) -> bool:
     料号的共同特征:纯 ASCII、同时含字母与数字、且不是版本号。
     单看"含数字"会把 V1.0 / V6.1.4 这类版本段误当型号(实测踩过);
     不限 ASCII 则会把中文描述段(如 "4G系列")当型号。
+
+    先 strip:实测 `..._V1.1 .pdf` 的分段是 `"V1.1 "`(带尾空格),而
+    `_VER_LIKE_RE` 的 `$` 不匹配尾随空格,版本号因此被当成型号写进索引。
     """
+    s = s.strip()
     if not s or not s.isascii():
         return False
     if not (re.search(r"[A-Za-z]", s) and re.search(r"\d", s)):
@@ -140,6 +144,61 @@ def _strip_tail_words(token: str) -> str:
     return token
 
 
+# ---------- 型号清洗(整段被误当型号时) ----------
+# 文件名不含下划线时 stem 只有一整段,旧逻辑会把它整体当作型号,实测产生:
+#   DS-00526-GD25Q256E-Rev1.3   文档编号+型号+修订粘在一起
+#   Renergy-RN8209D             厂商名粘在型号前
+#   LTE-CAT1-Module-Docs-README 纯文档元信息
+# 清洗只处理这几类可判定的形态,判定不了就原样返回,不猜。
+
+# 文档编号前缀:DS-00526- / AN-0005-。编号必须是纯数字段,
+# 否则 pm8916- 会被误当成 "PM" 前缀(实测踩过)。
+_DOC_ID_PREFIX_RE = re.compile(r"^(?:DS|AN|PB|TN|UG|RM|PM|AP)[-_]\d{3,}[-_]", re.I)
+# 明确的文档修订标记;不匹配 V6 / V27 这类料号内部版本
+_DOC_REV_TAIL_RE = re.compile(r"[-_ ]Rev\.?\s*\d+([.\-_]\d+)*$", re.I)
+# 已知厂商名(只在段首剥离一层)
+_VENDOR_WORDS = {
+    "renergy", "invensense", "ilitek", "realtek", "bosch", "sensirion",
+    "richtek", "quectel", "simcom", "fibocom", "lierda", "tastek", "wch",
+    "espressif", "xtx", "gigadevice", "winbond", "micron", "issi", "esmt",
+    "samsung", "murata", "kemet", "tdk", "yageo", "panasonic", "vishay",
+}
+# 纯元信息词;整段只由这些构成时判为空
+_META_WORDS = {"readme", "docs", "master", "main", "index", "changelog", "license"}
+# 目录说明类文件名,永不提取型号
+_META_STEMS = {"readme", "index", "license", "changelog", "contents", "toc"}
+_PART_SHAPE_RE = re.compile(
+    r"^[A-Za-z]{1,8}[0-9]{2,}[A-Za-z0-9\-+./,]*$"          # ABC123 / ABC123-XY
+    r"|^[0-9]{2,}[A-Za-z]{2,}[A-Za-z0-9\-+./,]*$"          # 123ABC
+    r"|^[A-Za-z]{2,}-[0-9]{2,}[A-Za-z0-9\-+./,]*$")        # ICM-20948
+
+
+def clean_model(raw: str) -> str:
+    """清洗整段误提取的型号;无法可靠判定时原样返回。"""
+    if not raw:
+        return ""
+    s = raw.strip()
+    if not s:
+        return ""
+
+    segments = [t for t in re.split(r"[-_\s]+", s) if t]
+    if segments and all(t.lower() in _META_WORDS for t in segments):
+        return ""
+    if segments and any(t.lower() in _META_WORDS for t in segments) and not any(
+            _PART_SHAPE_RE.match(t) for t in segments if t.lower() not in _META_WORDS):
+        return ""
+
+    stripped = _DOC_ID_PREFIX_RE.sub("", s)
+    parts = stripped.split("-")
+    if len(parts) > 1 and parts[0].lower() in _VENDOR_WORDS:
+        parts.pop(0)
+    stripped = _DOC_REV_TAIL_RE.sub("", "-".join(parts)).strip()
+
+    if stripped and stripped != s and _PART_SHAPE_RE.match(stripped):
+        return stripped
+    return s
+
+
 def _is_fallback_part(token: str) -> bool:
     """补救路径的料号判定,比 _is_part_like 更严:通用术语一律排除。"""
     t = _strip_tail_words(token.strip()).strip()
@@ -168,6 +227,10 @@ def fallback_model(rel: str) -> str:
     纯中文目录(如「厚膜贴片电阻」)不会凭空造出型号。
     """
     stem = os.path.splitext(os.path.basename(rel))[0]
+    # 目录说明类文件不提取型号:实测 `乐鑫ESP32/README.md` 会从目录名推断出
+    # `ESP32`(系列名),而同目录其它文件都是具体型号(esp32-c3 等)。
+    if stem.lower() in _META_STEMS:
+        return ""
     for token in _fallback_tokens(stem):
         cand = _strip_tail_words(token).strip()
         if _is_fallback_part(cand):
@@ -207,6 +270,10 @@ def parse_meta(rel: str, category_dir: str) -> dict:
     # 仍取不到时按新批次命名形态补救;已取到的值不参与,保持既有行为
     if not model:
         model = fallback_model(rel)
+    else:
+        # 取到了但可能是"整段"误提取(文件名无下划线时 stem 是一整段),
+        # 只做可判定的清洗;判不了就保留原值。
+        model = clean_model(model)
     category = category_dir or (parts[1] if c_id and len(parts) > 1 else "")
     return {"c_id": c_id, "category": category, "model_no": model,
             "version": parse_version(stem)}

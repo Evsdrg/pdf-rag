@@ -5,7 +5,7 @@
 """
 import unittest
 
-from backend.ingest import fallback_model, parse_meta
+from backend.ingest import clean_model, fallback_model, parse_meta
 
 
 def model(rel: str) -> str:
@@ -33,7 +33,8 @@ class ExistingBehaviourTest(unittest.TestCase):
         self.assertEqual(model("MLCC_电容_规格书_三星.pdf"), "")
 
     def test_revision_is_not_a_model(self):
-        self.assertEqual(parse_meta("XPT2046-Rev2.pdf", "")["model_no"], "XPT2046-Rev2")
+        # 文档修订标记应剥离,得到料号本身
+        self.assertEqual(parse_meta("XPT2046-Rev2.pdf", "")["model_no"], "XPT2046")
         self.assertEqual(parse_meta("no_model_V6.1.4.pdf", "")["model_no"], "")
 
 
@@ -75,6 +76,49 @@ class FallbackTest(unittest.TestCase):
         for rel in ("USB接口说明.pdf", "SPI_时序_Rev1.0.pdf", "README.md",
                     "I2C接口使用指南.PDF", "WCH触摸应用指南.pdf"):
             self.assertEqual(fallback_model(rel), "", rel)
+
+
+class CleanModelTest(unittest.TestCase):
+    """文件名不含下划线时 stem 是一整段,旧逻辑会把整段当型号。"""
+
+    def test_doc_id_and_revision_prefix_are_stripped(self):
+        self.assertEqual(model("DS-00526-GD25Q256E-Rev1.3.pdf"), "GD25Q256E")
+        self.assertEqual(model("DS-00658-GD25B256E-Rev1.1.pdf"), "GD25B256E")
+
+    def test_vendor_prefix_is_stripped(self):
+        self.assertEqual(model("Renergy-RN8209D.pdf"), "RN8209D")
+        self.assertEqual(model("InvenSense-ICM-20948.pdf"), "ICM-20948")
+        self.assertEqual(model("ILITEK-ILI9341.pdf"), "ILI9341")
+
+    def test_metadata_only_name_becomes_empty(self):
+        self.assertEqual(model("LTE-CAT1-Module-Docs-README.md"), "")
+
+    def test_readme_never_borrows_directory_model(self):
+        # 同目录其它文件是具体型号,但 README 是目录说明
+        self.assertEqual(model("09_MCU与SoC/乐鑫ESP32/README.md"), "")
+        self.assertEqual(model("09_MCU与SoC/乐鑫ESP32/数据手册/esp32-c3_datasheet_cn.pdf"),
+                         "esp32-c3")
+
+    def test_part_number_internal_version_survives(self):
+        # V6 / V27 / v003 是料号的一部分,不是文档修订
+        self.assertEqual(model("WS2812B-MINI-V6.pdf"), "WS2812B-MINI-V6")
+        self.assertEqual(model("HPM67006400UMV27.pdf"), "HPM67006400UMV27")
+        self.assertEqual(model("ch32v003_datasheet_cn.pdf"), "ch32v003")
+
+    def test_repeated_segment_is_not_collapsed(self):
+        self.assertEqual(model("pm8916-pm8916-1_device_spec.pdf"), "pm8916-pm8916-1")
+
+    def test_clean_model_is_noop_when_unsure(self):
+        for raw in ("BH1750FVI-TR", "MP2331H", "ICM-42605-HXY", "RTL8125BG-CG-Realtek"):
+            self.assertEqual(clean_model(raw), raw, raw)
+
+
+class VersionSegmentTest(unittest.TestCase):
+    def test_version_with_trailing_space_is_not_a_model(self):
+        # 实测生产数据:文件名 `..._V1.1 .pdf` 的分段是 "V1.1 "(带尾空格),
+        # `$` 不匹配尾随空格,版本号曾被当成型号写进索引。
+        self.assertEqual(model("Tastek LTE-EC71X OpenCPU FTP 开发指导_V1.1 .pdf"), "LTE-EC71X")
+        self.assertEqual(model("Tastek LTE-EC71X OpenCPU API文档_Rev1.7 .pdf"), "LTE-EC71X")
 
 
 if __name__ == "__main__":
