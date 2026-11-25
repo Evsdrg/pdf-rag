@@ -88,3 +88,17 @@ uv run python tools/reingest_files.py --list affected_files.txt
 命名约定：`<厂商>_<型号>_<类别>_<描述>_<版本>`，参考立创的
 `C126672_姿态传感器-陀螺仪_LSM6DSLTR_规格书.pdf`。版本号原样保留（`RevM`、`V1.0`、
 `V1-0-1`），只去空格；厂商名一律保留。只改有明确问题的名字，已清晰的纯料号不动。
+
+## 纯图像 PDF 的补录
+
+没有文本层的扫描件会被提取流程判为「无文本」跳过，索引里没有它的行，状态里表现为
+`FILES_SKIPPED`。这类文件要先由 OCR 服务拿到逐页文本，再单独写入：
+
+```bash
+uv run python tools/ingest_ocr_text.py --file "07_接口与逻辑/xxx.pdf" \
+    --pages ocr_pages.json --md5-file ocr_md5.txt --dry-run
+# 核对页数与型号无误后去掉 --dry-run
+```
+
+只覆盖这一个文件的行（按 `file` 先删后插），不影响其它文件。OCR 调用本身不在本脚本内
+——它不主动访问上游，输入必须是你已经拿到的识别结果。
