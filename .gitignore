@@ -25,6 +25,9 @@ ingest.lock
 # 运行时配置覆盖值(每台机器各不同,默认值在 backend/config.py 里)
 data/settings.json
 
+# 实体索引磁盘快照(backend/entity.py 按表版本自动生成/复用,可重建)
+data/entity_index.pkl
+
 # 解析后数据的导出(由 tools/export_parsed.py 生成,可随时重导)
 parsed/
 
