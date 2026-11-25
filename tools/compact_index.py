@@ -11,6 +11,10 @@
     uv run python tools/compact_index.py --dry-run    # 只看现状,不动
     uv run python tools/compact_index.py --keep-hours 24
 
+**主表与当前向量分区都要整理。** 实测膨胀几乎全在向量分区:某次主表
+106 MB、向量分区 1.6 GB(真实向量约 106 MB)。只优化 `chunks` 会看起来
+"整理过了"却几乎不释放空间,所以这里同时处理当前模型的分区表。
+
 注意:清理会有极短窗口内旧版本不可读,但服务侧按版本号校验句柄
 (见 backend/main.py 与 server.py 的 _TABLE_VERSION),会自动重开最新版本;
 清理完仍建议重启后端,让它在最新版本上重新持有句柄。
@@ -28,55 +32,85 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import lancedb                                          # noqa: E402
-from backend import config                              # noqa: E402
+from backend import config, vecstore                    # noqa: E402
 
 TABLE = "chunks"
 
 
+def target_tables(db) -> list[str]:
+    """要整理的物理表:主表 + 当前模型分区(存在才处理)。"""
+    names = [TABLE, vecstore.partition_table_name(vecstore.current_slug())]
+    existing = set(vecstore.table_names(db))
+    return [n for n in names if n in existing]
+
+
 def stats(path: pathlib.Path) -> tuple[int, int, float]:
-    """返回 (文件数, 目录 MB, 版本号)。"""
+    """返回 (文件数, 目录 MB, 主表版本号)。目录体积是整库共享的,不是单表。"""
     files = [p for p in path.rglob("*") if p.is_file()]
     mb = sum(p.stat().st_size for p in files) / 1048576
     t = lancedb.connect(str(path)).open_table(TABLE)
     return len(files), mb, t.version
 
 
+def snapshot(db) -> dict:
+    """每个目标表的行数/版本/索引,用于整理后校验数据未被改动。"""
+    out = {}
+    for name in target_tables(db):
+        table = db.open_table(name)
+        out[name] = {
+            "rows": table.count_rows(),
+            "version": table.version,
+            "indices": [i.name for i in table.list_indices()],
+        }
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="合并索引碎片并清理历史版本")
     ap.add_argument("--dry-run", action="store_true", help="只报告现状,不做修改")
     ap.add_argument("--keep-hours", type=float, default=1.0,
-                    help="保留最近多少小时内的版本(默认 1)")
+                    help="保留最近多少小时内的版本(默认 1;0 = 彻底清理)")
     args = ap.parse_args()
 
     path = pathlib.Path(config.DB_PATH)
-    tbl = lancedb.connect(str(path)).open_table(TABLE)
-    rows_before = tbl.count_rows()
+    db = lancedb.connect(str(path))
+    before = snapshot(db)
     f0, mb0, v0 = stats(path)
-    n_idx = [i.name for i in tbl.list_indices()]
-    print(f"  现状: {rows_before} 块, {v0} 个版本, {f0} 个文件, {mb0:.0f} MB, "
-          f"索引 {n_idx}")
+    print(f"  现状: {f0} 个文件, {mb0:.0f} MB, 主表版本 {v0}")
+    for name, info in before.items():
+        print(f"    {name}: {info['rows']} 行, 版本 {info['version']}, "
+              f"索引 {info['indices']}")
     if args.dry_run:
         print("  (--dry-run,未做修改)")
         return
 
     t0 = time.time()
-    print(f"  合并碎片并清理 {args.keep_hours}h 前的旧版本 ...", end=" ", flush=True)
-    tbl.optimize(cleanup_older_than=timedelta(hours=args.keep_hours))
-    print(f"{time.time() - t0:.0f}s")
+    print(f"  合并碎片并清理 {args.keep_hours}h 前的旧版本 ...", flush=True)
+    for name in before:
+        table = db.open_table(name)
+        print(f"    优化 {name} ...", end=" ", flush=True)
+        started = time.time()
+        table.optimize(cleanup_older_than=timedelta(hours=args.keep_hours))
+        print(f"{time.time() - started:.0f}s", flush=True)
 
-    tbl = lancedb.connect(str(path)).open_table(TABLE)
-    rows_after = tbl.count_rows()
+    after = snapshot(lancedb.connect(str(path)))
     f1, mb1, v1 = stats(path)
-    n_idx1 = [i.name for i in tbl.list_indices()]
-    print(f"\n  结果: {rows_after} 块, {v1} 个版本, {f1} 个文件, {mb1:.0f} MB "
-          f"({mb1 - mb0:+.0f} MB), 索引 {n_idx1}")
-    if rows_after != rows_before:
-        raise SystemExit(f"!! 行数变了({rows_before} -> {rows_after}),"
-                         "数据被动过,请从备份恢复")
-    if not n_idx1:
-        raise SystemExit("!! FTS 索引丢失,需重建:"
-                         " table.create_fts_index('text', replace=True)")
-    print("  行数与全文索引均完好 ✓(清理完建议重启后端)")
+    print(f"\n  结果: {f1} 个文件, {mb1:.0f} MB ({mb1 - mb0:+.0f} MB), "
+          f"主表版本 {v1}")
+    problems = []
+    for name, info in after.items():
+        print(f"    {name}: {info['rows']} 行, 版本 {info['version']}, "
+              f"索引 {info['indices']}")
+        old = before.get(name)
+        if old and info["rows"] != old["rows"]:
+            problems.append(f"{name} 行数变了({old['rows']} -> {info['rows']})")
+        if not info["indices"]:
+            problems.append(f"{name} 索引丢失")
+    if problems:
+        for item in problems:
+            print(f"!! {item}")
+        raise SystemExit("!! 数据被动过,请从备份恢复")
+    print("  行数与索引均完好 ✓(清理完建议重启后端)")
 
 
 if __name__ == "__main__":

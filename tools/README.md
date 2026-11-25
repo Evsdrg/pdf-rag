@@ -65,3 +65,26 @@ work=$(mktemp -d)
 与增量/重建索引属于写入维护，不是测试收尾动作。数据包导入/导出和交付构建也应先查看
 [运维手册](../docs/OPERATIONS.md)、[向量分区](../docs/VECTOR-PARTITION.md)及各脚本参数。
 保留唯一备份、手册、运行数据和冻结实验产物，不执行通配清理。
+
+`compact_index.py` 同时整理主表与当前向量分区（膨胀几乎都在分区里）。
+
+## 手册命名与定向重提取
+
+手册库的命名会直接影响型号提取：`parse_meta()` 以文件名为主路径，过于不规范的名字
+只能靠重命名解决，无限制扩正则会让提取变慢且更难维护。
+
+```bash
+# 1) 生成方案（只输出 TSV，不改文件）；先看清单再决定
+uv run python tools/rename_manuals.py --root /path/to/芯片手册
+# 2) 演练：校验源齐全/目标不冲突，产出 manifest 与 rollback.sh
+uv run python tools/apply_rename.py --root /path/to/芯片手册 \
+    --plan /path/to/rename_plan.tsv --backup /path/to/_backup/rename-YYYYMMDD
+# 3) 确认后真正改名
+uv run python tools/apply_rename.py ... --execute
+# 4) 按清单定向重提取（不要用 shell 展开路径，含空格会退化成全量重建）
+uv run python tools/reingest_files.py --list affected_files.txt
+```
+
+命名约定：`<厂商>_<型号>_<类别>_<描述>_<版本>`，参考立创的
+`C126672_姿态传感器-陀螺仪_LSM6DSLTR_规格书.pdf`。版本号原样保留（`RevM`、`V1.0`、
+`V1-0-1`），只去空格；厂商名一律保留。只改有明确问题的名字，已清晰的纯料号不动。
