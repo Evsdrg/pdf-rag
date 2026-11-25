@@ -151,11 +151,22 @@ def _strip_tail_words(token: str) -> str:
 #   LTE-CAT1-Module-Docs-README 纯文档元信息
 # 清洗只处理这几类可判定的形态,判定不了就原样返回,不猜。
 
-# 文档编号前缀:DS-00526- / AN-0005-。编号必须是纯数字段,
-# 否则 pm8916- 会被误当成 "PM" 前缀(实测踩过)。
-_DOC_ID_PREFIX_RE = re.compile(r"^(?:DS|AN|PB|TN|UG|RM|PM|AP)[-_]\d{3,}[-_]", re.I)
+# 文档编号前缀:DS-00526- / AN-0005- / AN0005- / 01-AN0005-。前缀字母与数字间
+# 可有可无分隔符,但必须是纯数字编号段;否则 pm8916- 会被误当成 "PM" 前缀(实测踩过)。
+_DOC_ID_PREFIX_RE = re.compile(
+    r"^(?:\d{1,3}[-_])?(?:DS|AN|PB|TN|UG|RM|AP)[-_]?\d{3,}[-_]", re.I)
+# 纯数字前置编号段(996598660- 这类项目号),只剥一层
+_LEADING_NUMBER_RE = re.compile(r"^\d{4,}[-_]")
 # 明确的文档修订标记;不匹配 V6 / V27 这类料号内部版本
 _DOC_REV_TAIL_RE = re.compile(r"[-_ ]Rev\.?\s*\d+([.\-_]\d+)*$", re.I)
+# 粘连在料号后的勘误/评估板标记(ErrataV24 / EVT),不是料号本身。
+# 用词边界而非 $ 锚定:实测 `CH592EVT Evaluation Board Manual` 的 EVT 在中间。
+_ATTACHED_SUFFIX_RE = re.compile(r"(?:Errata|EVT|EVB|Demo)\s*[Vv]?\d*(?![A-Za-z0-9])", re.I)
+# 料号后面用 - 连接的描述段(PROTO / EMCP / ECM / V1-2 之类),只在末尾剥,
+# 且要求剩余部分仍是合法料号形态。**不含裸 V\d+**:WS2812B-MINI-V6 的 -V6 是
+# 料号内部版本,实测被误剥。
+_TRAILING_DESC_RE = re.compile(
+    r"[-_](?:PROTO|EMCP|ECM|EVB|EVT|DEMO|SERIES|NOTE|AN)(?![A-Za-z0-9]).*$", re.I)
 # 已知厂商名(只在段首剥离一层)
 _VENDOR_WORDS = {
     "renergy", "invensense", "ilitek", "realtek", "bosch", "sensirion",
@@ -167,14 +178,74 @@ _VENDOR_WORDS = {
 _META_WORDS = {"readme", "docs", "master", "main", "index", "changelog", "license"}
 # 目录说明类文件名,永不提取型号
 _META_STEMS = {"readme", "index", "license", "changelog", "contents", "toc"}
+# 与料号同段出现的文档/版本/描述词,提取核心时应剔除
+_NOISE_WORDS = {
+    "datasheet", "manual", "evaluation", "board", "errata", "application", "note",
+    "plus", "series", "preliminary", "specification", "reference", "guide", "user",
+    "revision", "release", "date", "for", "industrial", "grade", "spi", "qspi",
+}
 _PART_SHAPE_RE = re.compile(
-    r"^[A-Za-z]{1,8}[0-9]{2,}[A-Za-z0-9\-+./,]*$"          # ABC123 / ABC123-XY
-    r"|^[0-9]{2,}[A-Za-z]{2,}[A-Za-z0-9\-+./,]*$"          # 123ABC
-    r"|^[A-Za-z]{2,}-[0-9]{2,}[A-Za-z0-9\-+./,]*$")        # ICM-20948
+    r"^[A-Za-z]{1,8}[0-9]{2,}[A-Za-z0-9\-+./,()]*$"          # ABC123 / ABC123-XY
+    r"|^[0-9]{2,}[A-Za-z]{2,}[A-Za-z0-9\-+./,()]*$"          # 123ABC
+    r"|^[A-Za-z]{2,}-[0-9]{2,}[A-Za-z0-9\-+./,()]*$"         # ICM-20948
+    r"|^[A-Za-z]{2,}-[A-Za-z]{1,8}[0-9]{1,}[A-Za-z0-9\-+./,()]*$"  # EC-CAT1
+    r"|^[A-Za-z]{2,}-[A-Za-z]{2,}-[0-9]{2,}[A-Za-z0-9\-+./,()]*$")  # EC-CAT1-ECM
+# 料号核心:字母数字混合的一段(允许内部 - + . / 与括号后缀)
+_PART_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Za-z]{1,10}[0-9]{2,}[A-Za-z0-9\-+./()]*"
+    r"|[0-9]{2,}[A-Za-z]{2,}[A-Za-z0-9\-+./()]*)(?![A-Za-z0-9])")
 
 
-def clean_model(raw: str) -> str:
-    """清洗整段误提取的型号;无法可靠判定时原样返回。"""
+def _core_model(segment: str) -> str:
+    """从含噪声词的整段里抠出料号核心;取第一个形似料号的 token。
+
+    例:`W25Q256JV SPI RevR 05042026 Plus` → `W25Q256JV`
+        `GD32F103xx Datasheet`           → `GD32F103xx`
+        `HPM67006400ErrataV24`           → `HPM67006400`(V24 是勘误版本)
+    """
+    for match in _PART_TOKEN_RE.finditer(segment):
+        token = match.group(1).rstrip("-+./")
+        if _VER_LIKE_RE.match(token) or token.upper() in _NOT_PART_WORDS:
+            continue
+        return token
+    return ""
+
+
+def _has_doc_noise(value: str) -> bool:
+    """是否含明确的文档/版本噪声(需要清洗的信号)。
+
+    只认强信号:文档类型词、Rev 标记、Errata/EVT、空格分隔的描述词。
+    单纯的 `-V6`、`#PBF`、`(TOKMAS)` 都是料号的一部分,不算噪声。
+    """
+    low = value.lower()
+    if any(word in low for word in ("datasheet", "manual", "evaluation", "errata",
+                                    "application", "note", "revision", "specification")):
+        return True
+    if re.search(r"[-_ ]rev\.?\s*\d", low):
+        return True
+    return " " in value.strip()
+
+
+def _has_prefix_noise(value: str) -> bool:
+    """段首是否有可判定的非料号前缀。
+
+    只认两种强形态:文档编号(01-AN0005-)与 git 分支名(CN-master-)。
+    FS-MCore-E800xG 这类厂商前缀+型号的组合不在此列,保持原值。
+    """
+    # PM 不在白名单:它既是 Power Management 文档前缀,也是 pm8916 这类料号开头,
+    # 实测 `pm8916-pm8916-1` 会被误剥成 `pm8916-1`。
+    if re.match(r"^(?:\d{1,3}[-_])?(?:DS|AN|PB|TN|UG|RM|AP)[-_]?\d{3,}[-_]", value, re.I):
+        return True
+    return bool(re.match(r"^[A-Za-z]{2}[-_](?:master|main|dev|release)[-_]", value, re.I))
+
+
+def clean_model(raw: str, *, from_whole_stem: bool = False) -> str:
+    """清洗整段误提取的型号;无法可靠判定时原样返回。
+
+    处理顺序:元信息整段 → 多型号并列 → 独立分段直接保留 → 文档编号/厂商/修订剥离
+    → 抠料号核心。`from_whole_stem` 表示原值就是整个文件名 stem(无下划线可切),
+    只有这种情况才需要激进清洗。
+    """
     if not raw:
         return ""
     s = raw.strip()
@@ -188,14 +259,59 @@ def clean_model(raw: str) -> str:
             _PART_SHAPE_RE.match(t) for t in segments if t.lower() not in _META_WORDS):
         return ""
 
+    # 含 & 的是多型号并列(EC200S&EC600S&EC600N、M65&M08-R):整段都是料号信息,
+    # 切分会丢掉并列型号。实测按尾部描述剥离会截成 EC200S / M65。
+    if "&" in s:
+        return s
+
+    # 原值是文件名的独立分段(以下划线切出来的)时直接保留 —— 清洗只为"整段被
+    # 误当型号"服务。实测放开会误剥 G5Q-14-DC12、LT8350SAV#PBF、FS-MCore-E800xG。
+    # 例外:段内仍带可判定的文档编号/分支名噪声时继续清洗。
+    has_alpha_num = bool(re.search(r"[A-Za-z]", s) and re.search(r"\d", s))
+    if (has_alpha_num and not _has_doc_noise(s) and s.isascii()
+            and not from_whole_stem and not _has_prefix_noise(s)):
+        return s
+
+    # 分支名段(CN-master-esp32c3):直接剥前缀取剩余部分
+    branch = re.match(r"^[A-Za-z]{2}[-_](?:master|main|dev|release)[-_](.+)$", s, re.I)
+    if branch:
+        rest = branch.group(1).strip()
+        if _PART_SHAPE_RE.match(rest):
+            return rest
+
+    # 文档编号前缀(01-AN0005- 之类)、纯数字项目号、段首厂商名
     stripped = _DOC_ID_PREFIX_RE.sub("", s)
+    stripped = _LEADING_NUMBER_RE.sub("", stripped)
     parts = stripped.split("-")
     if len(parts) > 1 and parts[0].lower() in _VENDOR_WORDS:
         parts.pop(0)
-    stripped = _DOC_REV_TAIL_RE.sub("", "-".join(parts)).strip()
+    stripped = "-".join(parts)
 
+    # 段尾厂商名(如 RTL8125BG-CG-Realtek 的 Realtek)
+    tail = stripped.split("-")
+    if len(tail) > 1 and tail[-1].lower() in _VENDOR_WORDS:
+        tail.pop()
+        stripped = "-".join(tail)
+
+    stripped = _DOC_REV_TAIL_RE.sub("", stripped).strip()
+    stripped = _ATTACHED_SUFFIX_RE.sub("", stripped).strip()
+    # 末尾描述段(MSM8916-PROTO-EMCP-V1-2 → MSM8916),仅在剥后仍是料号时采纳
+    candidate = _TRAILING_DESC_RE.sub("", stripped).strip()
+    if candidate and candidate != stripped and _PART_SHAPE_RE.match(candidate):
+        stripped = candidate
+    # 剥离后可能残留空格分隔的描述词(CH592 Evaluation Board Manual),
+    # 取第一个 token;只有它本身是合法料号才采纳
+    head = stripped.split()[0] if stripped.split() else ""
+    if head and head != stripped and _PART_SHAPE_RE.match(head):
+        stripped = head
     if stripped and stripped != s and _PART_SHAPE_RE.match(stripped):
         return stripped
+
+    # 仍不像料号(含空格描述词、粘连的勘误/版本号)→ 抠第一个料号核心
+    if not _PART_SHAPE_RE.match(s):
+        core = _core_model(s)
+        if core and core != s:
+            return core
     return s
 
 
@@ -272,8 +388,9 @@ def parse_meta(rel: str, category_dir: str) -> dict:
         model = fallback_model(rel)
     else:
         # 取到了但可能是"整段"误提取(文件名无下划线时 stem 是一整段),
-        # 只做可判定的清洗;判不了就保留原值。
-        model = clean_model(model)
+        # 只做可判定的清洗;判不了就保留原值。原值恰好等于整个 stem 时
+        # 才允许激进清洗,否则按独立分段原样保留。
+        model = clean_model(model, from_whole_stem=(model == stem))
     category = category_dir or (parts[1] if c_id and len(parts) > 1 else "")
     return {"c_id": c_id, "category": category, "model_no": model,
             "version": parse_version(stem)}

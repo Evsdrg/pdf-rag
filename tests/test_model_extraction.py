@@ -121,5 +121,49 @@ class VersionSegmentTest(unittest.TestCase):
         self.assertEqual(model("Tastek LTE-EC71X OpenCPU API文档_Rev1.7 .pdf"), "LTE-EC71X")
 
 
+class RealWorldNamesTest(unittest.TestCase):
+    """真实手册库里的命名形态(2026-11 批次),每一条都对应一次实测失败。"""
+
+    def test_doc_number_and_revision_prefix(self):
+        self.assertEqual(model("01-AN0005-EC-CAT1-ECM_RNDIS_PPP-Application-Note_V1.2.pdf"),
+                         "EC-CAT1")
+        self.assertEqual(model("996598660-MSM8916-PROTO-EMCP-V1-2.pdf"), "MSM8916")
+
+    def test_description_words_after_model(self):
+        self.assertEqual(model("W25Q256JV SPI RevR 05042026 Plus.pdf"), "W25Q256JV")
+        self.assertEqual(model("GD32F103xx Datasheet_Rev3.3.pdf"), "GD32F103xx")
+        self.assertEqual(model("CH592EVT Evaluation Board Manual.pdf"), "CH592")
+
+    def test_attached_errata_version(self):
+        self.assertEqual(model("HPM67006400ErrataV24.pdf"), "HPM67006400")
+
+    def test_vendor_suffix_is_stripped_but_model_suffix_kept(self):
+        self.assertEqual(model("RTL8125BG-CG-Realtek.pdf"), "RTL8125BG-CG")
+        self.assertEqual(model("ILITEK-ILI9341.pdf"), "ILI9341")
+
+    def test_branch_name_in_filename(self):
+        self.assertEqual(model("esp-hardware-design-guidelines-zh_CN-master-esp32c3.pdf"),
+                         "esp32c3")
+
+    def test_part_suffixes_are_not_stripped(self):
+        # 这些是料号的一部分,历史上被误剥过
+        for src, expected in (
+            ("G5Q-14-DC12", "G5Q-14-DC12"),
+            ("JQC-3FF-12VDC-1ZS(551)", "JQC-3FF-12VDC-1ZS(551)"),
+            ("LT8350SAV#PBF", "LT8350SAV#PBF"),
+            ("WS2812B-MINI-V6", "WS2812B-MINI-V6"),
+            ("HPM67006400UMV27", "HPM67006400UMV27"),
+            ("FS-MCore-E800xG", "FS-MCore-E800xG"),
+            ("pm8916-pm8916-1", "pm8916-pm8916-1"),
+            ("IPT012N08N5(TOKMAS)", "IPT012N08N5(TOKMAS)"),
+        ):
+            self.assertEqual(clean_model(src), src, src)
+
+    def test_multiple_models_joined_by_ampersand(self):
+        # 并列型号整段保留,切分会丢型号(实测被截成 EC200S / M65)
+        for src in ("EC200S&EC600S&EC600N", "M65&M08-R", "MC65&M65&M95-R"):
+            self.assertEqual(clean_model(src), src, src)
+
+
 if __name__ == "__main__":
     unittest.main()
