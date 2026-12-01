@@ -21,11 +21,13 @@
   当前索引没有可靠版本继承关系,不同字节的来源保留,不猜测合并版本。
 """
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import contextvars
 import json
 import logging
 import os
 import re
+import threading
 import time
 
 import httpx
@@ -50,6 +52,7 @@ def _ensure_timing_logger() -> None:
     handler = logging.StreamHandler()
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     log.addHandler(handler)
+    log.propagate = False
     if log.level > logging.INFO or log.level == logging.NOTSET:
         log.setLevel(logging.INFO)
 
@@ -170,6 +173,9 @@ def _base_url() -> str:
 # 查询向量 LRU。键必须带模型、input_type 与维度:换模型后旧向量不可比,
 # 复用会得到"看起来正常、实际跨空间"的结果。条目少,不需要持久化。
 _EMBED_CACHE: "collections.OrderedDict[tuple, list[float]]" = collections.OrderedDict()
+_EMBED_LOCK = threading.Lock()
+# 混合检索时用于把向量通道(含上游 HTTP 等待)与本地 FTS/子串扫描并行化。
+_RECALL_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pdfrag-recall")
 
 
 def embed_query(text: str, input_type_override: str | None = None,
@@ -192,10 +198,13 @@ def embed_query(text: str, input_type_override: str | None = None,
     input_type = (input_type_override if input_type_override is not None
                   else config.get("embed_input_type_query"))
     model = model_override if model_override is not None else config.get("embed_model")
-    key = (model, input_type, dim, text)
-    cached = _EMBED_CACHE.get(key)
+    norm_text = " ".join(text.split()) or text
+    key = (model, input_type, dim, norm_text)
+    with _EMBED_LOCK:
+        cached = _EMBED_CACHE.get(key)
+        if cached is not None:
+            _EMBED_CACHE.move_to_end(key)
     if cached is not None:
-        _EMBED_CACHE.move_to_end(key)
         metrics = _REQUEST_METRICS.get()
         if metrics is not None:
             metrics["embedding_cache_hits"] += 1
@@ -205,7 +214,7 @@ def embed_query(text: str, input_type_override: str | None = None,
     if metrics is not None:
         metrics["embedding_cache_misses"] += 1
 
-    payload = {"model": model, "input": [text]}
+    payload = {"model": model, "input": [norm_text]}
     if input_type:                 # Cohere 系需要;留空则不发送(OpenAI 兼容模型)
         payload["input_type"] = input_type
     if dim:                        # 显式声明维度,不依赖服务商默认值
@@ -215,10 +224,11 @@ def embed_query(text: str, input_type_override: str | None = None,
 
     size = config.get("embed_cache_size")
     if size > 0:
-        _EMBED_CACHE[key] = vec
-        _EMBED_CACHE.move_to_end(key)
-        while len(_EMBED_CACHE) > size:
-            _EMBED_CACHE.popitem(last=False)
+        with _EMBED_LOCK:
+            _EMBED_CACHE[key] = vec
+            _EMBED_CACHE.move_to_end(key)
+            while len(_EMBED_CACHE) > size:
+                _EMBED_CACHE.popitem(last=False)
     return vec
 
 
@@ -534,7 +544,20 @@ def _channel_fts(table, query: str, limit: int, category, file, cands, degraded)
             cands.add(row, rank)
 
 
+class _HitBuffer:
+    """供并发召回通道暂存命中,待汇合后按固定顺序回放进 _Candidates。"""
+
+    __slots__ = ("entries",)
+
+    def __init__(self):
+        self.entries: list[tuple[dict, int, bool]] = []
+
+    def add(self, row: dict, rank: int, bonus: bool = False):
+        self.entries.append((row, rank, bonus))
+
+
 def _channel_substring(table, query: str, limit: int, category, file, cands, degraded):
+    bonus_rank = config.get("substring_bonus_rank")
     for term in _model_tokens(query):
         try:
             found = _substring_recall(table, term, limit, query=query, category=category, file=file)
@@ -542,9 +565,11 @@ def _channel_substring(table, query: str, limit: int, category, file, cands, deg
             degraded.append("substring")
             log.warning("子串召回失败(%s): %s", term, e)
             continue
-        for row in found:
+        for rank, row in enumerate(found):
             if _accepts(row, category, file):
-                cands.add(row, 0, bonus=True)
+                # 第 0 名维持原有 bonus_rank 权重,其余按参数相关性排序名次平滑递减,
+                # 避免大手册命中 80 块全部同分、靠同页多块累加挤掉真正含参数页。
+                cands.add(row, bonus_rank + rank)
 
 
 def _entity_trace(result, uid: str, row: dict, seeds: dict[str, dict]) -> dict:
@@ -949,7 +974,7 @@ def _params_fingerprint() -> tuple:
 
 
 def reset_cache() -> None:
-    """清空全部进程内缓存:结果、查询向量、覆盖率、投影表和实体桥。
+    """清空全部进程内缓存:结果、查询向量、覆盖率、投影表、向量索引标志和实体桥。
 
     配置变更、索引替换后必须调用。投影表也在这里清 —— 它虽按 table.version
     失效,但**导入数据包**时新索引的 version 可能恰好等于旧的(两个独立 lance
@@ -958,10 +983,12 @@ def reset_cache() -> None:
     """
     global _PROJ_CACHE
     _RESULT_CACHE.clear()
-    _EMBED_CACHE.clear()
+    with _EMBED_LOCK:
+        _EMBED_CACHE.clear()
     _COV_CACHE.clear()
     _PROJ_CACHE = None
-    from . import entity
+    from . import entity, vecstore
+    vecstore.reset_index_cache()
     entity.reset_cache()
 
 
@@ -1048,14 +1075,39 @@ def _search(table, query: str, category: str | None = None, top_k: int = 5,
     cands = _Candidates(config.get("rrf_k"), config.get("substring_bonus_rank"))
     limit = max(top_k * (config.get("cand_mult_category") if category
                          else config.get("cand_mult")), config.get("cand_floor"))
-    if mode in ("mixed", "fts"):
-        stage_started = time.perf_counter()
-        _channel_fts(table, query, limit, category, file, cands, degraded)
-        timings["fts"] = round((time.perf_counter() - stage_started) * 1000, 3)
-        stage_started = time.perf_counter()
-        _channel_substring(table, query, limit, category, file, cands, degraded)
-        timings["substring"] = round((time.perf_counter() - stage_started) * 1000, 3)
-    if mode in ("mixed", "vector"):
+    vec_future = None
+    vec_buf: _HitBuffer | None = None
+    vec_degraded: list[str] = []
+    vec_diag: dict = {}
+    if mode == "mixed":
+        # 向量通道主要耗时在上游 embedding HTTP 等待;与本地 FTS/子串扫描并发执行,
+        # 待汇合后仍按固定顺序(FTS → 子串 → 向量)回放进 cands,保证结果完全确定。
+        vec_buf = _HitBuffer()
+        ctx = contextvars.copy_context()
+
+        def _run_vector():
+            started = time.perf_counter()
+            _channel_vector(table, query, limit, category, file, vec_buf, vec_degraded, vec_diag)
+            return round((time.perf_counter() - started) * 1000, 3)
+
+        vec_future = _RECALL_POOL.submit(ctx.run, _run_vector)
+    try:
+        if mode in ("mixed", "fts"):
+            stage_started = time.perf_counter()
+            _channel_fts(table, query, limit, category, file, cands, degraded)
+            timings["fts"] = round((time.perf_counter() - stage_started) * 1000, 3)
+            stage_started = time.perf_counter()
+            _channel_substring(table, query, limit, category, file, cands, degraded)
+            timings["substring"] = round((time.perf_counter() - stage_started) * 1000, 3)
+    finally:
+        if vec_future is not None:
+            timings["vector"] = vec_future.result()
+            degraded.extend(vec_degraded)
+            diag.update(vec_diag)
+            if vec_buf is not None:
+                for row, rank, bonus in vec_buf.entries:
+                    cands.add(row, rank, bonus=bonus)
+    if mode == "vector":
         stage_started = time.perf_counter()
         _channel_vector(table, query, limit, category, file, cands, degraded, diag)
         timings["vector"] = round((time.perf_counter() - stage_started) * 1000, 3)
@@ -1070,6 +1122,9 @@ def _search(table, query: str, category: str | None = None, top_k: int = 5,
 
     stage_started = time.perf_counter()
     pool = max(top_k * config.get("rerank_pool_mult"), config.get("rerank_pool_floor"))
+    if file:
+        # 限定单文件/单型号路径时候选更集中,收紧重排池以降低上游 rerank 延迟
+        pool = min(pool, max(top_k * 4, 24))
     ranked = cands.top(len(cands.scores))
     coverage = _EvidenceCoverage(query) if structured else None
     if structured:
@@ -1078,10 +1133,10 @@ def _search(table, query: str, category: str | None = None, top_k: int = 5,
     # 先折叠内容副本,否则副本先占满 pool 再被删会白白丢掉其它证据页。
     picked = _pick_latest(ranked, cands.rows, cands.scores, query, source_aliases)[:pool]
 
-    evidence_by_key = None
-    if structured:
-        from . import evidence
-        evidence_by_key = evidence.Bundles(cands.chunks, query)
+    # 默认路径同样复用惰性证据包:送重排和展示共享"跨同页命中块 + 行边界 + 表头回补"
+    # 窗口,避免默认重排只看到代表块(漏掉同页尾部的参数表),也消除重复窗口计算。
+    from . import evidence
+    evidence_by_key = evidence.Bundles(cands.chunks, query)
     timings["candidate_finalize"] = round((time.perf_counter() - stage_started) * 1000, 3)
     rerank_scores: dict[tuple, float] = {}
     if rerank and picked:
@@ -1097,7 +1152,8 @@ def _search(table, query: str, category: str | None = None, top_k: int = 5,
     if structured:
         picked = _cover_evidence(picked, cands, query, coverage)
     stage_started = time.perf_counter()
-    out = _build_results(picked, cands, rerank_scores, query, top_k, max_per_doc, evidence_by_key, source_aliases)
+    out = _build_results(picked, cands, rerank_scores, query, top_k, max_per_doc,
+                         evidence_by_key, source_aliases, structured=structured)
     timings["result_render"] = round((time.perf_counter() - stage_started) * 1000, 3)
     _finish_diagnostics(diag, len(picked), len(out))
     if not diag["degraded"]:
@@ -1182,8 +1238,10 @@ def _structured_facts(chunks: list[dict], query: str) -> list[dict]:
 
 def _build_results(picked, cands: _Candidates, rerank_scores: dict, query: str,
                    top_k: int, max_per_doc: int, evidence_by_key: dict | None = None,
-                   source_aliases: dict | None = None) -> list[dict]:
+                   source_aliases: dict | None = None, *,
+                   structured: bool | None = None) -> list[dict]:
     """按页去重、限制同文件条数,并组装返回结构。"""
+    include_structured = (evidence_by_key is not None) if structured is None else bool(structured)
     per_doc: dict[str, int] = {}
     out: list[dict] = []
     for k, _ in picked:
@@ -1207,8 +1265,9 @@ def _build_results(picked, cands: _Candidates, rerank_scores: dict, query: str,
         if evidence_by_key is not None:
             bundle = evidence_by_key[k]
             item["snippet"] = bundle["text"]
-            item["evidence_refs"] = bundle["references"]
-            item["structured_facts"] = _structured_facts(cands.chunks[k], query)
+            if include_structured:
+                item["evidence_refs"] = bundle["references"]
+                item["structured_facts"] = _structured_facts(cands.chunks[k], query)
             if bundle["references"]:
                 item["snippet_ref"] = dict(bundle["references"][0])
             else:

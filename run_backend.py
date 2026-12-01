@@ -12,7 +12,27 @@ import sys
 import time
 
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "backend.log")
+MAX_LOG_BYTES = 20 * 1024 * 1024
+MAX_LOG_BACKUPS = 3
+
+
+def _rotate_log_if_needed(path: str = LOG_FILE, max_bytes: int = MAX_LOG_BYTES,
+                          backups: int = MAX_LOG_BACKUPS) -> None:
+    """启动时若日志超过上限则轮转,避免长期运行单文件无限膨胀。"""
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) < max_bytes:
+            return
+        for idx in range(backups, 0, -1):
+            src = f"{path}.{idx - 1}" if idx > 1 else path
+            dst = f"{path}.{idx}"
+            if os.path.exists(src):
+                os.replace(src, dst)
+    except OSError:
+        pass
+
+
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+_rotate_log_if_needed()
 logging.basicConfig(
     filename=LOG_FILE, level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",

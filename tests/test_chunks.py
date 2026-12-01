@@ -42,6 +42,32 @@ class SplitIntoChunksTest(unittest.TestCase):
             chunks = ingest.split_into_chunks("A" * 500)
             self.assertEqual(len(chunks[0]), 400)
 
+    def test_long_markdown_table_carries_header_to_continuation_chunks(self):
+        header = "| Parameter | Min | Typ | Max | Unit |\n|---|---|---|---|---|"
+        rows = "\n".join(f"| Param_{i:02d} | 1.{i} | 2.{i} | 3.{i} | V |" for i in range(12))
+        for prefix in ("", "[表格]\n"):
+            chunks = ingest.split_into_chunks(prefix + header + "\n" + rows, max_chars=220, overlap=0)
+            self.assertGreater(len(chunks), 1)
+            for chunk in chunks:
+                self.assertIn("| Parameter | Min | Typ | Max | Unit |", chunk)
+                self.assertIn("|---|---|---|---|---|", chunk)
+
+    def test_extract_md_preserves_heading_text_across_levels(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            md = Path(tmp) / "EC800M_AT.md"
+            md.write_text("# MQTT Commands\n## AT+QMTCONN\nConnect client\n### 电气特性\nVDD 3.3V\n",
+                          encoding="utf-8")
+            meta, chunks = ingest._extract_md(str(md), "EC800M_AT.md", "cat")
+        joined = "\n".join(text for text, _ in chunks)
+        self.assertEqual(meta["title"], "MQTT Commands")
+        self.assertIn("MQTT Commands", joined)
+        self.assertIn("AT+QMTCONN", joined)
+        self.assertIn("电气特性", joined)
+        self.assertNotIn("## AT+QMTCONN", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

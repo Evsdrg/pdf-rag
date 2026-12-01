@@ -35,6 +35,7 @@ GET /api/v2/page?file=01_传感器/QMC6309.pdf&page=5&max_chars=8000
 | 方法与路径 | 用途 |
 |---|---|
 | `GET /api/pdf?file=` | 原文件内联/下载；PDF 可用 `#page=N`，Markdown 按下载处理 |
+| `GET /api/health` | 轻量存活探针，不扫描索引或访问上游，供容器健康检查 |
 | `GET /api/stats` | 索引文档/块数、类别、历史与向量分区覆盖率 |
 | `GET /api/state` | 当前或最近一次索引任务进度 |
 | `GET /api/history` | 索引历史 |

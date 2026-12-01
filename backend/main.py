@@ -52,6 +52,7 @@ app = FastAPI(title="PDF-RAG API", lifespan=_lifespan)
 # 飞牛 fnOS 的端口探活先发 TLS ClientHello 再发明文 HEAD;明文端口必然拒绝前者,
 # uvicorn 因此每 2 秒左右打一条固定 WARNING。只过滤这一条,见 log_filters。
 log_filters.install_probe_filter()
+log_filters.install_health_access_filter()
 app.include_router(agent_routes.router)
 
 
@@ -109,6 +110,12 @@ def _load_state() -> dict:
             return json.load(f)
     except Exception:
         return {}
+
+
+@app.get("/api/health")
+def get_health() -> dict:
+    """轻量存活探针:不扫描全表、不访问上游,专供容器健康检查。"""
+    return {"ok": True}
 
 
 @app.get("/api/state")

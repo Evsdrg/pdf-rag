@@ -21,7 +21,16 @@ class _DropProbeWarnings(logging.Filter):
         return record.getMessage().strip() != PROBE_WARNING
 
 
+class _DropHealthAccess(logging.Filter):
+    """丢弃高频健康检查 `/api/health` 的 200 访问日志;异常状态码仍保留。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        return not ('"GET /api/health ' in msg and msg.rstrip().endswith((" 200", " 200 OK")))
+
+
 _PROBE_FILTER = _DropProbeWarnings()
+_HEALTH_ACCESS_FILTER = _DropHealthAccess()
 
 
 def install_probe_filter(logger: logging.Logger | None = None) -> logging.Logger:
@@ -33,4 +42,12 @@ def install_probe_filter(logger: logging.Logger | None = None) -> logging.Logger
     target = logger if logger is not None else logging.getLogger("uvicorn.error")
     if not any(isinstance(item, _DropProbeWarnings) for item in target.filters):
         target.addFilter(_PROBE_FILTER)
+    return target
+
+
+def install_health_access_filter(logger: logging.Logger | None = None) -> logging.Logger:
+    """给 uvicorn 访问日志挂上 `/api/health` 200 去噪过滤器（幂等）。"""
+    target = logger if logger is not None else logging.getLogger("uvicorn.access")
+    if not any(isinstance(item, _DropHealthAccess) for item in target.filters):
+        target.addFilter(_HEALTH_ACCESS_FILTER)
     return target

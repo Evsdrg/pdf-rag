@@ -410,11 +410,30 @@ def clean_text(s: str) -> str:
     return s.encode("utf-8", errors="ignore").decode("utf-8")
 
 
+_MD_TABLE_SEP_RE = re.compile(r"^\|\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$")
+_TABLE_LABEL_RE = re.compile(r"^\[表格\d*\]$")
+
+
+def _md_table_header(para: str) -> str:
+    """若段落以 Markdown 表格开头(允许前导 `[表格]` 标记),返回 `表头行\\n分隔行`。"""
+    lines = para.split("\n", 3)
+    if len(lines) < 2:
+        return ""
+    offset = 1 if _TABLE_LABEL_RE.match(lines[0].strip()) else 0
+    if len(lines) < offset + 2:
+        return ""
+    header, sep = lines[offset], lines[offset + 1]
+    if header.lstrip().startswith("|") and _MD_TABLE_SEP_RE.match(sep.strip()):
+        return f"{header}\n{sep}"
+    return ""
+
+
 def split_into_chunks(text: str, max_chars: int = 0, overlap: int = -1) -> list[str]:
     """按空行(段落)边界贪心聚合到 max_chars,相邻块间保留 overlap 字重叠。
 
     优先在段落边界切断,避免参数表/句子被硬拆;重叠缓解边界处的信息断裂。
-    单段落超长时按换行硬切,尽量保留表格/列表的行结构。
+    单段落超长时按换行硬切,尽量保留表格/列表的行结构;超长 Markdown 表格在
+    续块首行自动补回表头与分隔行,避免后续块丢失列名与单位上下文。
     """
     max_chars = max_chars or config.get("chunk_max_chars")
     overlap = config.get("chunk_overlap_chars") if overlap < 0 else overlap
@@ -424,6 +443,10 @@ def split_into_chunks(text: str, max_chars: int = 0, overlap: int = -1) -> list[
     chunks: list[str] = []
     cur = ""
     for p in paras:
+        table_header = _md_table_header(p) if len(p) > max_chars else ""
+        # 仅当表头本身足够短时续写,保证每次切分至少消耗一半预算、绝不死循环
+        carry_header = (table_header if table_header and len(table_header) + 1 < max_chars // 2
+                        else "")
         # 单段落超长:按换行硬切
         while len(p) > max_chars:
             if cur:
@@ -434,6 +457,8 @@ def split_into_chunks(text: str, max_chars: int = 0, overlap: int = -1) -> list[
                 cut = max_chars
             chunks.append(p[:cut])
             p = p[cut:].lstrip()
+            if carry_header and p and p.lstrip().startswith("|") and not p.startswith(carry_header):
+                p = f"{carry_header}\n{p}"
         if not p:
             continue
         # 并入当前块;放不下则收尾并开启新块(带重叠)
@@ -572,9 +597,9 @@ def _extract_md(path: str, rel: str, category_dir: str) -> tuple:
     meta["title"] = h1 or meta.get("model_no", "")
     chunks: list[tuple[str, int]] = []
     for number, page in enumerate(doc_utils.md_pages(path)):
-        # 去掉标题行本身(它只是分页标记),保留正文与表格
-        body = "\n".join(ln for ln in page.split("\n")
-                         if not re.match(r"^#{1,6}\s+", ln))
+        # 保留各级标题文字(仅去掉行首 # 标记):子标题常含 AT 指令、寄存器与章节名,
+        # 整行删除会让 FTS/向量/片段凭空丢失章节语义。
+        body = "\n".join(re.sub(r"^#{1,6}\s+", "", ln) for ln in page.split("\n"))
         chunks.extend((seg, number) for seg in split_into_chunks(body))
     return meta, chunks
 
@@ -797,17 +822,86 @@ def extract_one(args):
             shutil.rmtree(ocr_dir, ignore_errors=True)
 
 
+WRITE_FLUSH_CHUNKS = 2000
+_DELETE_BATCH_FILES = 200
+_DELETE_BATCH_UIDS = 500
+_AUTO_OPTIMIZE_KEEP_MINUTES = 10.0
+
+
+def _table_files(table) -> set[str]:
+    """只投影 file 列获取表内已有文件集合,避免为增量写入物化整表正文。"""
+    if table is None:
+        return set()
+    rows = table.count_rows()
+    if not rows:
+        return set()
+    return {r["file"] for r in table.search().select(["file"]).limit(rows).to_arrow().to_pylist()}
+
+
+def _delete_files_batch(table, files: list[str]) -> None:
+    """按 file IN (...) 分批删除,避免逐文件产生大量 MVCC 版本与碎片。"""
+    unique = list(dict.fromkeys(files))
+    for start in range(0, len(unique), _DELETE_BATCH_FILES):
+        chunk = unique[start:start + _DELETE_BATCH_FILES]
+        quoted = ",".join(f"'{esc_file(rel)}'" for rel in chunk)
+        table.delete(f"file IN ({quoted})")
+
+
+def _delete_uids_batch(table, uids: list[str]) -> None:
+    """按 uid IN (...) 分批删除。"""
+    unique = list(dict.fromkeys(uids))
+    for start in range(0, len(unique), _DELETE_BATCH_UIDS):
+        chunk = unique[start:start + _DELETE_BATCH_UIDS]
+        quoted = ",".join("'" + u.replace("'", "''") + "'" for u in chunk)
+        table.delete(f"uid IN ({quoted})")
+
+
+def _auto_optimize(tables: list[tuple[str, object]], *,
+                   keep_minutes: float = _AUTO_OPTIMIZE_KEEP_MINUTES) -> None:
+    """合并小碎片并清理安全窗口之外的旧版本,从源头防止索引体积指数膨胀。
+
+    keep_minutes 默认 10 分钟(> 3x http_timeout):不中断在途检索请求,同时让
+    每次增量都能自动回收历史碎片,避免版本堆积到数百次后再手工 compact。
+    """
+    from datetime import timedelta
+
+    cutoff = timedelta(minutes=keep_minutes)
+    for name, tbl in tables:
+        if tbl is None:
+            continue
+        try:
+            tbl.optimize(cleanup_older_than=cutoff)
+            print(f"  已自动整理碎片: {name}")
+        except Exception as exc:
+            print(f"  [警告] 自动整理 {name} 失败(不影响检索): {type(exc).__name__}: {exc}",
+                  file=sys.stderr)
+
+
+def _refresh_entity_snapshot(table) -> None:
+    """若已生成过实体桥快照(entity_index.pkl 存在),入库后顺手刷新以避免首查卡顿。"""
+    if table is None:
+        return
+    try:
+        from . import entity
+        if not entity.cache_path().exists():
+            return
+        entity.reset_cache(clear_snapshot=False)
+        entity.get_index(table)
+        print("  实体快照已刷新")
+    except Exception as exc:
+        print(f"  [警告] 实体快照刷新失败(首次结构化查询将自动重建): {type(exc).__name__}: {exc}",
+              file=sys.stderr)
+
+
 def _run_rebuild_vectors(db, args):
     """对指定模型重算**全部块**的向量(显式操作,与默认的增量相反)。
 
     与增量索引的区别:增量只处理 md5 变化的文件;这里对主表已有的**所有块**重算,
     用于"这个模型的分区不完整/想用新参数重来"。
 
-    row 全部块重算,用于"这个模型的分区不完整/想用新参数重来"。
-
-    默认**保留**该模型原有分区数据:每批按 uid 删旧行后写入,中途失败时已处理的
-    批次是新数据、未处理的是旧数据,分区始终可用。`--drop-old-vectors` 才整体清空
-    (用于清理已删除文件的残留)。
+    默认**保留**该模型原有分区数据:按批缓冲后统一删旧写新,中途失败时已落盘的
+    批次是新数据、未落盘的是旧数据,分区始终可用。`--drop-old-vectors` 才整体清空
+    (用于清理已删除文件的残留),并跳过无意义的旧 uid 删除。
     """
     want = args.rebuild_vectors
     cur = str(config.get("embed_model"))
@@ -836,26 +930,40 @@ def _run_rebuild_vectors(db, args):
     print(f"对模型 {cur} 重算 {len(rows)} 块的向量 → 分区 {slug}", flush=True)
 
     part = vecstore.ensure_partition(db, slug, dim)
+    need_delete = not args.drop_old_vectors and part.count_rows() > 0
     batch = config.get("embed_batch")
     t0, done = time.time(), 0
+    pending_rows: list[dict] = []
+    pending_uids: list[str] = []
+
+    def _flush_vec():
+        if not pending_rows:
+            return
+        if need_delete:
+            _delete_uids_batch(part, pending_uids)
+        part.add(pending_rows)
+        pending_rows.clear()
+        pending_uids.clear()
 
     def work(item):
         start, chunk = item
         client = _new_client()
         return start, embed_batch(client, [r["text"] for r in chunk])
 
-    # 并发嵌入 + 主线程按序写库(与常规索引_phase 同一模式):串行跑 12421 块太慢
+    # 并发嵌入 + 主线程批量写库:按 WRITE_FLUSH_CHUNKS 缓冲落盘,避免每 64 块就产生 2 个版本碎片
     batches = [(i, rows[i:i + batch]) for i in range(0, len(rows), batch)]
     with ThreadPoolExecutor(config.get("embed_workers")) as ex:
         for start, vecs in ex.map(work, batches):
             chunk = rows[start:start + len(vecs)]
-            part_rows = [{"uid": r["uid"], "file": r["file"], "page": int(r["page"]),
-                          "category": r.get("category", ""), "md5": r.get("md5", ""),
-                          "vector": v}
-                         for r, v in zip(chunk, vecs)]
-            quoted = ",".join("'" + r["uid"] + "'" for r in chunk)
-            part.delete(f"uid IN ({quoted})")
-            part.add(part_rows)
+            for r, v in zip(chunk, vecs):
+                pending_rows.append({
+                    "uid": r["uid"], "file": r["file"], "page": int(r["page"]),
+                    "category": r.get("category", ""), "md5": r.get("md5", ""),
+                    "vector": v,
+                })
+                pending_uids.append(r["uid"])
+            if len(pending_rows) >= WRITE_FLUSH_CHUNKS:
+                _flush_vec()
             # ex.map 在主线程按序产出,这里不需要锁。日志按 10% 一档打,
             # 逐批打印会让 1 万块的日志变成几百行。
             prev_pct = done * 100 // len(rows)
@@ -866,6 +974,7 @@ def _run_rebuild_vectors(db, args):
                 eta = (len(rows) - done) / (done / el) if done and el else 0
                 print(f"  {done}/{len(rows)} ({pct}%)  {done/el:.1f} 块/s  "
                       f"ETA {eta:.0f}s", flush=True)
+    _flush_vec()
 
     meta = vecstore.upsert_partition_meta(
         db, slug, blocks=part.count_rows(),
@@ -873,6 +982,7 @@ def _run_rebuild_vectors(db, args):
     # 全量重算后索引覆盖的是旧数据,必须重建,否则查不到刚写入的向量
     if vecstore.ensure_vector_index(part, replace=True):
         print(f"  分区索引已重建: {slug}")
+    _auto_optimize([(slug, part)])
     print(f"完成: 分区 {slug} 现有 {part.count_rows()} 行 ({meta['files']} 个文件),"
           f"耗时 {time.time()-t0:.0f}s")
 
@@ -984,19 +1094,62 @@ def _rows_from_embedding(emb: list, rel: str, md5: str, meta: dict) -> tuple[lis
     return main_rows, vec_rows
 
 
-def _index_phase(db, table, extracted: list, state: dict, t0: float, n_batches: list):
-    """阶段二:并发 embedding,主线程按序写库。返回 (table, 写入块数)。
+def _index_phase(db, table, extracted: list, state: dict, t0: float, n_batches: list,
+                 known_files: set[str] | None = None):
+    """阶段二:并发 embedding,主线程批量写库。返回 (table, 写入块数)。
 
     主表写元数据+文本,向量写当前模型分区(见 docs/VECTOR-PARTITION.md)。
     只写**当前模型**的分区:其他模型的分区保持原样,所以换模型后跑增量
     等于"只补新模型缺失的块"。
+
+    按 WRITE_FLUSH_CHUNKS 缓冲批量落盘,且仅为已存在文件发起删除,从源头避免
+    每文件一次 delete+add 造成大量 MVCC 版本与碎片文件。
     """
     total = len(extracted)
     state.update({"phase": "indexing", "done": 0, "embed": {"done": 0, "total": total}})
     slug = vecstore.current_slug()
     dim = config.get("embed_dimensions")
     part = vecstore.ensure_partition(db, slug, dim) if dim else None
+    existing_main = set(known_files) if known_files is not None else _table_files(table)
+    existing_vec = _table_files(part)
     n_chunks = 0
+    pending_main: list[dict] = []
+    pending_vec: list[dict] = []
+    pending_files: list[str] = []
+
+    def _flush() -> bool:
+        nonlocal table
+        if not pending_main:
+            return True
+        main_overwrite = [f for f in pending_files if f in existing_main]
+        vec_overwrite = [f for f in pending_files if f in existing_vec]
+        try:
+            if table is None:
+                db.create_table("chunks", data=pending_main, schema=schema())
+                table = db.open_table("chunks")
+            else:
+                if main_overwrite:
+                    _delete_files_batch(table, main_overwrite)
+                table.add(pending_main)
+            if part is not None and pending_vec:
+                if vec_overwrite:
+                    _delete_files_batch(part, vec_overwrite)
+                vecstore.add_rows(part, pending_vec)
+            existing_main.update(pending_files)
+            if part is not None and pending_vec:
+                existing_vec.update(pending_files)
+            return True
+        except Exception as e:
+            label = pending_files[0] if len(pending_files) == 1 else f"{len(pending_files)} 个文件批次"
+            print(f"  [失败] {label}: {e}")
+            state["errors"].append(f"{label}: {e}")
+            write_state(state)
+            return False
+        finally:
+            pending_main.clear()
+            pending_vec.clear()
+            pending_files.clear()
+
     with ThreadPoolExecutor(config.get("embed_workers")) as ex:
         futures = {ex.submit(embed_file, rel, chunks, n_batches): (rel, full, md5, meta, chunks)
                    for rel, full, md5, meta, chunks in extracted}
@@ -1015,27 +1168,22 @@ def _index_phase(db, table, extracted: list, state: dict, t0: float, n_batches: 
             if not emb:
                 continue
             main_rows, vec_rows = _rows_from_embedding(emb, rel, md5, meta)
-            try:
-                if table is None:
-                    db.create_table("chunks", data=main_rows, schema=schema())
-                    table = db.open_table("chunks")
-                else:
-                    table.delete(f"file = '{esc_file(rel)}'")
-                    table.add(main_rows)
-                if part is not None:
-                    vecstore.delete_file(part, rel)
-                    vecstore.add_rows(part, vec_rows)
-            except Exception as e:
-                print(f"  [失败] {rel}: {e}")
-                state["errors"].append(f"{rel}: {e}")
-                write_state(state)
-                continue
-            n_chunks += len(main_rows)
+            pending_main.extend(main_rows)
+            pending_vec.extend(vec_rows)
+            pending_files.append(rel)
+            batch_chunks = len(pending_main)
+            if batch_chunks >= WRITE_FLUSH_CHUNKS:
+                if _flush():
+                    n_chunks += batch_chunks
             print(f"  [{i}/{total}] {rel} ({len(main_rows)} 块)")
-            state.update({"embed": {"done": i, "total": total}, "chunks": n_chunks,
+            state.update({"embed": {"done": i, "total": total},
+                          "chunks": n_chunks + len(pending_main),
                           "elapsed": round(time.time() - t0, 1)})
             write_state(state)
-    if part is not None:
+    rem_chunks = len(pending_main)
+    if rem_chunks and _flush():
+        n_chunks += rem_chunks
+    if part is not None and n_chunks:
         vecstore.upsert_partition_meta(db, slug, blocks=part.count_rows())
         # 增量写入会在分区里留下新片段,已有索引会覆盖不到它们(Lance 查询只搜
         # 索引覆盖的部分,新数据可能被漏掉)。这里重建一次:8561 行约 0.3s,
@@ -1072,7 +1220,7 @@ def _run(args):
     table, known = None, {}
     if "chunks" in vecstore.table_names(db) and not args.rebuild:
         table = db.open_table("chunks")
-        pairs = table.to_arrow().select(["file", "md5"]).to_pylist()
+        pairs = library.scan_columns(table, ["file", "md5"])
         known = {r["file"]: r["md5"] for r in pairs}
 
     files = {rel: full for full, rel in iter_pdfs(root)}
@@ -1097,18 +1245,27 @@ def _run(args):
 
     t0, n_batches = time.time(), [0]
     extracted = _extract_phase(to_index, root, state, t0)
-    table, n_chunks = _index_phase(db, table, extracted, state, t0, n_batches)
+    known_main = set() if args.rebuild else set(known)
+    table, n_chunks = _index_phase(db, table, extracted, state, t0, n_batches,
+                                   known_files=known_main)
 
+    slug = vecstore.current_slug()
+    part = vecstore.open_partition(db, slug)
     if removed and table is not None:
-        part = vecstore.open_partition(db, vecstore.current_slug())
-        for rel in removed:
-            table.delete(f"file = '{esc_file(rel)}'")
-            # 分区里的残留向量也要删:否则孤儿行占体积,且覆盖率统计要多算一遍
-            if part is not None:
-                vecstore.delete_file(part, rel)
+        removed_list = sorted(removed)
+        _delete_files_batch(table, removed_list)
+        # 分区里的残留向量也要删:否则孤儿行占体积,且覆盖率统计要多算一遍
+        if part is not None:
+            _delete_files_batch(part, removed_list)
+            vecstore.upsert_partition_meta(db, slug, blocks=part.count_rows())
+            if vecstore.ensure_vector_index(part, replace=True):
+                print(f"  分区索引已重建: {slug}")
         print(f"  [移除] {len(removed)} 个已删除的文件")
     if table is not None:
         table.create_fts_index("text", replace=True)
+        meta_tbl = vecstore._meta_table(db)
+        _auto_optimize([("chunks", table), (slug, part), (vecstore.META_TABLE, meta_tbl)])
+        _refresh_entity_snapshot(table)
 
     elapsed = round(time.time() - t0, 1)
     print(f"完成: 处理 {len(to_index)} 个文件 / {n_chunks} 块,移除 {len(removed)} 个,"

@@ -38,8 +38,8 @@ TABLE = "chunks"
 
 
 def target_tables(db) -> list[str]:
-    """要整理的物理表:主表 + 当前模型分区(存在才处理)。"""
-    names = [TABLE, vecstore.partition_table_name(vecstore.current_slug())]
+    """要整理的物理表:主表 + 当前模型分区 + 分区元数据表(存在才处理)。"""
+    names = [TABLE, vecstore.partition_table_name(vecstore.current_slug()), vecstore.META_TABLE]
     existing = set(vecstore.table_names(db))
     return [n for n in names if n in existing]
 
@@ -104,7 +104,7 @@ def main() -> None:
         old = before.get(name)
         if old and info["rows"] != old["rows"]:
             problems.append(f"{name} 行数变了({old['rows']} -> {info['rows']})")
-        if not info["indices"]:
+        if name != vecstore.META_TABLE and not info["indices"]:
             problems.append(f"{name} 索引丢失")
     if problems:
         for item in problems:

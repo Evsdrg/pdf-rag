@@ -82,15 +82,24 @@ def main() -> None:
     db = lancedb.connect(config.DB_PATH)
     table = db.open_table("chunks")
     before = table.count_rows()
-    table.delete(f"file = '{rel}'")
+    esc = ingest.esc_file(rel)
+    if rel in ingest._table_files(table):
+        table.delete(f"file = '{esc}'")
     table.add(main_rows)
+    table.create_fts_index("text", replace=True)
     print(f"  主表: {before} -> {table.count_rows()} 行(写入 {len(main_rows)})")
 
-    part = db.open_table(vecstore.partition_table_name(vecstore.current_slug()))
+    slug = vecstore.current_slug()
+    part = db.open_table(vecstore.partition_table_name(slug))
     pbefore = part.count_rows()
-    part.delete(f"file = '{rel}'")
+    if rel in ingest._table_files(part):
+        part.delete(f"file = '{esc}'")
     part.add(vec_rows)
+    vecstore.upsert_partition_meta(db, slug, blocks=part.count_rows())
+    vecstore.ensure_vector_index(part, replace=True)
     print(f"  向量分区: {pbefore} -> {part.count_rows()} 行(写入 {len(vec_rows)})")
+    ingest._auto_optimize([("chunks", table), (slug, part)])
+    ingest._refresh_entity_snapshot(table)
     print("  完成。索引健康里的 FILES_SKIPPED 应随之消失")
 
 

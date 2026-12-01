@@ -19,6 +19,7 @@ RUN pip install --no-cache-dir uv==0.12.17 \
 # 代码层
 COPY backend/ backend/
 COPY web/dist/ web/dist/
+COPY tools/ tools/
 COPY server.py run_backend.py ./
 
 # run_backend.py 要在工作目录创建守护锁(run_backend.lock);容器以 uid 1000 运行,

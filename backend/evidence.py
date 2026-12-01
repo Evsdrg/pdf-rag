@@ -46,7 +46,9 @@ def _window(row: dict, query: str, width: int, terms=None, models=None) -> tuple
     for offset in starts:
         before = text.rfind("\n", max(0, offset - 120), offset)
         start = before + 1 if before >= 0 else offset
-        end = min(len(text), start + width)
+        header = _table_header(text, start) if start > 0 and "|" in text[start:start + 120] else None
+        eff_width = width - len(header) - 1 if header and len(header) + 1 < width // 2 else width
+        end = min(len(text), start + eff_width)
         if end < len(text) and text[end - 1:end] != "\n":
             boundary = text.rfind("\n", start, end)
             if boundary > start:

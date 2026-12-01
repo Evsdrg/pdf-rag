@@ -221,15 +221,18 @@ def compile_search_regex(pattern: str, flex: bool):
 
 # ---------- 共享扫描 ----------
 
-def scan_arrow(table, columns: list[str]):
-    """投影下推读取指定列,返回 arrow 表。
+def scan_arrow(table, columns: list[str], where: str | None = None):
+    """投影下推读取指定列(可选 SQL 过滤下推),返回 arrow 表。
 
     避免 `to_arrow()` 先把整表(含 768 维 vector 列)物化再 select ——
     实测本机 8.5k 行:to_arrow().select() 54ms / 峰值 RSS +273MB;下推 16ms,
     只读所需列(省掉 26MB 向量)。空查询默认返回全表,但显式传
     limit=count_rows() 兜底,不依赖该默认行为(跨版本可能被改成默认截断)。
     """
-    return table.search().select(list(columns)).limit(table.count_rows()).to_arrow()
+    q = table.search()
+    if where:
+        q = q.where(where)
+    return q.select(list(columns)).limit(table.count_rows()).to_arrow()
 
 
 def scan_columns(table, columns: list[str]) -> list[dict]:

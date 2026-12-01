@@ -251,7 +251,8 @@ def add_rows(table, rows: list[dict]) -> None:
 # 参数必须按数据规模实测,不能按索引类型名假设"无损" —— nlist=128/256 时
 # 即使 rf=2 也开始漏(78/80、73/80)。
 
-# 索引参数。nlist=16 对应本库 ~500 行/簇;数据量显著增长时应重测。
+# 索引参数。nlist=16 对应本库 ~500 行/簇;37k 行实测 nlist=16 配合默认 nprobes
+# 仍保持 1.000 召回且比暴力扫描快 3.4x,盲目调大 nlist 反而丢召回。
 IVF_PARTITIONS = 16
 # 查询侧精算倍数。小于 2 会漏召回,大于 2 只增加代价不再提升召回(实测)。
 REFINE_FACTOR = 2
@@ -260,13 +261,35 @@ REFINE_FACTOR = 2
 # 而暴力扫描在几千行内本来就只要 20ms 上下 —— 小库建索引是纯亏。
 MIN_ROWS_FOR_INDEX = 4096
 
+# 按 (表标识, 版本号) 缓存"是否存在向量索引",避免每次查询都调 list_indices() 查盘。
+_INDEX_FLAG_CACHE: dict[tuple[object, int], bool] = {}
+
+
+def reset_index_cache() -> None:
+    """清空向量索引状态缓存(索引替换/测试重置时调用)。"""
+    _INDEX_FLAG_CACHE.clear()
+
+
+def _table_cache_id(table) -> object:
+    return getattr(table, "uri", None) or id(table)
+
 
 def has_vector_index(table) -> bool:
     """分区是否已有向量索引。没有时检索仍正确,只是退化为暴力扫描。"""
+    ver = getattr(table, "version", None)
+    cache_key = (_table_cache_id(table), ver) if isinstance(ver, int) else None
+    if cache_key is not None and cache_key in _INDEX_FLAG_CACHE:
+        return _INDEX_FLAG_CACHE[cache_key]
     try:
-        return any(i.index_type != "FTS" for i in table.list_indices())
+        found = any(i.index_type != "FTS" for i in table.list_indices())
     except Exception:
         return False
+    if cache_key is not None:
+        tid = cache_key[0]
+        for old in [k for k in _INDEX_FLAG_CACHE if k[0] == tid and k != cache_key]:
+            _INDEX_FLAG_CACHE.pop(old, None)
+        _INDEX_FLAG_CACHE[cache_key] = found
+    return found
 
 
 def ensure_vector_index(table, replace: bool = False) -> bool:
@@ -287,6 +310,9 @@ def ensure_vector_index(table, replace: bool = False) -> bool:
                            config=LI.IvfFlat(distance_type="cosine",
                                              num_partitions=IVF_PARTITIONS),
                            replace=replace)
+        tid = _table_cache_id(table)
+        for old in [k for k in _INDEX_FLAG_CACHE if k[0] == tid]:
+            _INDEX_FLAG_CACHE.pop(old, None)
         return True
     except Exception as e:                      # 索引是可选加速,不能让主流程失败
         log.warning("建向量索引失败(将退化为暴力扫描): %s", e)

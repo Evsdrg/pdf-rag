@@ -49,6 +49,20 @@ class ProbeFilterTest(unittest.TestCase):
         target = logging.getLogger("uvicorn.error")
         self.assertTrue(any(isinstance(item, log_filters._DropProbeWarnings)
                             for item in target.filters))
+        access = logging.getLogger("uvicorn.access")
+        self.assertTrue(any(isinstance(item, log_filters._DropHealthAccess)
+                            for item in access.filters))
+
+    def test_health_access_filter_drops_only_200_health_checks(self):
+        log_filters.install_health_access_filter(self.logger)
+        self.logger.info('127.0.0.1:12345 - "GET /api/health HTTP/1.1" 200')
+        self.logger.info('127.0.0.1:12345 - "GET /api/health HTTP/1.1" 200 OK')
+        self.logger.info('127.0.0.1:12345 - "GET /api/health HTTP/1.1" 500')
+        self.logger.info('127.0.0.1:12345 - "GET /api/stats HTTP/1.1" 200')
+        self.assertEqual(self.records, [
+            '127.0.0.1:12345 - "GET /api/health HTTP/1.1" 500',
+            '127.0.0.1:12345 - "GET /api/stats HTTP/1.1" 200',
+        ])
 
 
 if __name__ == "__main__":
