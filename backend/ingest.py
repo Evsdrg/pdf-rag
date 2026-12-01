@@ -716,8 +716,16 @@ def embed_file(rel: str, chunks: list[tuple[str, int]], n_batches: list[int]) ->
 
 # ---------- LanceDB ----------
 
-def ensure_fts_index(table) -> None:
-    """用新版 unified API 重建主表全文索引,避免 create_fts_index 弃用告警。"""
+def ensure_fts_index(table, *, replace: bool = False) -> None:
+    """用新版 unified API 确保主表全文索引存在;已有索引由 optimize() 增量更新。"""
+    if not replace:
+        try:
+            if any(str(i.index_type).upper().find("FTS") >= 0
+                   or str(i.index_type).upper().find("INVERT") >= 0
+                   for i in table.list_indices()):
+                return
+        except Exception:
+            pass
     import lancedb.index as LI
 
     table.create_index("text", config=LI.FTS(), replace=True)
@@ -837,7 +845,9 @@ def extract_one(args):
 WRITE_FLUSH_CHUNKS = 2000
 _DELETE_BATCH_FILES = 200
 _DELETE_BATCH_UIDS = 500
-_AUTO_OPTIMIZE_KEEP_MINUTES = 10.0
+# 入库末尾立即清理本次入库/压缩产生的中间旧版本;若保留 >0 分钟,刚生成的
+# pre-compact data 与旧索引文件全都不会被清理,单次增量就会膨胀到 4-5 倍。
+_AUTO_OPTIMIZE_KEEP_MINUTES = 0.0
 
 
 def _table_files(table) -> set[str]:
@@ -870,10 +880,11 @@ def _delete_uids_batch(table, uids: list[str]) -> None:
 
 def _auto_optimize(tables: list[tuple[str, object]], *,
                    keep_minutes: float = _AUTO_OPTIMIZE_KEEP_MINUTES) -> None:
-    """合并小碎片并清理安全窗口之外的旧版本,从源头防止索引体积指数膨胀。
+    """合并小碎片、增量刷新 FTS/向量索引并立即清理旧版本,从源头防止体积膨胀。
 
-    keep_minutes 默认 10 分钟(> 3x http_timeout):不中断在途检索请求,同时让
-    每次增量都能自动回收历史碎片,避免版本堆积到数百次后再手工 compact。
+    LanceDB `optimize()` 会一并合并数据文件并更新已有 FTS/向量索引;默认
+    `keep_minutes=0` 立即回收本次入库与压缩产生的历史版本,避免单次增量后
+    残留多份数据/索引副本触发碎片告警。
     """
     from datetime import timedelta
 
@@ -1189,8 +1200,9 @@ def _index_phase(db, table, extracted: list, state: dict, t0: float, n_batches: 
     writer.flush()
     if part is not None and writer.written:
         vecstore.upsert_partition_meta(db, slug, blocks=part.count_rows())
-        if vecstore.ensure_vector_index(part, replace=True):
-            print(f"  分区索引已重建: {slug}")
+        # 已有向量索引会由 _auto_optimize() 增量刷新,不必先全量 replace 再被 optimize 重写一遍
+        if vecstore.ensure_vector_index(part, replace=False):
+            print(f"  分区索引已创建: {slug}")
     return writer.table, writer.written
 
 
@@ -1203,8 +1215,8 @@ def _finalize_removed(db, table, part, slug: str, removed: set[str]) -> None:
     if part is not None:
         _delete_files_batch(part, removed_list)
         vecstore.upsert_partition_meta(db, slug, blocks=part.count_rows())
-        if vecstore.ensure_vector_index(part, replace=True):
-            print(f"  分区索引已重建: {slug}")
+        if vecstore.ensure_vector_index(part, replace=False):
+            print(f"  分区索引已创建: {slug}")
     print(f"  [移除] {len(removed)} 个已删除的文件")
 
 

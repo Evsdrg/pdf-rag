@@ -96,7 +96,7 @@ def main() -> None:
         part.delete(f"file = '{esc}'")
     part.add(vec_rows)
     vecstore.upsert_partition_meta(db, slug, blocks=part.count_rows())
-    vecstore.ensure_vector_index(part, replace=True)
+    vecstore.ensure_vector_index(part, replace=False)
     print(f"  向量分区: {pbefore} -> {part.count_rows()} 行(写入 {len(vec_rows)})")
     ingest._auto_optimize([("chunks", table), (slug, part)])
     ingest._refresh_entity_snapshot(table)
