@@ -70,6 +70,13 @@ _TOC_REV_RE = re.compile(
 # 可重试的 HTTP 状态码:服务商在密集请求下会返回 403/429
 _RETRYABLE_STATUS = (403, 408, 429, 500, 502, 503, 504)
 _SCORE_DECIMALS = 4
+_MS_DECIMALS = 3
+_FILE_RERANK_POOL_MULT = 4
+_FILE_RERANK_POOL_FLOOR = 24
+
+
+def _ms(started: float) -> float:
+    return round((time.perf_counter() - started) * 1000.0, _MS_DECIMALS)
 
 
 # ==================== HTTP 层 ====================
@@ -666,22 +673,53 @@ def _partition_coverage_ratio(db, table, slug: str) -> float | None:
     return ratio
 
 
+def _search_partition(part, meta: dict, query: str, limit: int, category, file):
+    """在单个向量分区中执行嵌入、维度校验与近邻检索。"""
+    from . import vecstore
+    slug = meta["slug"]
+    stage = "embedding"
+    try:
+        vec = embed_query(query, input_type_override=meta.get("input_type_query"),
+                          dim_override=meta.get("dim"),
+                          model_override=meta.get("model"))
+        stage = "dimension"
+        want = part.schema.field("vector").type.list_size
+        if len(vec) != want:
+            raise ValueError(
+                f"查询向量维度 {len(vec)} 与分区 {slug} 的 {want} 不符;"
+                f"检查「向量维度」配置(EmbedDimensions)是否与建库时一致")
+        stage = "search"
+        q = part.search(vec, query_type="vector")
+        # 有索引时补一道精确重算:IVF 只搜部分簇,不加 refine 会静默漏召回。
+        # 没索引的分区(旧库/建索引失败)退化为暴力扫描,本身是精确的,不加。
+        if vecstore.has_vector_index(part):
+            q = q.refine_factor(vecstore.REFINE_FACTOR)
+        return _apply_filter(q, category, file).limit(limit).to_list(), None
+    except Exception as e:
+        log.warning("向量检索失败(%s): %s", slug, e)
+        return None, f"vector:{stage}_failed"
+
+
+def _check_partition_coverage(db, table, parts: list[dict], degraded: list[str]) -> None:
+    """检查所选分区对主表的静态块覆盖率,低于下限时显式标记降级。"""
+    min_ratio = float(config.get("vector_coverage_min"))
+    if min_ratio <= 0:
+        return
+    low = []
+    for meta in parts:
+        ratio = _partition_coverage_ratio(db, table, meta["slug"])
+        if ratio is not None and ratio < min_ratio:
+            low.append(f"{meta['slug']}={ratio:.0%}")
+    if low:
+        degraded.append("vector:low_coverage")
+        log.warning("向量分区覆盖率低于下限 %.0f%%: %s;"
+                    "对这些模型补跑一次索引可恢复",
+                    min_ratio * 100, ", ".join(low))
+
+
 def _channel_vector(table, query: str, limit: int, category, file, cands, degraded,
                     diag: dict | None = None):
-    """向量通道:在分区表上检索,命中 uid 回主表取元数据。
-
-    分区与查询向量必须成对:分区记录了建库时的 model/dim/input_type,查询侧用该
-    分区的 **model + dim + input_type_query** 生成向量,而不是用当前全局配置 ——
-    否则是"用 A 契约的查询向量检索 B 契约建的分区",相似度无意义。
-
-    多分区按 `vector_models_priority` 的顺序依次检索。**一个块只用一个模型的向量**:
-    某块若在靠前分区已命中,靠后分区的同名命中直接丢弃(按 uid 去重),否则它会被
-    重复累加 RRF 分,让"被多个模型索引过的块"凭空获得权重优势。不同模型的向量
-    也绝不混在一次距离计算里 —— 空间不可比。
-
-    diag 传入时写入本次**实际参与检索**的分区列表,让"某个模型悄悄失败"
-    能在响应的诊断信息里看见,而不是只躺在日志里。
-    """
+    """向量通道:在分区表上检索,命中 uid 回主表取元数据(每块只用优先级最高分区)。"""
     from . import library, vecstore
     db = library.get_db()
     if db is None:
@@ -693,10 +731,7 @@ def _channel_vector(table, query: str, limit: int, category, file, cands, degrad
         log.warning("没有可用的向量分区;检查向量模型优先级/排除配置,或跑一次索引")
         return
 
-    covered: set[str] = set()
     seen_uid: set[str] = set()
-    # 实际检索成功的分区。逐个静默 continue 会让配置问题表现为"结果莫名变少",
-    # 而用户以为所有分区都在生效 —— 用过的模型必须能一眼看到。
     used: list[str] = []
     for meta in parts:
         slug = meta["slug"]
@@ -704,34 +739,14 @@ def _channel_vector(table, query: str, limit: int, category, file, cands, degrad
         if part is None:
             degraded.append("vector:partition_unavailable")
             continue
-        stage = "embedding"
-        try:
-            vec = embed_query(query, input_type_override=meta.get("input_type_query"),
-                              dim_override=meta.get("dim"),
-                              model_override=meta.get("model"))
-            stage = "dimension"
-            want = part.schema.field("vector").type.list_size
-            if len(vec) != want:
-                raise ValueError(
-                    f"查询向量维度 {len(vec)} 与分区 {slug} 的 {want} 不符;"
-                    f"检查「向量维度」配置(EmbedDimensions)是否与建库时一致")
-            stage = "search"
-            q = part.search(vec, query_type="vector")
-            # 有索引时补一道精确重算:IVF 只搜部分簇,不加 refine 会静默漏召回。
-            # 没索引的分区(旧库/建索引失败)退化为暴力扫描,本身是精确的,不加。
-            if vecstore.has_vector_index(part):
-                q = q.refine_factor(vecstore.REFINE_FACTOR)
-            found = _apply_filter(q, category, file).limit(limit).to_list()
-        except Exception as e:
-            degraded.append(f"vector:{stage}_failed")
-            log.warning("向量检索失败(%s): %s", slug, e)
+        found, failure = _search_partition(part, meta, query, limit, category, file)
+        if failure is not None:
+            degraded.append(failure)
             continue
         used.append(slug)
         hits = [r for r in found if _accepts(r, category, file)]
         rows = _hydrate(table, [r["uid"] for r in hits])
         for rank, r in enumerate(hits):
-            # 一个块在多个分区都命中时只计一次 —— 否则它会被重复累加 RRF 分,
-            # 让"被多个模型索引过的块"凭空获得权重优势。按优先级先到的为准。
             if r["uid"] in seen_uid:
                 continue
             row = rows.get(r["uid"])
@@ -739,26 +754,11 @@ def _channel_vector(table, query: str, limit: int, category, file, cands, degrad
                 continue
             seen_uid.add(r["uid"])
             cands.add(row, rank)
-            covered.add(r["uid"])
 
     if used and diag is not None:
         diag["vector_partitions"] = used
-    if not used:
-        return
-    # 覆盖率是"分区覆盖了主表多少块"的静态属性,不是本次召回数 —— 一次检索只取
-    # 几十块,用召回数除以总量必然接近 0,会把正常检索误判成降级。
-    min_ratio = float(config.get("vector_coverage_min"))
-    if min_ratio > 0:
-        low = []
-        for meta in parts:
-            ratio = _partition_coverage_ratio(db, table, meta["slug"])
-            if ratio is not None and ratio < min_ratio:
-                low.append(f"{meta['slug']}={ratio:.0%}")
-        if low:
-            degraded.append("vector:low_coverage")
-            log.warning("向量分区覆盖率低于下限 %.0f%%: %s;"
-                        "对这些模型补跑一次索引可恢复",
-                        min_ratio * 100, ", ".join(low))
+    if used:
+        _check_partition_coverage(db, table, parts, degraded)
 
 
 # ==================== 内容副本去重 ====================
@@ -1043,16 +1043,55 @@ def _finish_diagnostics(diag: dict, candidates: int, returned: int):
     diag["notice"] = "; ".join(item["message"] for item in diag["warnings"])
 
 
+def _recall_channels(table, query: str, limit: int, category, file, mode: str,
+                     structured: bool, cands: _Candidates, degraded: list[str],
+                     diag: dict, timings: dict[str, float]) -> None:
+    """执行多路召回;mixed 模式下把向量通道与本地 FTS/子串并发执行并按固定顺序回放。"""
+    vec_future = None
+    vec_buf: _HitBuffer | None = None
+    vec_degraded: list[str] = []
+    vec_diag: dict = {}
+    if mode == "mixed":
+        vec_buf = _HitBuffer()
+        ctx = contextvars.copy_context()
+
+        def _run_vector():
+            started = time.perf_counter()
+            _channel_vector(table, query, limit, category, file, vec_buf, vec_degraded, vec_diag)
+            return _ms(started)
+
+        vec_future = _RECALL_POOL.submit(ctx.run, _run_vector)
+    try:
+        if mode in ("mixed", "fts"):
+            t0 = time.perf_counter()
+            _channel_fts(table, query, limit, category, file, cands, degraded)
+            timings["fts"] = _ms(t0)
+            t0 = time.perf_counter()
+            _channel_substring(table, query, limit, category, file, cands, degraded)
+            timings["substring"] = _ms(t0)
+    finally:
+        if vec_future is not None:
+            timings["vector"] = vec_future.result()
+            degraded.extend(vec_degraded)
+            diag.update(vec_diag)
+            if vec_buf is not None:
+                for row, rank, bonus in vec_buf.entries:
+                    cands.add(row, rank, bonus=bonus)
+    if mode == "vector":
+        t0 = time.perf_counter()
+        _channel_vector(table, query, limit, category, file, cands, degraded, diag)
+        timings["vector"] = _ms(t0)
+    if structured:
+        t0 = time.perf_counter()
+        _channel_structured(table, query, limit, category, file, cands, degraded, diag)
+        timings["structured"] = _ms(t0)
+
+
 def _search(table, query: str, category: str | None = None, top_k: int = 5,
             mode: str = "mixed", rerank: bool = True, file: str | None = None,
             max_per_doc: int = 0, diagnostics: dict | None = None,
             structured: bool = False) -> list[dict]:
-    """混合检索,返回命中列表。
-
-    file        按文件路径子串限定检索范围(如 "QMC6309")
-    max_per_doc 同一文件最多返回几条(0 = 用配置值)
-    diagnostics 可选 out 参数,写入降级路径与候选计数
-    """
+    """混合检索,返回命中列表。"""
     diag = diagnostics if diagnostics is not None else {}
     degraded: list[str] = []
     diag["degraded"] = degraded
@@ -1061,9 +1100,9 @@ def _search(table, query: str, category: str | None = None, top_k: int = 5,
     max_per_doc = max_per_doc or config.get("max_per_doc")
 
     ckey = _cache_key(table, query, category, top_k, mode, rerank, file, max_per_doc, structured)
-    stage_started = time.perf_counter()
+    t0 = time.perf_counter()
     cached = _cache_get(ckey)
-    timings["result_cache_lookup"] = round((time.perf_counter() - stage_started) * 1000, 3)
+    timings["result_cache_lookup"] = _ms(t0)
     if cached is not None:
         out, cdiag = cached
         diag.update(cdiag)
@@ -1075,86 +1114,43 @@ def _search(table, query: str, category: str | None = None, top_k: int = 5,
     cands = _Candidates(config.get("rrf_k"), config.get("substring_bonus_rank"))
     limit = max(top_k * (config.get("cand_mult_category") if category
                          else config.get("cand_mult")), config.get("cand_floor"))
-    vec_future = None
-    vec_buf: _HitBuffer | None = None
-    vec_degraded: list[str] = []
-    vec_diag: dict = {}
-    if mode == "mixed":
-        # 向量通道主要耗时在上游 embedding HTTP 等待;与本地 FTS/子串扫描并发执行,
-        # 待汇合后仍按固定顺序(FTS → 子串 → 向量)回放进 cands,保证结果完全确定。
-        vec_buf = _HitBuffer()
-        ctx = contextvars.copy_context()
-
-        def _run_vector():
-            started = time.perf_counter()
-            _channel_vector(table, query, limit, category, file, vec_buf, vec_degraded, vec_diag)
-            return round((time.perf_counter() - started) * 1000, 3)
-
-        vec_future = _RECALL_POOL.submit(ctx.run, _run_vector)
-    try:
-        if mode in ("mixed", "fts"):
-            stage_started = time.perf_counter()
-            _channel_fts(table, query, limit, category, file, cands, degraded)
-            timings["fts"] = round((time.perf_counter() - stage_started) * 1000, 3)
-            stage_started = time.perf_counter()
-            _channel_substring(table, query, limit, category, file, cands, degraded)
-            timings["substring"] = round((time.perf_counter() - stage_started) * 1000, 3)
-    finally:
-        if vec_future is not None:
-            timings["vector"] = vec_future.result()
-            degraded.extend(vec_degraded)
-            diag.update(vec_diag)
-            if vec_buf is not None:
-                for row, rank, bonus in vec_buf.entries:
-                    cands.add(row, rank, bonus=bonus)
-    if mode == "vector":
-        stage_started = time.perf_counter()
-        _channel_vector(table, query, limit, category, file, cands, degraded, diag)
-        timings["vector"] = round((time.perf_counter() - stage_started) * 1000, 3)
-    if structured:
-        stage_started = time.perf_counter()
-        _channel_structured(table, query, limit, category, file, cands, degraded, diag)
-        timings["structured"] = round((time.perf_counter() - stage_started) * 1000, 3)
-
+    _recall_channels(table, query, limit, category, file, mode, structured,
+                     cands, degraded, diag, timings)
     if not cands:
         _finish_diagnostics(diag, 0, 0)
         return []
 
-    stage_started = time.perf_counter()
+    t0 = time.perf_counter()
     pool = max(top_k * config.get("rerank_pool_mult"), config.get("rerank_pool_floor"))
     if file:
-        # 限定单文件/单型号路径时候选更集中,收紧重排池以降低上游 rerank 延迟
-        pool = min(pool, max(top_k * 4, 24))
+        pool = min(pool, max(top_k * _FILE_RERANK_POOL_MULT, _FILE_RERANK_POOL_FLOOR))
     ranked = cands.top(len(cands.scores))
     coverage = _EvidenceCoverage(query) if structured else None
     if structured:
         ranked = _cover_evidence(ranked, cands, query, coverage)
     source_aliases: dict = {}
-    # 先折叠内容副本,否则副本先占满 pool 再被删会白白丢掉其它证据页。
     picked = _pick_latest(ranked, cands.rows, cands.scores, query, source_aliases)[:pool]
 
-    # 默认路径同样复用惰性证据包:送重排和展示共享"跨同页命中块 + 行边界 + 表头回补"
-    # 窗口,避免默认重排只看到代表块(漏掉同页尾部的参数表),也消除重复窗口计算。
     from . import evidence
     evidence_by_key = evidence.Bundles(cands.chunks, query)
-    timings["candidate_finalize"] = round((time.perf_counter() - stage_started) * 1000, 3)
+    timings["candidate_finalize"] = _ms(t0)
     rerank_scores: dict[tuple, float] = {}
     if rerank and picked:
-        stage_started = time.perf_counter()
+        t0 = time.perf_counter()
         try:
             picked, rerank_scores = _rerank_and_order(picked, cands.rows, query, evidence_by_key)
         except Exception as e:
             degraded.append("rerank")
             log.warning("rerank 失败: %s", e)
         finally:
-            timings["rerank"] = round((time.perf_counter() - stage_started) * 1000, 3)
+            timings["rerank"] = _ms(t0)
 
     if structured:
         picked = _cover_evidence(picked, cands, query, coverage)
-    stage_started = time.perf_counter()
+    t0 = time.perf_counter()
     out = _build_results(picked, cands, rerank_scores, query, top_k, max_per_doc,
                          evidence_by_key, source_aliases, structured=structured)
-    timings["result_render"] = round((time.perf_counter() - stage_started) * 1000, 3)
+    timings["result_render"] = _ms(t0)
     _finish_diagnostics(diag, len(picked), len(out))
     if not diag["degraded"]:
         _cache_put(ckey, [dict(x) for x in out],

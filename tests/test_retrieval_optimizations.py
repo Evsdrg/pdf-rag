@@ -250,7 +250,7 @@ class IngestBatchingAndCompactTest(unittest.TestCase):
         self.assertEqual(table.version, 3)
 
         # 自动整理应保持 FTS 索引与行数完好
-        table.create_fts_index("text", replace=True)
+        ingest.ensure_fts_index(table)
         ingest._auto_optimize([("chunks", table)], keep_minutes=0)
         self.assertEqual(table.count_rows(), 17)
         self.assertTrue(table.search("updated", query_type="fts").limit(5).to_list())

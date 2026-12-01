@@ -15,9 +15,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import lancedb
+import lancedb.index as LI
 import pyarrow as pa
 
-from backend import library
+from backend import ingest, library
 
 
 def _chunks(n: int = 20):
@@ -44,14 +45,13 @@ class IndexHealthTest(unittest.TestCase):
         self.addCleanup(library.reset_table)
 
     def test_healthy_index_reports_ok(self):
-        self.table.create_fts_index("text", replace=True)
+        ingest.ensure_fts_index(self.table)
         # 健康判定要求全文与向量索引都在,这里补齐向量分区与索引以模拟真实部署。
         part = self.db.create_table("vec_probe__768__", data=pa.Table.from_pylist(
             [{"uid": f"u{i}", "file": "cat/manual.pdf", "page": i, "category": "cat",
               "model_no": "QMC6309", "vector": [0.01] * 768} for i in range(20)]))
         # 用 IVF_FLAT:默认 IVF_PQ 需要 256 行才能训练,小夹具建不出来。
-        part.create_index(metric="cosine", vector_column_name="vector",
-                          index_type="IVF_FLAT", num_partitions=1)
+        part.create_index("vector", config=LI.IvfFlat(distance_type="cosine", num_partitions=1))
         health = library.index_health(self.table)
         self.assertEqual(health["status"], "ok", health["warnings"])
         self.assertEqual(health["rows"], 20)
@@ -65,14 +65,14 @@ class IndexHealthTest(unittest.TestCase):
         self.assertEqual(health["status"], "degraded")
 
     def test_missing_vector_partition_is_flagged(self):
-        self.table.create_fts_index("text", replace=True)
+        ingest.ensure_fts_index(self.table)
         health = library.index_health(self.table)
         codes = [w["code"] for w in health["warnings"]]
         self.assertIn("VECTOR_MISSING", codes)
 
     def test_fragmentation_uses_real_data_size(self):
         """碎片比的分母必须包含向量列,否则正常索引会被误报。"""
-        self.table.create_fts_index("text", replace=True)
+        ingest.ensure_fts_index(self.table)
         # 建一个带 768 维向量的分区,模拟真实部署
         vec_rows = [{"uid": f"u{i}", "file": "cat/manual.pdf", "page": i,
                      "category": "cat", "model_no": "QMC6309",
@@ -130,7 +130,7 @@ class IndexHealthTest(unittest.TestCase):
         self.assertEqual(health["warnings"][0]["code"], "INDEX_MISSING")
 
     def test_skipped_files_from_history_are_surfaced(self):
-        self.table.create_fts_index("text", replace=True)
+        ingest.ensure_fts_index(self.table)
         history = self.root / "ingest_history.json"
         history.write_text(json.dumps([{
             "time": "2026-11-10T10:00:00", "added": 3, "removed": 0, "chunks": 60,

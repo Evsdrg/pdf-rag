@@ -86,7 +86,7 @@ def main() -> None:
     if rel in ingest._table_files(table):
         table.delete(f"file = '{esc}'")
     table.add(main_rows)
-    table.create_fts_index("text", replace=True)
+    ingest.ensure_fts_index(table)
     print(f"  主表: {before} -> {table.count_rows()} 行(写入 {len(main_rows)})")
 
     slug = vecstore.current_slug()
