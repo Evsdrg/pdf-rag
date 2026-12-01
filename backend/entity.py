@@ -185,6 +185,9 @@ def build(table) -> EntityIndex:
     if table.count_rows() > MAX_INDEX_ROWS:
         raise IndexLimitError("实体桥主表行数超过内存预算")
     postings: dict[str, list[str]] = defaultdict(list)
+    page_sets: dict[tuple, set] = defaultdict(set)
+    documents: dict[str, set] = defaultdict(set)
+    all_files: set[str] = set()
     entities, metadata, canonical = {}, {}, {}
     links, text_bytes = 0, 0
     for batch in _batches(table):
@@ -200,26 +203,24 @@ def build(table) -> EntityIndex:
             links += len(keys)
             if len(entities) >= MAX_INDEX_ROWS or links > MAX_INDEX_LINKS:
                 raise IndexLimitError("实体桥关系数量超过内存预算")
+            file_val = row["file"]
+            page_val = row["page"]
             entities[uid] = keys
-            metadata[uid] = {key: row[key] for key in ("file", "page", "category")}
+            metadata[uid] = {"file": file_val, "page": page_val, "category": row["category"]}
+            all_files.add(file_val)
+            page_sets[(file_val, page_val)].update(keys)
             for key in keys:
                 postings[key].append(uid)
+                documents[key].add(file_val)
     if int(table.version) != version:
         raise ValueError("实体桥构建期间主表版本变化")
     for uids in postings.values():
         uids.sort(key=lambda uid: (metadata[uid]["file"], metadata[uid]["page"], uid))
-    page_sets: dict[tuple, set] = defaultdict(set)
-    documents: dict[str, set] = defaultdict(set)
-    for uid, keys in entities.items():
-        meta = metadata[uid]
-        page_sets[(meta["file"], meta["page"])].update(keys)
-        for key in keys:
-            documents[key].add(meta["file"])
     return EntityIndex(version, {key: tuple(value) for key, value in postings.items()},
                        entities, metadata, (time.perf_counter() - start) * 1000,
                        {page: frozenset(keys) for page, keys in page_sets.items()},
                        {key: len(files) for key, files in documents.items()},
-                       len({meta["file"] for meta in metadata.values()}))
+                       len(all_files))
 
 
 def _cached_index(table) -> tuple[EntityIndex, bool, str, float]:
@@ -322,6 +323,48 @@ def model_groups(index: EntityIndex, keys: tuple[str, ...]) -> dict[str, set[str
             for key in keys if _kind(key) == "model"}
 
 
+def _collect_candidates(index: EntityIndex, resolved: dict[str, tuple[str, ...]],
+                        scopes: dict, accepts, order) -> set[str]:
+    """每个型号先取自己的合格 posting 预算,避免共享总线的先到块挤掉后续型号。"""
+    candidates: set[str] = set()
+    for scope in scopes.values():
+        for actual_keys in resolved.values():
+            matched = {uid for actual in actual_keys for uid in index.by_entity[actual]
+                       if accepts(uid) and (scope is None or uid in scope)}
+            for uid in sorted(matched, key=order)[:MAX_POSTING]:
+                if len(candidates) >= MAX_QUERY_CANDIDATES:
+                    return candidates
+                candidates.add(uid)
+            if len(candidates) >= MAX_QUERY_CANDIDATES:
+                return candidates
+    return candidates
+
+
+def _expand_neighbors(index: EntityIndex, seeds: tuple[str, ...], models: set[str],
+                      signals: set[str], accepts, order, page_signals, rarity) -> tuple[set[str], dict, int]:
+    """从种子块沿共享型号或强信号实体做有界一跳扩展,丢弃无问题信号的邻居。"""
+    neighbors: set[str] = set()
+    paths: dict[str, dict] = {}
+    pruned = 0
+    for seed in seeds:
+        seed_entities = index.entities_by_uid[seed]
+        edges = sorted(key for key in seed_entities if _kind(key) == "model" or (
+            not models and key in signals and _kind(key) in {"symbol", "interface"} and key not in _BROAD_SYMBOLS))
+        for key in edges:
+            eligible = sorted((uid for uid in index.by_entity[key] if accepts(uid)), key=order)
+            for uid in eligible[:MAX_NEIGHBORS]:
+                if uid == seed:
+                    continue
+                shared = seed_entities.intersection(index.entities_by_uid[uid])
+                if (signals and not page_signals(uid)) or (_kind(key) != "model" and len(shared - _BROAD_SYMBOLS) < 2):
+                    pruned += 1
+                    continue
+                neighbors.add(uid)
+                paths.setdefault(uid, {"seed_chunk_id": seed, "shared_entities": sorted(
+                    shared, key=lambda e: (_kind(e) == "model", -rarity(e), e))[:4]})
+    return neighbors, paths, pruned
+
+
 def search(table, query: str, *, category: str | None = None, file: str | None = None,
            limit: int = 80, seed_rows: list[dict] | None = None) -> EntitySearch:
     keys = extract_entities(query, query=True, limit=MAX_QUERY_ENTITIES)
@@ -334,6 +377,17 @@ def search(table, query: str, *, category: str | None = None, file: str | None =
     groups = model_groups(index, keys)
     model_scope = set().union(*groups.values()) if groups else set()
     slots = evidence_slots(query)
+    file_norm = file.replace("\\", "/") if file else ""
+
+    rarity_cache: dict[str, float] = {}
+    order_cache: dict[str, tuple] = {}
+
+    def rarity(key: str) -> float:
+        val = rarity_cache.get(key)
+        if val is None:
+            val = 1 + math.log((1 + index.file_count) / (1 + index.document_frequency.get(key, 0)))
+            rarity_cache[key] = val
+        return val
 
     def slot_groups(uids):
         result = {}
@@ -349,7 +403,7 @@ def search(table, query: str, *, category: str | None = None, file: str | None =
         meta = index.metadata_by_uid[uid]
         return ((not models or uid in model_scope)
                 and (not category or meta["category"] == category)
-                and (not file or file.replace("\\", "/") in meta["file"]))
+                and (not file_norm or file_norm in meta["file"]))
 
     def hits(entities):
         return {key for key, actual in resolved.items() if entities.intersection(actual)}
@@ -359,33 +413,17 @@ def search(table, query: str, *, category: str | None = None, file: str | None =
         page = (meta["file"], meta["page"])
         return hits(index.page_entities.get(page, index.entities_by_uid[uid])).intersection(signals)
 
-    def rarity(key):
-        return 1 + math.log((1 + index.file_count) / (1 + index.document_frequency.get(key, 0)))
-
     def order(uid):
-        matched = hits(index.entities_by_uid[uid])
-        score = sum(_WEIGHTS[_kind(key)] * rarity(key) for key in matched if _kind(key) != "model")
-        meta = index.metadata_by_uid[uid]
-        return (-score, -len(matched), meta["file"], meta["page"], uid)
+        val = order_cache.get(uid)
+        if val is None:
+            matched = hits(index.entities_by_uid[uid])
+            score = sum(_WEIGHTS[_kind(key)] * rarity(key) for key in matched if _kind(key) != "model")
+            meta = index.metadata_by_uid[uid]
+            val = (-score, -len(matched), meta["file"], meta["page"], uid)
+            order_cache[uid] = val
+        return val
 
-    # 每个型号先取自己的合格 posting 预算,共享总线的先到块不能挤掉后面的型号。
-    scopes = groups or {"": None}
-    candidates = set()
-    for scope in scopes.values():
-        for query_key, actual_keys in resolved.items():
-            matched_posting = set()
-            for actual in actual_keys:
-                for uid in index.by_entity[actual]:
-                    if accepts(uid) and (scope is None or uid in scope):
-                        matched_posting.add(uid)
-            for uid in sorted(matched_posting, key=order)[:MAX_POSTING]:
-                if len(candidates) >= MAX_QUERY_CANDIDATES:
-                    break
-                candidates.add(uid)
-            if len(candidates) >= MAX_QUERY_CANDIDATES:
-                break
-        if len(candidates) >= MAX_QUERY_CANDIDATES:
-            break
+    candidates = _collect_candidates(index, resolved, groups or {"": None}, accepts, order)
     direct = sorted((uid for uid in candidates if not signals or hits(index.entities_by_uid[uid]) & signals), key=order)
     direct_limit = min(MAX_DIRECT_CANDIDATES, max(1, limit // 2))
     expanded_limit = min(MAX_EXPANDED_CANDIDATES, max(1, limit // 4))
@@ -399,26 +437,8 @@ def search(table, query: str, *, category: str | None = None, file: str | None =
         eligible = sorted((uid for uid in original if uid in index.entities_by_uid and accepts(uid)
                            and (not signals or page_signals(uid))), key=order)
         seeds = _balanced(eligible, slot_groups(eligible), MAX_SEEDS, index.metadata_by_uid)
-    neighbors, paths, pruned = set(), {}, 0
-    for seed in seeds:
-        seed_entities = index.entities_by_uid[seed]
-        edges = sorted(key for key in seed_entities if _kind(key) == "model" or (
-            not models and key in signals and _kind(key) in {"symbol", "interface"} and key not in _BROAD_SYMBOLS))
-        for key in edges:
-            eligible = [uid for uid in index.by_entity[key] if accepts(uid)]
-            eligible.sort(key=order)
-            for uid in eligible[:MAX_NEIGHBORS]:
-                if uid == seed:
-                    continue
-                shared = seed_entities.intersection(index.entities_by_uid[uid])
-                related = page_signals(uid)
-                # 只有型号页眉/单一通用总线,而无当前问题信号的邻居不扩展。
-                if (signals and not related) or (_kind(key) != "model" and len(shared - _BROAD_SYMBOLS) < 2):
-                    pruned += 1
-                    continue
-                neighbors.add(uid)
-                paths.setdefault(uid, {"seed_chunk_id": seed, "shared_entities": sorted(shared, key=lambda e: (
-                    _kind(e) == "model", -rarity(e), e))[:4]})
+
+    neighbors, paths, pruned = _expand_neighbors(index, seeds, models, signals, accepts, order, page_signals, rarity)
     expanded = _balanced(sorted(neighbors, key=order), slot_groups(neighbors), expanded_limit, index.metadata_by_uid, pages)
     status = "used" if direct_uids or expanded else "empty"
     selected = direct_uids + expanded

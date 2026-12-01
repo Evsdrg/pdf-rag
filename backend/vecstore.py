@@ -340,22 +340,30 @@ def coverage(db, main_table, slug: str) -> dict:
                 "files_partial": 0, "ratio": 0.0}
     uids = {r["uid"] for r in part.search().select(["uid"]).limit(part.count_rows())
             .to_arrow().to_pylist()} if "uid" in [f.name for f in part.schema] else set()
-    main_uids = {r["uid"] for r in main}
-    covered = main_uids & uids
-    files_total = len({r["file"] for r in main})
-    files_covered = len({r["file"] for r in main if r["uid"] in covered})
-    # 部分覆盖:该文件有块但没全覆盖
+    # 单遍扫描主表统计总块数、覆盖块数与逐文件覆盖状态,避免四次全表遍历
+    seen_main: set[str] = set()
+    blocks_covered = 0
     per_file_total: dict[str, int] = {}
     per_file_cov: dict[str, int] = {}
     for r in main:
-        per_file_total[r["file"]] = per_file_total.get(r["file"], 0) + 1
-        if r["uid"] in covered:
-            per_file_cov[r["file"]] = per_file_cov.get(r["file"], 0) + 1
-    partial = sum(1 for f, n in per_file_cov.items() if n < per_file_total.get(f, 0))
+        uid = r["uid"]
+        file_val = r["file"]
+        per_file_total[file_val] = per_file_total.get(file_val, 0) + 1
+        is_cov = uid in uids
+        if uid not in seen_main:
+            seen_main.add(uid)
+            if is_cov:
+                blocks_covered += 1
+        if is_cov:
+            per_file_cov[file_val] = per_file_cov.get(file_val, 0) + 1
+    blocks_total = len(seen_main)
+    files_total = len(per_file_total)
+    files_covered = len(per_file_cov)
+    partial = sum(1 for f, n in per_file_cov.items() if n < per_file_total[f])
     return {
         "slug": slug, "exists": True,
-        "blocks_covered": len(covered), "blocks_total": len(main_uids),
+        "blocks_covered": blocks_covered, "blocks_total": blocks_total,
         "files_covered": files_covered, "files_total": files_total,
         "files_partial": partial,
-        "ratio": (len(covered) / len(main_uids)) if main_uids else 1.0,
+        "ratio": (blocks_covered / blocks_total) if blocks_total else 1.0,
     }

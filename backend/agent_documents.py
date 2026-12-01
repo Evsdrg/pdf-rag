@@ -79,6 +79,36 @@ def page_error(page: int, total: int):
                                 details={"page": page, "total_pages": total})
 
 
+_FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+
+
+def _md_sections(pages: list[str]) -> list[dict]:
+    """提取 Markdown 伪页中的各级标题,跳过围栏代码块内的伪标题。"""
+    out: list[dict] = []
+    fenced = False
+    marker = ""
+    for page, text in enumerate(pages, 1):
+        offset = 0
+        for line in text.splitlines(keepends=True):
+            line_len = len(line)
+            fence = _FENCE_RE.match(line)
+            if fence:
+                ch = fence.group(1)[0]
+                if not fenced:
+                    fenced, marker = True, ch
+                elif ch == marker:
+                    fenced = False
+                offset += line_len
+                continue
+            match = None if fenced else _HEADING_RE.match(line)
+            if match:
+                out.append({"level": len(match.group(1)), "title": match.group(2),
+                            "page": page, "offset": offset})
+            offset += line_len
+    return out
+
+
 class Reader:
     def __init__(self, file: str):
         self.file = file
@@ -137,24 +167,8 @@ class Reader:
         return result
 
     def sections(self):
-        out = []
         if self.md is not None:
-            fenced = False
-            marker = ""
-            for page, text in enumerate(self.md, 1):
-                offset = 0
-                for line in text.splitlines(keepends=True):
-                    fence = re.match(r"^\s{0,3}(`{3,}|~{3,})", line)
-                    if fence:
-                        if not fenced:
-                            fenced, marker = True, fence.group(1)[0]
-                        elif fence.group(1)[0] == marker:
-                            fenced = False
-                    match = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line) if not fenced else None
-                    if match:
-                        out.append({"level": len(match.group(1)), "title": match.group(2),
-                                    "page": page, "offset": offset})
-                    offset += len(line)
+            out = _md_sections(self.md)
         else:
             out = [{"level": level, "title": title, "page": page, "offset": 0}
                    for level, title, page in self.doc.get_toc() if 1 <= page <= self.total]

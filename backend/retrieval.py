@@ -266,6 +266,19 @@ def _query_terms(query: str) -> tuple[list[str], set[str]]:
 
 # ==================== 片段窗口 ====================
 
+def _active_terms(terms: list[str], models: set[str]) -> tuple[str, ...]:
+    """预过滤并小写化参与窗口打分的查询词(排除型号 token)。"""
+    return tuple(t.lower() for t in terms if t.lower() not in models)
+
+
+def _score_active(seg: str, active: tuple[str, ...], bonus: float) -> float:
+    low = seg.lower()
+    sc = sum(1.0 for t in active if t in low)
+    if bonus and query_lex.VALUE_RE.search(seg):
+        sc += bonus
+    return sc
+
+
 def _score_window(seg: str, terms: list[str], models: set[str]) -> float:
     """窗口打分。
 
@@ -276,11 +289,7 @@ def _score_window(seg: str, terms: list[str], models: set[str]) -> float:
     含「数字+单位」给固定加分。不要改成按数值个数加权 —— 实测会让密集表格
     (修订史、多列表)反超真正的取值处。
     """
-    low = seg.lower()
-    sc = sum(1.0 for t in terms if t.lower() not in models and t.lower() in low)
-    if query_lex.VALUE_RE.search(seg):
-        sc += config.get("num_unit_bonus")
-    return sc
+    return _score_active(seg, _active_terms(terms, models), config.get("num_unit_bonus"))
 
 
 def _window_starts(length: int, width: int) -> list[int]:
@@ -293,14 +302,20 @@ def _window_starts(length: int, width: int) -> list[int]:
     return list(range(0, max(1, length - width + 1), step))
 
 
-def _best_window(text: str, query: str, width: int) -> tuple[int, float]:
+def _best_window(text: str, query: str, width: int, *,
+                 active: tuple[str, ...] | None = None,
+                 bonus: float | None = None) -> tuple[int, float]:
     """返回 (最佳窗口起点, 得分)。全部窗口无命中时得分为 0。"""
-    terms, models = _query_terms(query)
-    if not terms:
-        return 0, 0.0
+    if active is None:
+        terms, models = _query_terms(query)
+        if not terms:
+            return 0, 0.0
+        active = _active_terms(terms, models)
+    if bonus is None:
+        bonus = config.get("num_unit_bonus")
     best_st, best_sc = 0, 0.0
     for st in _window_starts(len(text), width):
-        sc = _score_window(text[st:st + width], terms, models)
+        sc = _score_active(text[st:st + width], active, bonus)
         if sc > best_sc:
             best_st, best_sc = st, sc
     return best_st, best_sc
@@ -327,14 +342,18 @@ def page_snippet(chunks: list[dict], query: str, width: int = 0) -> str:
     只对代表块取窗口会恰好漏掉参数值所在的那一块。
     """
     width = width or config.get("snippet_width")
+    terms, models = _query_terms(query)
+    active = _active_terms(terms, models)
+    bonus = config.get("num_unit_bonus")
     best_text, best_sc = "", -1.0
     for row in chunks:
         text = row["text"]
         if len(text) <= width:
-            terms, models = _query_terms(query)
-            st, sc = 0, _score_window(text, terms, models)
+            st, sc = 0, _score_active(text, active, bonus)
+        elif not terms:
+            st, sc = 0, 0.0
         else:
-            st, sc = _best_window(text, query, width)
+            st, sc = _best_window(text, query, width, active=active, bonus=bonus)
         if sc > best_sc:
             best_sc, best_text = sc, _render_window(text, st, width)
     if best_sc <= 0 and chunks:
@@ -456,7 +475,9 @@ def _substring_recall(table, term: str, limit: int, *, query: str = "", category
         mask = pc.and_(mask, pc.match_substring(df["file"], file.replace("\\", "/")))
     rows = df.filter(mask).to_pylist()
     terms, models = _query_terms(query)
-    return sorted(rows, key=lambda row: -_score_window(row["text"], terms, models))[:limit]
+    active = _active_terms(terms, models)
+    bonus = config.get("num_unit_bonus")
+    return sorted(rows, key=lambda row: -_score_active(row["text"], active, bonus))[:limit]
 
 
 # ==================== 候选收集 ====================

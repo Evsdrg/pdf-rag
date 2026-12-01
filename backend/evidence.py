@@ -41,6 +41,8 @@ def _window(row: dict, query: str, width: int, terms=None, models=None) -> tuple
         return 0, len(text)
     if terms is None or models is None:
         terms, models = retrieval._query_terms(query)
+    active = retrieval._active_terms(terms, models)
+    bonus = config.get("num_unit_bonus")
     best, score = (0, min(width, len(text))), -1.0
     starts = retrieval._window_starts(len(text), width)
     for offset in starts:
@@ -53,7 +55,7 @@ def _window(row: dict, query: str, width: int, terms=None, models=None) -> tuple
             boundary = text.rfind("\n", start, end)
             if boundary > start:
                 end = boundary + 1
-        candidate_score = retrieval._score_window(text[start:end], terms, models)
+        candidate_score = retrieval._score_active(text[start:end], active, bonus)
         if candidate_score > score:
             best, score = (start, end), candidate_score
     return best
