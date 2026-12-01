@@ -14,15 +14,22 @@ from pathlib import Path
 
 # 确定形态的敏感内容:内网地址、本机路径、已知账号、密钥材料。
 # 保守优先:宁可漏掉新形态,也不对正常文档误报。
+#
+# 注意:这里**不能写具体的口令字面量**——扫描器自己的源码也在被扫描范围内,
+# 写进去等于把口令永久留在版本库里(历史里已发生过一次)。口令类只匹配
+# "看起来像凭据"的形态,具体值由人在 review 时判断。
 PATTERNS = {
     "private_network": r"\b(?:10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+"
                        r"|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)\b",
-    "known_internal": r"REDACTED_PASSWORD|evsdrg@|sudo\s*密码|aosc-usb"
+    "known_internal": r"evsdrg@|sudo\s*密码|aosc-usb"
                       r"|/vol2/|/opt/helloworld|/home/cepvor",
     "private_key": r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
     "provider_token": r"\b(?:sk|gh[pousr])-[A-Za-z0-9_-]{16,}",
     "literal_credential": r"(?i)(?:api[_-]?key|admin_token|password|passwd|secret)"
                           r"\s*[:=]\s*[\"'][^\"'\s]{8,}[\"']",
+    # 部署脚本里的 `sshpass -p <值>` / `SSHPASS='<值>'`:口令必须只走环境,
+    # 不能出现在命令行或脚本正文里。
+    "inline_password": r"(?:sshpass\s+-p|SSHPASS=)\s*['\"]?[^\s'\"]{6,}",
 }
 
 _EXTERNAL = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
