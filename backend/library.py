@@ -289,10 +289,52 @@ def files_index(table) -> list[dict]:
     return cached("files", table, build)
 
 
+def normalize_category(category: str | None) -> str:
+    """规范化分类或子目录前缀（统一正斜杠并去掉首尾斜杠）。"""
+    return (category or "").replace("\\", "/").strip("/")
+
+
+def category_matches(row_category: str, row_file: str, filter_category: str | None) -> bool:
+    """判断单行记录是否命中分类条件：一级目录按 category 精确匹配，多级路径按 file 前缀匹配。"""
+    cat = normalize_category(filter_category)
+    if not cat:
+        return True
+    if "/" in cat:
+        return (row_file or "").startswith(cat + "/")
+    return row_category == cat
+
+
 def categories(table) -> list[str]:
     """全部类别目录(去重排序)。"""
     return cached("categories", table, lambda: sorted(
         {r["category"] for r in scan_columns(table, ["category"]) if r["category"]}))
+
+
+def category_tree(table) -> dict[str, list[str]]:
+    """按一级目录汇总所有出现过的多级子目录前缀（缓存按表版本自动失效）。"""
+    def build():
+        tree: dict[str, set[str]] = {cat: set() for cat in categories(table)}
+        for item in files_index(table):
+            top = item["category"]
+            if not top:
+                continue
+            bucket = tree.setdefault(top, set())
+            rel_dir = os.path.dirname(item["file"]).replace("\\", "/").strip("/")
+            parts = [p for p in rel_dir.split("/") if p]
+            for depth in range(2, len(parts) + 1):
+                if parts[0] == top:
+                    bucket.add("/".join(parts[:depth]))
+        return {top: sorted(subs) for top, subs in sorted(tree.items())}
+    return cached("category_tree", table, build)
+
+
+def category_prefixes(table) -> set[str]:
+    """全部有效分类与子目录前缀集合。"""
+    tree = category_tree(table)
+    out = set(categories(table))
+    for subs in tree.values():
+        out.update(subs)
+    return out
 
 
 def _streamed_arrow_bytes(table) -> int:

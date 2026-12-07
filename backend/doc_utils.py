@@ -40,12 +40,44 @@ _MD_COLOR_RE = re.compile(r"\$\\color\{#[0-9A-Fa-f]{3,8}\}\{([^}]*)\}\$")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 
 
+def split_md_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    """分离 Markdown 顶部 YAML frontmatter，仅用标准库解析顶层 key: value 标量。"""
+    raw = text.lstrip("\ufeff")
+    lines = raw.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() in ("---", "..."):
+            end_idx = idx
+            break
+    if end_idx is None:
+        return {}, text
+    meta: dict[str, str] = {}
+    for line in lines[1:end_idx]:
+        if line[:1] in (" ", "\t"):
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        key, val = stripped.split(":", 1)
+        key = key.strip().lower()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1].strip()
+        if key and val:
+            meta[key] = val
+    return meta, "".join(lines[end_idx + 1:])
+
+
 def clean_md(text: str) -> str:
     """Markdown → 适合嵌入的纯文本。
 
-    去掉图片引用(对文本检索是噪声)、还原 LaTeX 着色标记、把链接/加粗/行内代码
-    降为纯文本;表格(markdown 语法)与标题原样保留 —— 表格结构对检索有价值。
+    先剥离 YAML frontmatter，再去掉图片引用(对文本检索是噪声)、还原 LaTeX 着色标记、
+    把链接/加粗/行内代码降为纯文本;表格(markdown 语法)与标题原样保留 ——
+    表格结构对检索有价值。
     """
+    _, text = split_md_frontmatter(text)
     text = _MD_IMG_RE.sub("", text)
     text = _MD_COLOR_RE.sub(r"\1", text)
     text = _MD_LINK_RE.sub(r"\1", text)

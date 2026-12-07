@@ -591,10 +591,16 @@ class _PageText:
 def _extract_md(path: str, rel: str, category_dir: str) -> tuple:
     """Markdown 提取:按一级标题切伪页后分块,与 PDF 路径产出同构的元数据。"""
     meta = parse_meta(rel, category_dir)
-    # 标题:优先取首个一级标题,否则用型号
+    with open(path, encoding="utf-8", errors="ignore") as f:
+        fm, _ = doc_utils.split_md_frontmatter(f.read())
+    # 标题:优先 frontmatter title,其次首个一级标题,否则用型号
     outline = doc_utils.md_outline(path)
     h1 = next((o["title"] for o in outline if o["level"] == 1), "")
-    meta["title"] = h1 or meta.get("model_no", "")
+    meta["title"] = fm.get("title") or h1 or meta.get("model_no", "")
+    if not meta.get("version") and fm.get("version"):
+        meta["version"] = fm["version"]
+    if not meta.get("category") and fm.get("category"):
+        meta["category"] = fm["category"]
     chunks: list[tuple[str, int]] = []
     for number, page in enumerate(doc_utils.md_pages(path)):
         # 保留各级标题文字(仅去掉行首 # 标记):子标题常含 AT 指令、寄存器与章节名,

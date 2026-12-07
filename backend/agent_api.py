@@ -75,24 +75,31 @@ def list_files(category: str = "", file: str = "", model_no: str = "", kind: str
         raise library.LibraryError("kind 需为 pdf 或 md")
     table = require_table()
     files = library.files_index(table)
-    check_category(table, category)
+    cat = library.normalize_category(category)
+    check_category(table, cat)
     files = [{**f, "pages_basis": "indexed_max_page"} for f in files
-             if (not category or f["category"] == category)
+             if library.category_matches(f["category"], f["file"], cat)
              and (not file or file.replace("\\", "/").casefold() in f["file"].casefold())
              and (not model_no or model_no.casefold() in f["model_no"].casefold())
              and (not kind or f["kind"] == kind)]
-    scope = ("files", category, file, model_no, kind)
+    scope = ("files", cat, file, model_no, kind)
     revision = fingerprint((config.DB_PATH, table.version, files))
     return bounded_items(files, "files", response(), scope, revision, limit, cursor)
 
 
 def list_categories() -> dict:
-    values = library.categories(require_table())
-    return response(categories=values, count=len(values))
+    table = require_table()
+    values = library.categories(table)
+    return response(categories=values, count=len(values),
+                    subcategories=library.category_tree(table))
 
 
 def check_category(table, category: str):
-    if category and category not in library.categories(table):
+    cat = library.normalize_category(category)
+    if not cat:
+        return
+    valid = library.category_prefixes(table) if "/" in cat else library.categories(table)
+    if cat not in valid:
         raise library.LibraryError("该分类未在索引中找到,请先读取类别列表", code="CATEGORY_NOT_FOUND",
                                    details={"category": category})
 
@@ -104,8 +111,9 @@ def grep(pattern: str, category: str = "", file: str = "", max_hits: int = 20,
     if not pattern or len(pattern) > 300:
         raise library.LibraryError("pattern 需包含1–300个字符")
     table = require_table()
-    check_category(table, category)
-    return agent_grep.grep(table, pattern, category, file, max_hits, context, flex_separator, cursor)
+    cat = library.normalize_category(category)
+    check_category(table, cat)
+    return agent_grep.grep(table, pattern, cat, file, max_hits, context, flex_separator, cursor)
 
 
 def _identity(query: str, hits: list[dict]) -> tuple[list, list]:
@@ -139,8 +147,9 @@ def search(query: str, category: str = "", top_k: int = 5, file: str = "",
         raise library.LibraryError("structured 需为布尔值", details={"parameter": "structured"})
     diagnostics = {}
     table = require_table()
-    check_category(table, category)
-    hits = retrieval.search(table, query, category=category or None,
+    cat = library.normalize_category(category)
+    check_category(table, cat)
+    hits = retrieval.search(table, query, category=cat or None,
                             top_k=top_k, file=file or None, max_per_doc=max_per_doc,
                             mode=mode, rerank=rerank, structured=structured, diagnostics=diagnostics)
     hits = [dict(hit) for hit in hits]

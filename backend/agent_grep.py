@@ -11,8 +11,12 @@ def _normalize(text):
 
 def _where_clause(category: str, file: str) -> str | None:
     conds = []
-    if category:
-        conds.append(f"category = '{retrieval._sql_quote(category)}'")
+    cat = library.normalize_category(category)
+    if cat:
+        if "/" in cat:
+            conds.append(f"file LIKE '{retrieval._sql_quote(retrieval._like_literal(cat))}/%'")
+        else:
+            conds.append(f"category = '{retrieval._sql_quote(cat)}'")
     if file:
         conds.append(f"file LIKE '%{retrieval._sql_quote(retrieval._like_literal(file))}%'")
     return " AND ".join(conds) if conds else None
@@ -21,8 +25,12 @@ def _where_clause(category: str, file: str) -> str | None:
 def _filter_arrow(data, category: str, file: str):
     """PyArrow 侧字面兜底过滤,避免 DataFusion LIKE 差异或全量转 Python 字典。"""
     mask = None
-    if category:
-        mask = pc.equal(data["category"], category)
+    cat = library.normalize_category(category)
+    if cat:
+        if "/" in cat:
+            mask = pc.starts_with(data["file"], cat + "/")
+        else:
+            mask = pc.equal(data["category"], cat)
     if file:
         file_mask = pc.match_substring(data["file"], file.replace("\\", "/"))
         mask = file_mask if mask is None else pc.and_(mask, file_mask)

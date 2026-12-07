@@ -33,7 +33,7 @@ import time
 import httpx
 import pyarrow as pa
 
-from . import config, query_lex
+from . import config, library, query_lex
 from .doc_utils import product_label as _product_label
 
 log = logging.getLogger("pdfrag.retrieval")
@@ -469,8 +469,12 @@ def _substring_recall(table, term: str, limit: int, *, query: str = "", category
     df = _proj_table(table)
     mask = pc.or_(pc.match_substring(df["text"], term, ignore_case=True),
                   pc.match_substring(df["model_no"], term, ignore_case=True))
-    if category:
-        mask = pc.and_(mask, pc.equal(df["category"], category))
+    cat = library.normalize_category(category)
+    if cat:
+        if "/" in cat:
+            mask = pc.and_(mask, pc.starts_with(df["file"], cat + "/"))
+        else:
+            mask = pc.and_(mask, pc.equal(df["category"], cat))
     if file:
         mask = pc.and_(mask, pc.match_substring(df["file"], file.replace("\\", "/")))
     rows = df.filter(mask).to_pylist()
@@ -537,8 +541,12 @@ def _like_literal(file: str) -> str:
 def _apply_filter(query, category: str | None, file: str | None):
     """把过滤条件下推到 LanceDB,保证候选池规模不被过滤后截断。"""
     conds = []
-    if category:
-        conds.append(f"category = '{_sql_quote(category)}'")
+    cat = library.normalize_category(category)
+    if cat:
+        if "/" in cat:
+            conds.append(f"file LIKE '{_sql_quote(_like_literal(cat))}/%'")
+        else:
+            conds.append(f"category = '{_sql_quote(cat)}'")
     if file:
         conds.append(f"file LIKE '%{_sql_quote(_like_literal(file))}%'")
     return query.where(" AND ".join(conds)) if conds else query
@@ -552,7 +560,7 @@ def _accepts(row: dict, category: str | None, file: str | None) -> bool:
     (分区行滞后于主表)。这里只做粗筛以缩小回表范围,权威性由 _hydrate 保证:
     主表查不到的 uid 会被丢弃,所以冗余列陈旧不会放出错误结果。
     """
-    if category and row.get("category") != category:
+    if not library.category_matches(row.get("category", ""), row.get("file", ""), category):
         return False
     if file and file.replace("\\", "/") not in row.get("file", ""):
         return False
