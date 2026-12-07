@@ -728,7 +728,7 @@ def ensure_fts_index(table, *, replace: bool = False) -> None:
             pass
     import lancedb.index as LI
 
-    table.create_index("text", config=LI.FTS(), replace=True)
+    table.create_index("text", config=LI.FTS(base_tokenizer="icu"), replace=True)
 
 def schema() -> pa.schema:
     """主表 schema:元数据 + 文本,**不含向量**。
@@ -1013,6 +1013,8 @@ def main():
                     help="配合 --rebuild-vectors:重建前先清空**目标模型自己的**分区"
                          "(默认关闭)。名字里的 old 指该分区的旧数据,**不影响其他模型"
                          "的分区** —— 要清理某个模型的分区,只能把它设为当前模型后再重建")
+    ap.add_argument("--rebuild-fts", action="store_true",
+                    help="仅重建主表全文索引(切换/升级分词器时使用,不重提 PDF、不重算向量)")
     args = ap.parse_args()
 
     acquire_lock()
@@ -1242,6 +1244,14 @@ def _run(args):
                  "(它是「重建这个模型时是否先清空」的开关)")
     if args.rebuild_vectors:
         _run_rebuild_vectors(db, args)
+        return
+    if args.rebuild_fts:
+        if "chunks" not in vecstore.table_names(db):
+            sys.exit("chunks 主表不存在,请先执行全量入库")
+        table = db.open_table("chunks")
+        ensure_fts_index(table, replace=True)
+        _auto_optimize([("chunks", table)])
+        print("完成: 已重建主表全文索引 (base_tokenizer=icu)")
         return
 
     table, known = None, {}

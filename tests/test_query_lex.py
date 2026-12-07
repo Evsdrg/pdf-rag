@@ -120,6 +120,40 @@ class QueryLexTest(unittest.TestCase):
                                                 query="ICM-42605-HXY supply voltage", category="cat", file="Z_100%")
         self.assertEqual([row["uid"] for row in found], ["answer"])
 
+    def test_chinese_particle_splitting_and_icu_fts_recall(self):
+        import tempfile
+        import lancedb
+        from backend import ingest
+
+        terms, models = query_lex.query_terms("CH592的功耗")
+        self.assertEqual(models, {"ch592"})
+        self.assertEqual(terms, ["功耗"])
+
+        terms, _ = query_lex.query_terms("CH592的低功耗模式")
+        self.assertEqual(terms, ["低功", "功耗", "耗模", "模式"])
+
+        terms, _ = query_lex.query_terms("输入电压的范围")
+        self.assertEqual(terms, ["输入", "入电", "电压", "范围"])
+
+        terms, _ = query_lex.query_terms("LED灯")
+        self.assertEqual(terms, ["LED", "灯"])
+
+        docs = [
+            {"uid": "1", "file": "wch/CH592.pdf", "page": 1, "category": "mcu",
+             "model_no": "CH592", "c_id": "", "version": "", "title": "", "md5": "a",
+             "text": "CH592 支持低功耗睡眠模式和蓝牙 BLE 5.3 通信，供电电压范围 1.7V 至 3.6V。"},
+            {"uid": "2", "file": "esp/ESP32-C3.pdf", "page": 2, "category": "mcu",
+             "model_no": "ESP32-C3", "c_id": "", "version": "", "title": "", "md5": "b",
+             "text": "ESP32-C3 GPIO 中断配置与外部唤醒源说明，支持下降沿触发。"},
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = lancedb.connect(tmpdir)
+            tbl = db.create_table("chunks", docs, schema=ingest.schema())
+            ingest.ensure_fts_index(tbl)
+            for q, expected_uid in [("低功耗模式", "1"), ("CH592的低功耗模式", "1"), ("GPIO中断配置", "2")]:
+                res = tbl.search(q, query_type="fts").limit(2).to_list()
+                self.assertTrue(res and res[0]["uid"] == expected_uid, f"query={q!r} got {res}")
+
 
 if __name__ == "__main__":
     unittest.main()

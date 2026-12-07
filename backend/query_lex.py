@@ -119,7 +119,10 @@ def query_terms(query: str) -> tuple[list[str], set[str]]:
         if run.casefold() in models or any(part.casefold() in models for part in run.split("-")):
             continue
         if "\u4e00" <= run[0] <= "\u9fff":
-            terms.extend([run] if len(run) <= 3 else (run[i:i + 2] for i in range(len(run) - 1)))
+            parts = [p for p in re.split(r"[的了吗呢吧啊]+", run) if p]
+            for seg in parts:
+                if len(seg) >= 2 or len(parts) == 1:
+                    terms.extend([seg] if len(seg) <= 3 else (seg[i:i + 2] for i in range(len(seg) - 1)))
         elif len(run) >= 3 or _SYMBOL_RE.fullmatch(run):
             terms.append(run)
     return list(dict.fromkeys(terms)), models
