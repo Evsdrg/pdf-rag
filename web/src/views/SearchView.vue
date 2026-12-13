@@ -1,16 +1,19 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, shallowRef } from 'vue'
+import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import {
   NCard, NInput, NSelect, NButton, NTag, NSpace, NEmpty, NSpin, NSwitch, NDivider,
 } from 'naive-ui'
 import type { SelectOption } from 'naive-ui'
 import { useMessage } from 'naive-ui'
-import { docLabel, getCategories, searchDocs, pdfUrl } from '../api'
+import { useRoute, useRouter } from 'vue-router'
+import { docLabel, getCategories, parseExactFiles, searchDocs, pdfUrl } from '../api'
 import type { SearchHit, SearchResponse } from '../api'
 import PageDrawer from '../components/PageDrawer.vue'
 import StructuredEvidence from '../components/StructuredEvidence.vue'
 
 const message = useMessage()
+const route = useRoute()
+const router = useRouter()
 const q = ref('')
 const categories = ref<SelectOption[]>([])
 const category = ref<string | null>(null)
@@ -24,6 +27,7 @@ const rerank = ref(true)
 const structured = shallowRef(false)
 const topK = ref(8)
 const fileFilter = ref('')
+const exactFiles = computed(() => parseExactFiles(route.query.files))
 const history = ref<string[]>(JSON.parse(localStorage.getItem('search_history') || '[]'))
 
 /** 读页抽屉的目标(翻页/加载由 PageDrawer 自己负责) */
@@ -47,6 +51,19 @@ onMounted(async () => {
     message.warning('无法获取类别列表')
   }
 })
+
+// 文件范围不能等类别请求结束后才生效；同一页面切换路由时也要撤销旧范围的结果。
+watch(() => route.query, (params) => {
+  inFlight?.abort()
+  viewer.value = null
+  results.value = []
+  diagnostics.value = ''
+  timingSummary.value = ''
+  searched.value = false
+  q.value = typeof params.query === 'string' ? params.query : ''
+  if (q.value && exactFiles.value !== undefined) void run(q.value)
+}, { immediate: true })
+onScopeDispose(() => inFlight?.abort())
 
 function formatMs(value: number | undefined) {
   return typeof value === 'number' && Number.isFinite(value) ? `${Math.round(value)} ms` : ''
@@ -82,6 +99,10 @@ function timingLabel(response: SearchResponse) {
 
 const timingFootnote = '阶段时间彼此包含且不完全可加总；向量缓存只省嵌入调用，未缓存时仍可能执行向量检索和重排。'
 
+function setExactFiles(files?: string[]) {
+  void router.replace({ query: { ...route.query, query: q.value, files: JSON.stringify(files) } })
+}
+
 function pushHistory(query: string) {
   const h = [query, ...history.value.filter((x) => x !== query)].slice(0, 10)
   history.value = h
@@ -103,8 +124,9 @@ async function run(query?: string) {
   try {
     const response = await searchDocs(
       queryText, category.value || undefined, topK.value, mode.value, rerank.value,
-      fileFilter.value.trim() || undefined, 0, ctrl.signal, structured.value,
+      fileFilter.value.trim() || undefined, 0, ctrl.signal, structured.value, exactFiles.value,
     )
+    if (ctrl.signal.aborted) return
     results.value = response.results
     timingSummary.value = timingLabel(response)
     const structuredStatus = response.structured
@@ -124,7 +146,7 @@ async function run(query?: string) {
     if (results.value.length) pushHistory(queryText)
   } catch (e) {
     // 主动取消(用户又发起了新查询)不打扰用户
-    if ((e as Error).name === 'AbortError') return
+    if (ctrl.signal.aborted || (e as Error).name === 'AbortError') return
     message.error(`查询失败:${(e as Error).message}`)
   } finally {
     if (inFlight === ctrl) {
@@ -195,6 +217,13 @@ function fileBase(file: string) {
           <n-switch v-model:value="structured" aria-label="结构化扩展（实验）" />
         </n-space>
       </div>
+      <n-space v-if="exactFiles !== undefined" align="center" size="small" wrap>
+        <span class="opt-lbl">精确限定手册:</span>
+        <n-tag v-for="item in exactFiles" :key="item" size="small" closable
+          @close="setExactFiles(exactFiles?.filter((file) => file !== item))">{{ item }}</n-tag>
+        <n-tag v-if="!exactFiles.length" size="small" type="warning">范围为空，不检索任何手册</n-tag>
+        <n-button size="tiny" @click="setExactFiles()">取消精确限定</n-button>
+      </n-space>
 
       <template v-if="history.length">
         <n-space size="small" wrap>

@@ -16,7 +16,7 @@
 
 ### 2.1 准备配置
 
-要求 Python 3.13 和 [uv](https://docs.astral.sh/uv/)。前端 `web/dist` 已随仓库提供，不修改前端时不需要 Node.js。
+默认使用 Python 3.14；项目支持 Python 3.13 及以上版本，并使用 [uv](https://docs.astral.sh/uv/)。前端 `web/dist` 已随仓库提供，不修改前端时不需要 Node.js。
 
 ```bash
 cp .env.example .env
@@ -73,7 +73,7 @@ zstd -d pdf-rag-<日期>.tar.zst
 tar -xf pdf-rag-<日期>.tar
 ```
 
-也可在 Python 3.13 中解包**可信的自有交付包**：
+也可在 Python 3.13 或更高版本中解包**可信的自有交付包**：
 
 ```bash
 python -c "import tarfile,zstandard as z; f=open('pdf-rag-<日期>.tar.zst','rb'); tarfile.open(fileobj=z.ZstdDecompressor().stream_reader(f),mode='r|').extractall('.',filter='data')"
@@ -85,7 +85,7 @@ python -c "import tarfile,zstandard as z; f=open('pdf-rag-<日期>.tar.zst','rb'
 
 ## 4. 接入 MCP
 
-系统提供 10 个 `pdf_rag_*` 工具。MCP 与后端默认同进程、同端口挂载在 `/mcp`；也可独立以 stdio 运行。两种接入方式按需选择，不要求同时配置。
+系统提供 13 个 `pdf_rag_*` 工具。除本地手册查询外，还包括 3 个只读的元器件数据源工具；MCP 与后端默认同进程、同端口挂载在 `/mcp`；也可独立以 stdio 运行。两种接入方式按需选择，不要求同时配置。
 
 ### 4.1 Streamable HTTP
 

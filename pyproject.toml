@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "pdf-rag"
 version = "0.1.0"
@@ -6,14 +10,22 @@ readme = "README.md"
 requires-python = ">=3.13"
 # AGPL-3.0-or-later:直接依赖 PyMuPDF(MuPDF),它本身是 AGPL-3.0 双许可,
 # 故整体只能以 AGPL-3.0 分发(详见 README「许可证」)。
-license = { text = "AGPL-3.0-or-later" }
+license = "AGPL-3.0-or-later"
 dependencies = [
-    "fastapi>=0.141.1",
-    "fastmcp>=3.4.5",
-    "httpx>=0.28.1",
-    "lancedb>=0.36.0",
-    "pymupdf>=1.28.0",
-    "python-dotenv>=1.2.2",
-    "uvicorn>=0.52.1",
-    "zstandard>=0.25.0",
+    "fastapi>=0.168.0",
+    "fastmcp>=4.2.9",
+    "httpx>=0.29.0",
+    "lancedb>=0.42.1",
+    "pymupdf>=2.2",
+    "pymupdf-layout>=2.2",
+    "python-dotenv>=1.2.4",
+    "uvicorn>=0.56.0",
+    "zstandard>=0.26.0",
 ]
+
+[dependency-groups]
+test = ["httpx2>=2.18.1"]
+
+[tool.setuptools.packages.find]
+include = ["backend*"]
+namespaces = true

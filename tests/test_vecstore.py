@@ -1,4 +1,5 @@
 """向量分区:uid 唯一性、slug 契约区分、分区读写、覆盖率口径与向量索引。"""
+import random
 import shutil
 import tempfile
 import unittest
@@ -147,10 +148,10 @@ class VectorIndexTest(unittest.TestCase):
         return t
 
     def _rows(self, n):
-        # 方向各异的向量,避免重复导致 KMeans 退化
+        # 固定随机种子生成无周期的多样向量,避免 IVF 训练遇到重复/空簇。
+        rng = random.Random(0x5EED)
         return [{"uid": f"u{i}", "file": f"f{i}.pdf", "page": 0, "category": "",
-                 "md5": "", "vector": [float(i + 1), float((i * 7) % 11 + 1),
-                                       float((i * 3) % 5 + 1), 1.0]}
+                 "md5": "", "vector": [rng.uniform(-1.0, 1.0) for _ in range(4)]}
                 for i in range(n)]
 
     def test_no_index_by_default(self):

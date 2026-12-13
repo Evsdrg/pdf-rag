@@ -106,17 +106,23 @@ def reset_table():
 
     替换 `index.lance` 目录后,旧句柄指向已删除的 inode;不重置会一直读到旧数据。
     """
-    global _DB_CACHE, _TABLE_CACHE, _TABLE_VERSION, _ARROW_BYTES_CACHE
+    global _DB_CACHE, _TABLE_CACHE, _TABLE_VERSION, _ARROW_BYTES_CACHE, _META_CACHE
     _DB_CACHE = None
     _TABLE_CACHE = None
     _TABLE_VERSION = -1
     _ARROW_BYTES_CACHE = None
+    # 目录被替换后新表可以恰好与旧表同版本。旧请求即使稍后完成也只能写旧字典。
+    _META_CACHE = {}
 
 
 def source_inventory(indexed: list[dict]) -> dict:
     """只扫描文件名,对比源目录与索引;不读取手册正文,不访问上游。"""
-    root = os.path.realpath(config.PDF_ROOT)
-    if not os.path.isdir(root):
+    try:
+        internal, external = doc_utils.source_roots()
+    except ValueError as exc:
+        raise LibraryError(str(exc), code="SOURCE_UNAVAILABLE") from exc
+    roots = [(internal, ""), (external, doc_utils.EXTERNAL_FILE_PREFIX)]
+    if not os.path.isdir(internal):
         raise LibraryError("源手册目录不可读", code="SOURCE_UNAVAILABLE")
     source = {}
 
@@ -124,16 +130,27 @@ def source_inventory(indexed: list[dict]) -> dict:
         raise error
 
     try:
-        for directory, _, names in os.walk(root, onerror=fail):
-            for name in names:
-                kind = "md" if doc_utils.is_markdown(name) else "pdf" if name.lower().endswith(".pdf") else ""
-                if not kind:
-                    continue
-                full = os.path.join(directory, name)
-                if not os.path.isfile(full):
-                    continue
-                rel = os.path.relpath(full, root).replace(os.sep, "/")
-                source[rel] = kind
+        for root, prefix in roots:
+            if not os.path.isdir(root):
+                continue
+            for directory, subdirs, names in os.walk(root, onerror=fail):
+                subdirs[:] = [name for name in subdirs if name not in config.SKIP_DIRS]
+                for name in names:
+                    kind = "md" if doc_utils.is_markdown(name) else "pdf" if name.lower().endswith(".pdf") else ""
+                    if not kind:
+                        continue
+                    full = os.path.join(directory, name)
+                    if not os.path.isfile(full):
+                        continue
+                    rel = os.path.relpath(full, root).replace(os.sep, "/")
+                    if not prefix and rel.startswith(doc_utils.EXTERNAL_FILE_PREFIX):
+                        raise LibraryError(doc_utils.RESERVED_SOURCE_ERROR, code="SOURCE_UNAVAILABLE")
+                    logical = prefix + rel
+                    try:
+                        doc_utils.resolve_source(logical)
+                    except FileNotFoundError:
+                        continue
+                    source[logical] = kind
     except OSError:
         raise LibraryError("源手册目录扫描失败", code="SOURCE_UNAVAILABLE") from None
     indexed_paths = {item["file"].replace("\\", "/"): item["kind"] for item in indexed}
@@ -244,21 +261,22 @@ def scan_columns(table, columns: list[str]) -> list[dict]:
 # /api/files 与 /api/extract/report 各扫一遍全表(后者还要物化 text 列),
 # 而这两份数据只在 ingest 时变化 —— 用 table.version 做失效信号。
 # 放在 library 是为了让 HTTP(main.py)与同进程的 MCP(server.py)共享一份。
-_META_CACHE: dict[str, tuple[int, object]] = {}
+_META_CACHE: dict[str, tuple[object, int, object]] = {}
 
 
 def cached(key: str, table, produce):
-    """按 (key, table.version) 缓存 produce() 的结果。
+    """按 (key, 表句柄, table.version) 缓存 produce() 的结果。
 
     版本一变(ingest 增删)整项重建。并发请求可能各算一次,不影响正确性,
     代价远低于每次都扫全表。MCP_INPROC=1 时两侧进程内共享同一份。
     """
+    cache = _META_CACHE
     ver = table.version
-    hit = _META_CACHE.get(key)
-    if hit is not None and hit[0] == ver:
-        return hit[1]
+    hit = cache.get(key)
+    if hit is not None and hit[0] is table and hit[1] == ver:
+        return hit[2]
     val = produce()
-    _META_CACHE[key] = (ver, val)
+    cache[key] = (table, ver, val)
     return val
 
 
@@ -269,7 +287,7 @@ def files_index(table) -> list[dict]:
     """
     def build():
         records = scan_columns(
-            table, ["file", "category", "model_no", "c_id", "version", "md5", "page"])
+            table, ["file", "category", "model_no", "c_id", "version", "page"])
         seen: dict[str, dict] = {}
         for r in records:
             k = r["file"]

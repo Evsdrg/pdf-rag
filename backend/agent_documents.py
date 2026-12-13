@@ -6,7 +6,7 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
-import fitz
+import pymupdf as fitz
 
 from . import config, doc_utils, library
 from .agent_paging import (MAX_RESPONSE_BYTES, bounded_items, decode_cursor,
@@ -25,7 +25,7 @@ _EXTRACT_PARAMS = ("ocr_smart_filter", "ocr_min_chars", "ocr_backend", "ocr_mode
 
 def resolve(file: str) -> str:
     try:
-        full = doc_utils.resolve_under(config.PDF_ROOT, file)
+        full = doc_utils.resolve_source(file)
     except FileNotFoundError:
         raise library.NotFound("文件不存在或路径越界") from None
     if not Path(full).is_file():

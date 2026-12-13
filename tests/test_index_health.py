@@ -8,6 +8,7 @@
 "每块 400 字节"估算,把 768 维向量漏掉,2.2 倍的正常索引被误报成 28 倍。
 """
 import json
+import random
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,6 +20,11 @@ import lancedb.index as LI
 import pyarrow as pa
 
 from backend import ingest, library
+
+
+def _vector(row: int):
+    rng = random.Random(0x5EED + row)
+    return [rng.uniform(-1.0, 1.0) for _ in range(768)]
 
 
 def _chunks(n: int = 20):
@@ -49,7 +55,7 @@ class IndexHealthTest(unittest.TestCase):
         # 健康判定要求全文与向量索引都在,这里补齐向量分区与索引以模拟真实部署。
         part = self.db.create_table("vec_probe__768__", data=pa.Table.from_pylist(
             [{"uid": f"u{i}", "file": "cat/manual.pdf", "page": i, "category": "cat",
-              "model_no": "QMC6309", "vector": [0.01] * 768} for i in range(20)]))
+              "model_no": "QMC6309", "vector": _vector(i)} for i in range(20)]))
         # 用 IVF_FLAT:默认 IVF_PQ 需要 256 行才能训练,小夹具建不出来。
         part.create_index("vector", config=LI.IvfFlat(distance_type="cosine", num_partitions=1))
         health = library.index_health(self.table)
@@ -76,7 +82,7 @@ class IndexHealthTest(unittest.TestCase):
         # 建一个带 768 维向量的分区,模拟真实部署
         vec_rows = [{"uid": f"u{i}", "file": "cat/manual.pdf", "page": i,
                      "category": "cat", "model_no": "QMC6309",
-                     "vector": [0.01] * 768} for i in range(20)]
+                     "vector": _vector(i)} for i in range(20)]
         self.db.create_table("vec_probe__768__", data=pa.Table.from_pylist(vec_rows))
 
         with patch("lancedb.table.Table.to_arrow",
@@ -91,7 +97,7 @@ class IndexHealthTest(unittest.TestCase):
     def test_arrow_size_cache_avoids_repeat_scans(self):
         self.db.create_table("vec_probe__768__", data=pa.Table.from_pylist([
             {"uid": "u0", "file": "cat/manual.pdf", "page": 0, "category": "cat",
-             "model_no": "QMC6309", "vector": [0.01] * 768},
+             "model_no": "QMC6309", "vector": _vector(0)},
         ]))
         with patch.object(library, "_streamed_arrow_bytes",
                           wraps=library._streamed_arrow_bytes) as scan:

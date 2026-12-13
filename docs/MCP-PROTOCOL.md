@@ -17,7 +17,11 @@
 只表示本次桥接的运行诊断，不是抽取事实或答案置信度。省略或设为 false 时不构建实体桥；
 共享词法、来源保全与页面惩罚仍走当前修正版，不承诺与历史版本排序相同。
 
-`page_basis=physical` 指 PDF 物理页，从 1 开始，可能与印刷页码不同；`h1_section` 指 Markdown 一级标题伪页。文件列表的 `pages_basis=indexed_max_page` 表示索引内最大页号，不承诺原文件物理总页数。
+`pdf_rag_search.files` 可传最多 50 个逻辑文件路径，进行精确手册集合过滤。省略时不限定文件，`files: []` 表示零命中（对应 REST 的 `files=`），不会退回全库。原有 `file` 参数仍是字面子串，二者可同时使用。`external/...` 路径定位 `EXTERNAL_ROOT` 中的手册。等待共享检索时若收到 `SEARCH_INVALIDATED`，说明索引或缓存已重置，应重新发起查询。
+
+`provider_search`、`provider_part`、`provider_documents` 是独立的在线数据源工具，分别搜索候选、读取明确商品的详情、列出附件和本地绑定。只有启用的 Provider 才能请求；LCSC 默认关闭并且不会启动探测。它们不是手册检索通道，获取具体技术证据仍应使用 `pdf_rag_search/read_page`。
+
+`provider_documents` 只读。下载与入库通过 Web 管理界面执行并校验 `X-Admin-Token`；MCP 不暴露写工具。
 
 预期错误为 `error: {code, message, details}`。MCP 同时设置 `isError`；HTTP v2 映射为 4xx/5xx。常见码：`FILE_NOT_FOUND`、`PAGE_OUT_OF_RANGE`、`INVALID_ARGUMENT`、`INVALID_CURSOR`、`STALE_CURSOR`、`CATEGORY_NOT_FOUND`、`INDEX_NOT_FOUND`、`UNSUPPORTED_FORMAT`。未预期错误只返回安全摘要，细节留服务日志。HTTP 参数类型校验仍由 FastAPI 返回标准 422。
 
@@ -132,7 +136,7 @@ Web 与 pi 使用同一结构，不猜测旧数组响应。pi 安装与工具说
 MCP 的 Streamable HTTP 传输按 **无状态**（`stateless_http=True`）运行，内嵌模式与独立
 `server.py` 两种形态一致。服务端不分配、也不校验 `Mcp-Session-Id`，每个请求自包含。
 
-这样选的依据是代码事实：十个工具都不接收 FastMCP 的 `Context`，不使用 sampling、
+这样选的依据是代码事实：十三个工具都不接收 FastMCP 的 `Context`，不使用 sampling、
 elicitation、进度通知、资源订阅或服务端主动推送；续读游标本身是带 HMAC 签名的
 自包含结构（见 `backend/agent_paging.py`），跨请求不需要服务端记忆。会话不承载任何业务语义。
 
@@ -148,6 +152,6 @@ elicitation、进度通知、资源订阅或服务端主动推送；续读游标
 
 ## 7. 离线验收
 
-`tests/test_agent_protocol.py`、`test_agent_paging.py`、`test_agent_search.py`、`test_snippet.py` 覆盖 MCP 载荷、续读、版本失效、章节、OCR 回退、页图、空召回和来源偏移。`tests/test_mcp_stateless.py` 直接打 ASGI 传输层，断言不返回 `Mcp-Session-Id`、重复 `initialize` 均成功、携带任意旧 session id 仍返回 200（有状态模式下该用例会得到 `-32600 Session not found`），并保持 10 个工具与 `structured` 默认 false 的契约。夹具为临时文档，模型为确定性替身；协议测试禁网络连接。pi 扩展的适配测试在 `clients/pi/pdf-rag-pi/tests/`。
+`tests/test_agent_protocol.py`、`test_agent_paging.py`、`test_agent_search.py`、`test_snippet.py` 覆盖 MCP 载荷、续读、版本失效、章节、OCR 回退、页图、空召回和来源偏移。`tests/test_mcp_stateless.py` 直接打 ASGI 传输层，断言不返回 `Mcp-Session-Id`、重复 `initialize` 均成功、携带任意旧 session id 仍返回 200（有状态模式下该用例会得到 `-32600 Session not found`），并保持 13 个工具契约与 `structured` 默认 false；provider 查询仅在功能启用且用户调用时访问上游。夹具为临时文档，模型为确定性替身；协议测试禁网络连接。pi 扩展的适配测试在 `clients/pi/pdf-rag-pi/tests/`。
 
 这些测试不等于新的端到端检索质量分数。真实语料排序质量仍以 [BENCHMARKS.md](BENCHMARKS.md) 的评测方法为准，不以协议测试宣称准确率提升。

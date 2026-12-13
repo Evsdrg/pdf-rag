@@ -10,7 +10,7 @@
 就退化成**全量重建**(实测踩过,跑半小时才发现)。这里用 Python 读清单,
 路径保持完整。
 
-`--force` 不带参数等于全量重建,所以清单为空时直接退出,不调用 ingest。
+`--only` 只处理明确列出的文件,不会扫描或清理其他来源。
 """
 import argparse
 import pathlib
@@ -31,14 +31,15 @@ def main() -> None:
     files = [line.strip() for line in path.read_text(encoding="utf-8").splitlines()
              if line.strip()]
     if not files:
-        # 空清单会让 ingest 的 --force 变成"全部文件",必须先拦住
-        raise SystemExit("清单为空:拒绝执行(空 --force 等于全量重建)")
+        # 空清单没有目标文件,拒绝启动空任务。
+        raise SystemExit("清单为空:拒绝执行")
 
     print(f"待重提取 {len(files)} 个文件", flush=True)
     ingest.acquire_lock()
     try:
-        ingest._run(argparse.Namespace(rebuild=False, force=files,
-                                       rebuild_vectors=None, drop_old_vectors=False))
+        ingest._run(argparse.Namespace(rebuild=False, force=None, only=files,
+                                       rebuild_vectors=None, rebuild_fts=False,
+                                       drop_old_vectors=False))
     finally:
         ingest.release_lock()
     print("定向重提取结束", flush=True)

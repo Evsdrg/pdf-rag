@@ -26,7 +26,39 @@ def resolve_under(root: str, rel: str) -> str:
         raise FileNotFoundError(f"路径越界: {rel}")
     return full
 
+
+EXTERNAL_FILE_PREFIX = "external/"
+RESERVED_SOURCE_ERROR = "PDF_ROOT/external 是保留路径,请将外部手册放入 EXTERNAL_ROOT"
+
+
+def source_roots() -> tuple[str, str]:
+    """两个来源必须能独立扫描和写入,外部目录不能落在只读手册树内。"""
+    internal = os.path.realpath(config.PDF_ROOT)
+    external = os.path.realpath(config.EXTERNAL_ROOT)
+    try:
+        shared = os.path.commonpath((internal, external))
+    except ValueError:  # Windows 不同盘符
+        return internal, external
+    if os.path.normcase(shared) in (os.path.normcase(internal), os.path.normcase(external)):
+        raise ValueError("PDF_ROOT 与 EXTERNAL_ROOT 必须互不嵌套")
+    return internal, external
+
+
+def resolve_source(rel: str) -> str:
+    """按索引中的逻辑路径解析本地手册或外部来源文档。"""
+    normalized = rel.replace("\\", "/")
+    if normalized.startswith(EXTERNAL_FILE_PREFIX):
+        return resolve_under(config.EXTERNAL_ROOT, normalized[len(EXTERNAL_FILE_PREFIX):])
+    return resolve_under(config.PDF_ROOT, normalized)
+
+
+def source_relative(root: str, full: str, *, external: bool = False) -> str:
+    """生成跨平台稳定的索引路径;外部文件使用保留的 external/ 命名空间。"""
+    rel = os.path.relpath(full, root).replace(os.sep, "/")
+    return f"{EXTERNAL_FILE_PREFIX}{rel}" if external else rel
+
 # ---------- Markdown ----------
+
 
 MD_SUFFIXES = (".md", ".markdown")
 

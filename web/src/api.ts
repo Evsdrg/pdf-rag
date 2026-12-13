@@ -298,6 +298,12 @@ async function post<T>(path: string, body?: unknown): Promise<T> {
   return r.json() as Promise<T>
 }
 
+async function postWithHeader<T>(path: string, header: string, value: string): Promise<T> {
+  const r = await fetch(BASE + path, { method: 'POST', headers: { [header]: value } })
+  if (!r.ok) throw new Error(await errorText(r))
+  return r.json() as Promise<T>
+}
+
 async function del<T>(path: string): Promise<T> {
   const r = await fetch(BASE + path, { method: 'DELETE' })
   if (!r.ok) throw new Error(await errorText(r))
@@ -372,9 +378,25 @@ export function getSWR<T>(
 export function invalidateSWR(prefix = '') {
   for (const k of [...swr.keys()]) if (k.startsWith(prefix)) swr.delete(k)
 }
+
+/** 路由既接受手册关联页的 JSON 数组，也接受重复的 files 参数。仅缺省表示不限。 */
+export function parseExactFiles(raw: string | (string | null)[] | null | undefined): string[] | undefined {
+  if (raw === undefined) return undefined
+  let files: unknown = raw
+  if (typeof raw === 'string') {
+    try {
+      files = JSON.parse(raw)
+    } catch {
+      files = [raw]
+    }
+  }
+  if (!Array.isArray(files) || !files.every((file) => typeof file === 'string' && file.trim())) return []
+  return [...new Set(files)]
+}
+
 export const searchDocs = (
   q: string, category?: string, topK = 5, mode = 'mixed', rerank = true,
-  file?: string, maxPerDoc = 0, signal?: AbortSignal, structured = false,
+  file?: string, maxPerDoc = 0, signal?: AbortSignal, structured = false, files?: string[],
 ) => {
   const params = new URLSearchParams({
     query: q, top_k: String(topK), mode, rerank: String(rerank), structured: String(structured),
@@ -382,6 +404,9 @@ export const searchDocs = (
   if (category) params.set('category', category)
   if (file) params.set('file', file)
   if (maxPerDoc > 0) params.set('max_per_doc', String(maxPerDoc))
+  // REST 用 files= 表示显式空范围；省略该参数会变成全库检索。
+  if (files?.length === 0) params.set('files', '')
+  for (const item of files ?? []) params.append('files', item)
   return get<SearchResponse>('/v2/search?' + params.toString(), signal)
 }
 export const readPage = (file: string, page: number, signal?: AbortSignal, cursor = '') =>
@@ -478,6 +503,79 @@ export interface ImportResult {
   error?: string
 }
 
+export interface ProviderSummary {
+  provider: string
+  provider_product_id: string
+  manufacturer_part_number: string | null
+  manufacturer: string | null
+  description: string | null
+  package: string | null
+  product_url: string | null
+  datasheet_url: string | null
+  id?: number
+  product_sign_id?: string
+  catalog_id?: number
+  catalog_name?: string
+}
+
+export interface ProviderAttachment {
+  url: string
+  name: string | null
+  kind: string | null
+  size_bytes: number | null
+  external?: boolean
+  document_id: string
+  provider_index: number
+  already_imported?: boolean
+}
+
+export interface ProviderDocumentBinding {
+  provider: string
+  external_id: string
+  document_id: string
+  file: string
+  md5: string
+  sha256: string
+  name: string
+  kind: string
+  model_no: string
+  category: string
+  size: number
+  exists: boolean
+  indexed: boolean
+}
+
+export interface ProviderDocumentsResponse {
+  provider: string
+  product_id: string
+  attachments: ProviderAttachment[]
+  local_documents: ProviderDocumentBinding[]
+  warnings?: ApiWarning[]
+}
+
+export const getProviders = () => get<{ providers: { name: string; enabled: boolean }[] }>('/providers')
+export const searchProvider = (provider: string, query: string, limit = 30) =>
+  get<{ query: string; candidates: ProviderSummary[] }>(
+    `/providers/${encodeURIComponent(provider)}/search?` +
+    new URLSearchParams({ query, limit: String(limit) }))
+export const getProviderProduct = (provider: string, productId: string) =>
+  get<{ detail: ProviderSummary & { attributes: Record<string, unknown> }; warnings?: ApiWarning[];
+    price_stock: { stock_quantity: number | null; currency: string;
+      price_tiers: { minimum_quantity: number; unit_price: string; end_number?: number }[] } | null }>(
+    `/providers/${encodeURIComponent(provider)}/products/${encodeURIComponent(productId)}`)
+export const getProviderDocuments = (provider: string, productId: string) =>
+  get<ProviderDocumentsResponse>(
+    `/providers/${encodeURIComponent(provider)}/products/${encodeURIComponent(productId)}/documents`)
+export const syncProviderDocuments = (provider: string, adminToken: string) =>
+  postWithHeader<{ ok: boolean; started: boolean }>(
+    `/providers/${encodeURIComponent(provider)}/sync`, 'X-Admin-Token', adminToken)
+export const importProviderDocument = (provider: string, productId: string,
+  documentId: string, adminToken: string) => postWithHeader<{
+    ok: boolean; file: string; indexed: boolean; ingest_started: boolean;
+    pending_indexing?: boolean; pages?: number; bytes: number; sha256: string
+  }>(`/providers/${encodeURIComponent(provider)}/products/${encodeURIComponent(productId)}/import/${encodeURIComponent(documentId)}`,
+    'X-Admin-Token', adminToken)
+
 export const configExportUrl = () => `${BASE}/export/config`
 
 /** 把本地配置 JSON 推给后端应用 */
@@ -485,9 +583,10 @@ export const importConfig = (payload: unknown) =>
   post<{ ok: boolean; specs: Record<string, ConfigSpec> }>('/import/config', payload)
 
 export const listBundles = () => get<BundleEntry[]>('/export/bundles')
-export const buildBundle = (includeDocs: boolean, level: number) =>
-  post<{ path: string; bytes: number; documents: number; elapsed: number }>(
-    `/export/bundle?include_docs=${includeDocs}&level=${level}`)
+export const buildBundle = (includeDocs: boolean, level: number, includeExternal = false) =>
+  post<{ path: string; bytes: number; documents: number; external_documents: number;
+    includes_external_documents: boolean; elapsed: number }>(
+    `/export/bundle?include_docs=${includeDocs}&include_external=${includeExternal}&level=${level}`)
 export const deleteBundle = (name: string) =>
   del<{ ok: boolean }>(`/export/bundle?name=${encodeURIComponent(name)}`)
 export const bundleDownloadUrl = (name: string) =>
@@ -495,8 +594,17 @@ export const bundleDownloadUrl = (name: string) =>
 
 export const inspectBundle = (name: string) =>
   post<InspectResult>('/import/inspect', { name })
+export function bundleImportBlocker(
+  check: Pick<InspectResult, 'blocking_if_apply' | 'blocking_if_keep'>,
+  restoreDocs: boolean, replaceIndex: boolean, applyProvider: boolean,
+): string {
+  // blocking_if_apply 只含通用格式/版本校验；保留本地模型时才额外校验向量分区。
+  if (!replaceIndex) return check.blocking_if_apply || (restoreDocs ? '' : '未指定要恢复的内容')
+  return applyProvider ? check.blocking_if_apply : check.blocking_if_keep
+}
+
 export const applyBundle = (
   name: string, restoreDocs: boolean, replaceIndex: boolean, applyProvider: boolean,
 ) => post<ImportResult>('/import/bundle', {
-  name, restore_docs: restoreDocs, replace_index: replaceIndex, apply_provider: applyProvider,
+  name, restore_docs: restoreDocs, replace_index: replaceIndex, apply_provider: replaceIndex && applyProvider,
 })

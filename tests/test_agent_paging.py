@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import fitz
+import pymupdf as fitz
 
 from backend import agent_api, agent_documents, agent_paging, config, library
 from tests.support import override_config

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import fitz
+import pymupdf as fitz
 
 from backend import doc_utils, ingest, ocr_policy
 from tests.support import override_config

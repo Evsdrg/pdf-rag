@@ -5,9 +5,10 @@ import socket
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-import fitz
+import pymupdf as fitz
 from fastapi import FastAPI, Response
 from fastapi.testclient import TestClient
 from fastmcp import Client
@@ -32,6 +33,8 @@ class ProtocolTest(unittest.TestCase):
         app = FastAPI()
         app.include_router(agent_routes.router)
         self.client = TestClient(app)
+        self.client.__enter__()
+        self.addCleanup(self.client.__exit__, None, None, None)
 
     def test_page_reference_and_safe_errors(self):
         data = self.client.get("/api/v2/page", params={"file": "guide.md", "page": 2}).json()
@@ -89,11 +92,100 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(enabled["structured"], {"enabled": True, "status": "empty"})
         self.assertEqual(enabled["timings_ms"], {"total": 0.1})
         self.assertEqual(enabled["upstream"]["embedding_cache_misses"], 0)
-        self.assertEqual(len(tools), 10)
+        self.assertEqual(len(tools), 13)
         self.assertEqual(len(mcp_result.content), 1)
         self.assertIsNone(mcp_result.structured_content)
         self.assertEqual(json.loads(mcp_result.content[0].text), enabled)
         self.assertFalse(mcp_result.is_error)
+
+    def test_exact_files_query_parameter_reaches_retrieval_without_changing_file_substring(self):
+        captured = {}
+
+        def search(*args, **kwargs):
+            captured.update(kwargs)
+            kwargs["diagnostics"].update(
+                structured={"enabled": False, "status": "disabled"},
+                timings_ms={"total": 0.1},
+                upstream={"embedding_cache_hits": 0, "embedding_cache_misses": 0},
+                degraded=[], warnings=[],
+            )
+            return []
+
+        with patch.object(agent_api, "require_table", return_value=object()), \
+             patch.object(agent_api, "check_category"), \
+             patch.object(agent_api.retrieval, "search", side_effect=search):
+            response = self.client.get("/api/v2/search", params=[
+                ("query", "ABC123"), ("file", "family"),
+                ("files", "external/lcsc/C123/manual.pdf"), ("files", "family/C123.pdf"),
+            ])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(captured["file"], "family")
+        self.assertEqual(captured["files"], ["external/lcsc/C123/manual.pdf", "family/C123.pdf"])
+
+    def test_empty_files_scope_is_distinct_from_omission_in_rest_and_mcp(self):
+        async def run():
+            async with Client(server.mcp) as client:
+                empty = await client.call_tool("pdf_rag_search", {**args, "files": []})
+                default = await client.call_tool("pdf_rag_search", args)
+                return json.loads(empty.content[0].text), json.loads(default.content[0].text)
+
+        args = {"query": "voltage", "structured": True}
+        hit = {"file": "guide.md", "page": 1}
+        self.addCleanup(agent_api.retrieval.reset_cache)
+        with patch.object(agent_api, "require_table", return_value=SimpleNamespace(version=7)), \
+             patch.object(agent_api.retrieval, "_search_uncached", return_value=([hit], True)) as recall, \
+             override_config(query_cache_ttl=60, query_cache_size=8):
+            default = self.client.get("/api/v2/search", params=args).json()
+            empty = self.client.get("/api/v2/search", params={**args, "files": ""})
+            mcp_empty, mcp_default = asyncio.run(run())
+        self.assertEqual(empty.status_code, 200)
+        for payload in (empty.json(), mcp_empty):
+            self.assertEqual(payload["results"], [])
+            self.assertEqual(payload["counts"], {"candidates": 0, "returned": 0})
+            self.assertEqual(payload["structured"], {"enabled": True, "status": "empty"})
+            self.assertEqual(payload["degraded"], [])
+            self.assertFalse(payload["cached"])
+        self.assertEqual(default["results"], [hit])
+        self.assertEqual(mcp_default["results"], [hit])
+        self.assertTrue(mcp_default["cached"])
+        self.assertEqual(recall.call_count, 1)
+        self.assertIsNone(recall.call_args.args[-1])
+
+    def test_empty_path_mixed_with_valid_files_is_invalid_on_both_transports(self):
+        async def run():
+            async with Client(server.mcp) as client:
+                return await client.call_tool("pdf_rag_search", args, raise_on_error=False)
+
+        args = {"query": "voltage", "files": ["guide.md", ""]}
+        with patch.object(agent_api, "require_table") as table:
+            response = self.client.get("/api/v2/search", params=args)
+            mcp_result = asyncio.run(run())
+        table.assert_not_called()
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"]["code"], "INVALID_ARGUMENT")
+        self.assertTrue(mcp_result.is_error)
+        self.assertEqual(json.loads(mcp_result.content[0].text), response.json())
+
+    def test_reset_during_table_lookup_invalidates_search_without_retry(self):
+        def old_table():
+            agent_api.retrieval.reset_cache()
+            return object()  # 旧句柄不再支持访问 version。
+
+        async def run():
+            async with Client(server.mcp) as client:
+                return await client.call_tool("pdf_rag_search", args, raise_on_error=False)
+
+        args = {"query": "voltage"}
+        with patch.object(agent_api, "require_table", side_effect=old_table) as table, \
+             patch.object(agent_api.retrieval, "_search_uncached") as recall:
+            response = self.client.get("/api/v2/search", params=args)
+            mcp_result = asyncio.run(run())
+        self.assertEqual(table.call_count, 2)
+        recall.assert_not_called()
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["error"]["code"], "SEARCH_INVALIDATED")
+        self.assertTrue(mcp_result.is_error)
+        self.assertEqual(json.loads(mcp_result.content[0].text), response.json())
 
     def test_structured_fields_survive_single_payload_and_response_budget(self):
         reference = {"chunk_id": "c", "index_md5": "m", "start_offset": 0, "end_offset": 20,
@@ -160,6 +252,7 @@ class ProtocolTest(unittest.TestCase):
                  {"file": "missing.pdf", "kind": "pdf", "chunks": 1, "category": "docs"}]
         with patch("backend.agent_api.library.get_table", return_value=object()), \
              patch("backend.agent_api.library.files_index", return_value=files), \
+             patch("backend.agent_api.library.index_health", return_value={"status": "ok"}), \
              patch.object(config, "DB_PATH", str(self.root / "index.lance")):
             data = agent_api.status()
         self.assertEqual((data["source_files"], data["indexed_files"], data["unindexed_files"]), (2, 2, 1))
@@ -173,6 +266,7 @@ class ProtocolTest(unittest.TestCase):
         files = [{"file": "guide.md", "kind": "md", "chunks": 2, "category": "docs"}]
         with patch("backend.agent_api.library.get_table", return_value=object()), \
              patch("backend.agent_api.library.files_index", return_value=files), \
+             patch("backend.agent_api.library.index_health", return_value={"status": "ok"}), \
              patch("backend.library.os.walk", side_effect=PermissionError("private path")), \
              patch.object(config, "DB_PATH", str(self.root / "index.lance")):
             data = agent_api.status()
@@ -214,9 +308,9 @@ class ProtocolTest(unittest.TestCase):
         def status():
             return {"text": "x" * 2000}
 
-        client = TestClient(SelectiveGZip(app))
-        self.assertNotEqual(client.get("/api/v2/render").headers.get("content-encoding"), "gzip")
-        self.assertEqual(client.get("/api/v2/status").headers.get("content-encoding"), "gzip")
+        with TestClient(SelectiveGZip(app)) as client:
+            self.assertNotEqual(client.get("/api/v2/render").headers.get("content-encoding"), "gzip")
+            self.assertEqual(client.get("/api/v2/status").headers.get("content-encoding"), "gzip")
 
 
 if __name__ == "__main__":

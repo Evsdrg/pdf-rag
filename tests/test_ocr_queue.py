@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-import fitz
+import pymupdf as fitz
 
 from backend import config, ingest, ocr, ocr_queue
 from tests.support import override_config

@@ -6,7 +6,7 @@ import threading
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
 
-import fitz
+import pymupdf as fitz
 
 from . import config
 

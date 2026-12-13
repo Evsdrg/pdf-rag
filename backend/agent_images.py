@@ -2,7 +2,7 @@
 import json
 import math
 
-import fitz
+import pymupdf as fitz
 
 from . import agent_documents, library
 

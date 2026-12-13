@@ -10,6 +10,7 @@ run_backend.lock
 run_state.json
 ingest_history.json
 ingest.lock
+ingest.lock.guard
 
 # 本机运行产物
 .venv/

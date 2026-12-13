@@ -36,11 +36,15 @@ Web「索引状态」页顶部的「索引健康」卡把上述覆盖差异与 `
 ### 1.2 常用索引命令
 
 ```bash
-# 增量：按 MD5 处理新增/变化文件，并移除已删除文件的索引
+# 增量
 uv run python -m backend.ingest
 
-# 强制重提取指定文件（含 OCR 策略）；路径相对 PDF_ROOT
-uv run python -m backend.ingest --force "01_传感器/example.pdf"
+# 只重提取明确选中的普通或 external/ 手册,不会扫描或清理其他文件
+uv run python -m backend.ingest --only "01_传感器/example.pdf"
+uv run python -m backend.ingest --only "external/LCSC/C123/C123_LCSC_ABC123_规格书.pdf"
+
+# 仅同步外部来源命名空间,不会把 PDF_ROOT 文件判成删除
+uv run python -m backend.external_ingest
 
 # 重建主表文本；向量分区不动，提取配置与分块结果不变时 uid 保持稳定
 uv run python -m backend.ingest --rebuild
@@ -49,7 +53,7 @@ uv run python -m backend.ingest --rebuild
 uv run python -m backend.ingest --rebuild-vectors <同名模型>
 ```
 
-也可在 Web「索引状态」触发增量，或在「文件库」选择指定文件重跑。索引任务使用锁防止并发写入，不要绕过锁同时启动多个任务。
+普通增量同步只管理 `PDF_ROOT` 的文件；外部来源使用独立的 `EXTERNAL_ROOT` 和 `external/...` 索引命名空间，由 `backend.external_ingest` 单独同步。两根路径必须互不嵌套，`PDF_ROOT/external/` 为保留路径。Web「重新提取所选」与 `/api/ingest/files` 使用 `--only`，只处理所列文件，不推断删除或扫描全库。所有写入任务共用同一把 ingest 锁。
 
 换模型时，普通增量只覆盖变化文件；需要完整迁移才使用 `--rebuild-vectors`。`--drop-old-vectors` 默认关闭，仅清理目标模型自己的分区，详见[配置说明](CONFIGURATION.md#更换或新增模型)。
 
@@ -108,10 +112,11 @@ curl -X POST -H "Content-Type: application/json" \
   http://127.0.0.1:8100/api/import/bundle
 ```
 
-导入前会备份现有索引到 `index.lance.bak-<时间戳>`。预检不通过时先解决模型、维度、输入类型或路径冲突，不要用重复调用绕过校验。
+数据包的 `include_external` 默认关闭；开启后只导出与实际打包的 PDF 路径、内容都匹配的商品关联。若商品复用了普通手册，须同时勾选普通手册和外部资料才会携带该关联。商品关联按文件内容 MD5/SHA-256 校验后合并，库存与价格缓存不随包携带。旧包无外部来源字段时按原 PDF_ROOT 语料处理。
 
-- `apply_provider=true`：应用包内服务配置，使数据与契约重新配对。
-- 不应用且本地模型与包内不一致：可能明确拒绝导入，避免跨向量空间混用。
+- `replace_index=false, restore_docs=true`：只补手册及其关联，不写入包内设置，不切换嵌入服务，也不要求向量模型一致。恢复前先核验整批文件；同路径同内容跳过，内容不同则报冲突，不会先写入前面几份。
+- 替换索引且 `apply_provider=true`：应用包内服务配置，使数据与契约重新配对。
+- 替换索引时不应用且本地模型与包内不一致：可能明确拒绝导入，避免跨向量空间混用。
 - `restore_docs` 与 `replace_index` 是不同选择，应分别确认，不能把“保留手册”理解成“保留旧索引”。
 - 备份、原索引和手册都是潜在唯一副本，清理前逐路径确认，不能通配删除。
 
@@ -145,7 +150,7 @@ curl -X POST -H "Content-Type: application/json" \
 
 ### 文件存在但读不了
 
-只接受 `PDF_ROOT` 内的相对路径，路径穿越会被拒绝。PDF 页码从 1 开始且是物理页；Markdown 按一级标题形成伪页。损坏或加密文档会返回结构化错误，不应把异常文本当作手册内容。
+普通相对路径在 `PDF_ROOT` 中解析，`external/` 前缀在 `EXTERNAL_ROOT` 中解析；不能越过各自根目录。PDF 页码从 1 开始且是物理页；Markdown 按一级标题形成伪页。损坏或加密文档会返回结构化错误，不应把异常文本当作手册内容。
 
 ### Web 或进程问题
 

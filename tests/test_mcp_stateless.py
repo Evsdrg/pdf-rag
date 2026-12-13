@@ -2,9 +2,9 @@
 
 背景(2026-11-05 线上故障):服务端默认的有状态会话只存在进程内存里,
 容器一重启,客户端拿着旧的 Mcp-Session-Id 继续请求就会收到
-`-32600 Session not found`。本项目的十个工具都不接收 Context,不使用
+`-32600 Session not found`。本项目的十三个工具都不接收 Context,不使用
 sampling / elicitation / 进度通知 / 资源订阅,分页游标也是 HMAC 自包含的,
-所以会话不承载任何业务语义,应当关闭。
+所以会话不承载任何业务语义；新增的 provider 工具同样不接收 Context。
 
 这些测试直接打 ASGI 传输层,而不是 `fastmcp.Client` 的内存传输——
 后者根本不会产生 Mcp-Session-Id,测不到线上故障的那条路径。
@@ -90,15 +90,19 @@ class StatelessHTTPTest(unittest.TestCase):
         self.assertNotIn("error", messages[0])
 
     def test_tools_list_shape_unchanged(self):
-        """无状态化不应改变工具契约:仍是 10 个工具,schema_version 语义不变。"""
+        """无状态化不应改变工具契约:13 个工具与 schema_version 语义稳定。"""
         request = {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}
         response = self.client.post("/", json=request, headers=ACCEPT)
         tools = _parse_sse(response.text)[0]["result"]["tools"]
-        self.assertEqual(len(tools), 10)
-        names = {tool["name"] for tool in tools}
-        self.assertIn("pdf_rag_search", names)
-        search = next(tool for tool in tools if tool["name"] == "pdf_rag_search")
+        self.assertEqual(len(tools), 13)
+        by_name = {tool["name"]: tool for tool in tools}
+        for name in ("pdf_rag_provider_search", "pdf_rag_provider_part", "pdf_rag_provider_documents"):
+            with self.subTest(tool=name):
+                self.assertIs(by_name[name]["annotations"]["readOnlyHint"], True)
+        search = by_name["pdf_rag_search"]
         properties = search["inputSchema"]["properties"]
+        self.assertIn("files", properties)
+        self.assertNotIn("files", search["inputSchema"]["required"])
         # structured 必须仍在 schema 里,且默认关闭
         self.assertIn("structured", properties)
         self.assertIs(properties["structured"].get("default"), False)

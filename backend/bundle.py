@@ -6,6 +6,7 @@
     index/               LanceDB 索引目录原样打包
     docs/<相对路径>       索引引用到的 PDF,保持相对路径
     settings.json        可调参数的运行时覆盖
+    source_bindings.json  可选,仅随明确选择的原件携带的商品关联
 
 设计要点:
 
@@ -16,8 +17,10 @@
 * **导入不盲覆盖**。先备份现有索引再替换;已存在且 md5 相同的 PDF 跳过不重复写。
 * **tar 成员路径做穿越校验**,防止 `../` 写到目标目录之外。
 """
+import hashlib
 import json
 import os
+import re
 import shutil
 import tarfile
 import tempfile
@@ -27,7 +30,7 @@ from pathlib import Path
 
 import zstandard as zstd
 
-from . import config, library
+from . import config, doc_utils, library, provider_bindings
 
 BUNDLE_FORMAT = "pdf-rag-bundle"
 BUNDLE_VERSION = 1
@@ -35,6 +38,7 @@ MANIFEST_NAME = "manifest.json"
 INDEX_ARCNAME = "index"
 DOCS_ARCNAME = "docs"
 SETTINGS_NAME = "settings.json"
+SOURCE_BINDINGS_NAME = "source_bindings.json"
 DEFAULT_LEVEL = 10
 _TRUTHY = ("1", "true", "yes", "on")
 
@@ -80,13 +84,20 @@ def _indexed_files() -> list[dict]:
     db = lancedb.connect(config.DB_PATH)
     if "chunks" not in vecstore.table_names(db):
         return []
-    rows = db.open_table("chunks").to_arrow().select(
-        ["file", "page", "md5"]).to_pylist()
+    rows = library.scan_columns(db.open_table("chunks"), ["file", "page", "md5"])
     agg: dict[str, dict] = {}
     for r in rows:
-        item = agg.setdefault(r["file"], {"file": r["file"], "md5": r["md5"], "pages": 0})
+        rel = r["file"].replace("\\", "/")
+        if rel not in agg:
+            agg[rel] = {"file": rel, "md5": r["md5"], "pages": 0,
+                        "origin": _origin(rel)}
+        item = agg[rel]
         item["pages"] = max(item["pages"], int(r["page"]) + 1)
     return sorted(agg.values(), key=lambda x: x["file"])
+
+
+def _origin(rel: str) -> str:
+    return "external" if rel.startswith(doc_utils.EXTERNAL_FILE_PREFIX) else "pdf_root"
 
 
 def _embedding_dim() -> int | None:
@@ -183,20 +194,78 @@ def _chunk_count() -> int:
     db = lancedb.connect(config.DB_PATH)
     if "chunks" not in vecstore.table_names(db):
         return 0
-    return db.open_table("chunks").to_arrow().num_rows
+    return db.open_table("chunks").count_rows()
+
+
+def _selected_documents(docs: list[dict], *, include_internal: bool,
+                        include_external: bool) -> dict[str, str]:
+    """始终以逻辑路径划分来源,不让清单里的 origin 把文件指向另一处。"""
+    doc_utils.source_roots()
+    if not isinstance(docs, list):
+        raise ValueError("包内文档清单格式无效")
+    selected = {}
+    for doc in docs:
+        if not isinstance(doc, dict) or not isinstance(doc.get("file"), str):
+            raise ValueError("包内文档清单格式无效")
+        rel = doc["file"].replace("\\", "/")
+        if ("\x00" in rel or re.match(r"^[A-Za-z]:", rel)
+                or any(part in ("", ".", "..") for part in rel.split("/"))):
+            raise ValueError(f"包内文档路径无效: {rel}")
+        origin = _origin(rel)
+        if doc.get("origin", origin) != origin:
+            raise ValueError(f"包内文档来源与路径不符: {rel}")
+        if not (include_external if origin == "external" else include_internal):
+            continue
+        if rel in selected:
+            raise ValueError(f"包内文档路径重复: {rel}")
+        selected[rel] = doc.get("md5")
+    return selected
+
+
+def _selected_bindings(payload: dict, manifest: dict, docs_dir: Path | None = None) -> dict:
+    """只认所选 PDF 的原路径和索引 MD5,不借同内容副本改绑。"""
+    selected = _selected_documents(manifest.get("documents", []),
+                                   include_internal=manifest.get("includes_documents", False),
+                                   include_external=manifest.get("includes_external_documents", False))
+    matches = {}
+    rows = []
+    for row in payload["bindings"]:
+        rel = row.get("file") if isinstance(row, dict) else None
+        if (not isinstance(rel, str) or not rel.lower().endswith(".pdf") or rel not in selected
+                or not isinstance(row.get("md5"), str) or selected[rel] != row["md5"]
+                or not isinstance(row.get("sha256"), str)):
+            continue
+        if docs_dir is not None:
+            # 导入:清单列出整个索引,只接收有随包原件的关联。目标双哈希由 merge_payload 校验。
+            if not (docs_dir / rel).is_file():
+                continue
+        else:
+            # 导出:多个商品可共用同一原件,同一内容只校验一次。
+            key = (rel, row["md5"], row["sha256"])
+            if key not in matches:
+                matches[key] = provider_bindings.matches(rel, row)
+            if not matches[key]:
+                continue
+        rows.append(row)
+    return {"version": payload.get("version"), "bindings": rows}
 
 
 # ==================== 导出 ====================
 
 def export_bundle(dest: Path, include_docs: bool = True, level: int = DEFAULT_LEVEL,
-                  progress=None) -> dict:
-    """打包索引(可选含 PDF)到 `dest`(.tar.zst)。返回统计信息。"""
+                  progress=None, include_external: bool = False) -> dict:
+    """打包索引与可选手册;外部来源文档需单独明确选择。"""
     def say(msg: str):
         if progress:
             progress(msg)
 
     manifest = _manifest()
     manifest["includes_documents"] = bool(include_docs)
+    manifest["includes_external_documents"] = bool(include_external)
+    # 关闭外部来源时连商品关联文件也不读,普通 PDF 的关联同样需要明确选择。
+    bindings = (_selected_bindings(provider_bindings.export_payload(), manifest)
+                if include_external else None)
+    manifest["includes_provider_bindings"] = bool(bindings and bindings["bindings"])
     dest.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
 
@@ -210,8 +279,15 @@ def export_bundle(dest: Path, include_docs: bool = True, level: int = DEFAULT_LE
                                json.dumps(manifest, ensure_ascii=False, indent=1).encode())
                 say("写入索引")
                 tar.add(config.DB_PATH, arcname=INDEX_ARCNAME)
-                if include_docs:
-                    _add_documents(tar, manifest["documents"], say)
+                if include_docs or include_external:
+                    packed = _add_documents(tar, manifest["documents"], say,
+                                            include_internal=include_docs,
+                                            include_external=include_external)
+                    if bindings and any(row["file"] not in packed for row in bindings["bindings"]):
+                        raise FileNotFoundError("商品关联的手册在打包过程中丢失,请重新导出")
+                if manifest["includes_provider_bindings"]:
+                    _tar_add_bytes(tar, SOURCE_BINDINGS_NAME,
+                                   json.dumps(bindings, ensure_ascii=False, indent=1).encode())
                 if config.SETTINGS_FILE.is_file():
                     say("写入配置")
                     tar.add(config.SETTINGS_FILE, arcname=SETTINGS_NAME)
@@ -219,22 +295,33 @@ def export_bundle(dest: Path, include_docs: bool = True, level: int = DEFAULT_LE
     return {
         "path": str(dest), "bytes": dest.stat().st_size,
         "documents": len(manifest["documents"]), "includes_documents": bool(include_docs),
+        "external_documents": sum(1 for d in manifest["documents"]
+                                   if d.get("origin") == "external" or
+                                   d["file"].startswith(doc_utils.EXTERNAL_FILE_PREFIX)),
+        "includes_external_documents": bool(include_external),
         "elapsed": round(time.time() - t0, 1), "manifest": manifest,
     }
 
 
-def _add_documents(tar: tarfile.TarFile, docs: list[dict], say):
-    missing = []
-    for i, doc in enumerate(docs, 1):
-        full = Path(config.PDF_ROOT) / doc["file"]
+def _add_documents(tar: tarfile.TarFile, docs: list[dict], say,
+                   *, include_internal: bool, include_external: bool) -> set[str]:
+    selected = _selected_documents(docs, include_internal=include_internal,
+                                   include_external=include_external)
+    packed = set()
+    for i, rel in enumerate(selected, 1):
+        try:
+            full = Path(doc_utils.resolve_source(rel))
+        except FileNotFoundError:
+            continue
         if not full.is_file():
-            missing.append(doc["file"])
             continue
         if i % 20 == 1:
-            say(f"写入 PDF {i}/{len(docs)}")
-        tar.add(full, arcname=f"{DOCS_ARCNAME}/{doc['file'].replace(os.sep, '/')}")
-    if missing:
-        say(f"警告:{len(missing)} 份 PDF 不在语料库中,已跳过")
+            say(f"写入 PDF {i}/{len(selected)}")
+        tar.add(full, arcname=f"{DOCS_ARCNAME}/{rel}")
+        packed.add(rel)
+    if len(packed) < len(selected):
+        say(f"警告:{len(selected) - len(packed)} 份 PDF 不在语料库中,已跳过")
+    return packed
 
 
 def _tar_add_bytes(tar: tarfile.TarFile, name: str, data: bytes):
@@ -248,20 +335,22 @@ def _tar_add_bytes(tar: tarfile.TarFile, name: str, data: bytes):
 # ==================== 导入 ====================
 
 def _safe_members(tar: tarfile.TarFile):
-    """过滤掉会写到目标目录之外的成员(路径穿越)。"""
+    """非法成员不能静默丢弃,否则会把不完整的恢复当成成功。"""
     for m in tar:
-        parts = Path(m.name).parts
-        if m.name.startswith(("/", "\\")) or ".." in parts:
-            continue
+        if (m.name.startswith("/") or "\\" in m.name or ".." in Path(m.name).parts
+                or m.issym()):
+            raise ValueError(f"包内成员路径无效: {m.name}")
         yield m
 
 
-def _safe_extract(tar: tarfile.TarFile, dest: Path) -> list[str]:
-    names = []
+def _safe_extract(tar: tarfile.TarFile, dest: Path):
+    names = set()
     for m in _safe_members(tar):
+        name = Path(m.name)
+        if name in names:
+            raise ValueError(f"包内成员重复: {m.name}")
+        names.add(name)
         tar.extract(m, path=dest, filter="data")
-        names.append(m.name)
-    return names
 
 
 def inspect_bundle(src: Path) -> dict:
@@ -294,8 +383,8 @@ def _local_usable_partitions(manifest: dict) -> list[str]:
     return [p["slug"] for p in parts if p.get("model") == cur_model]
 
 
-def _check_compatible(manifest: dict, apply_provider: bool = True) -> str:
-    """返回空串表示可导入,否则返回拒绝原因。
+def _check_compatible(manifest: dict, apply_provider: bool = True, *, replace_index: bool = True) -> str:
+    """返回空串表示可导入,否则返回拒绝原因。只还原文档时仅检查包格式与版本。
 
     向量与嵌入模型强绑定,所以"是否应用包内的服务配置"决定了本次导入是否可行:
 
@@ -308,7 +397,7 @@ def _check_compatible(manifest: dict, apply_provider: bool = True) -> str:
         return "不是本系统的数据包"
     if int(manifest.get("version", 0)) > BUNDLE_VERSION:
         return f"包版本 {manifest.get('version')} 高于当前支持的 {BUNDLE_VERSION}"
-    if apply_provider:
+    if not replace_index or apply_provider:
         return ""
     usable = _local_usable_partitions(manifest)
     if usable:
@@ -340,15 +429,15 @@ def import_bundle(src: Path, restore_docs: bool = True, replace_index: bool = Tr
                   apply_provider: bool = True, progress=None) -> dict:
     """导入数据包。
 
-    replace_index=True 时先备份现有索引再替换;False 时只导入缺失的 PDF。
-    apply_provider=True 时应用包内的嵌入服务配置(数据与模型强绑定)。
+    replace_index=True 时先备份现有索引再替换;False 时只还原缺失的文档及其关联。
+    仅替换索引时恢复 settings,并按 apply_provider 决定是否应用嵌入服务配置。
     """
     def say(msg: str):
         if progress:
             progress(msg)
 
     manifest = inspect_bundle(src)
-    reason = _check_compatible(manifest, apply_provider=apply_provider)
+    reason = _check_compatible(manifest, apply_provider=apply_provider, replace_index=replace_index)
     if reason:
         return {"ok": False, "error": reason}
     if not replace_index and not restore_docs:
@@ -365,49 +454,64 @@ def import_bundle(src: Path, restore_docs: bool = True, replace_index: bool = Tr
                 with tarfile.open(fileobj=zr, mode="r|") as tar:
                     _safe_extract(tar, workdir)      # 流式:只能解到临时目录再搬
 
-        # 包内 settings.json 必须在**任何**配置写入之前恢复。set_many() 落盘的是
-        # 内存里的 _overrides,晚一步恢复就会被旧值整体覆盖回磁盘 —— 表现为
-        # "提示已恢复配置,但参数一个都没变"。
-        settings = workdir / SETTINGS_NAME
-        if settings.is_file():
-            config.SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(settings, config.SETTINGS_FILE)
-            config.reload()          # 让内存跟随文件,后续写入以导入值为基底
-            say("已恢复配置覆盖值")
+        new_index = workdir / INDEX_ARCNAME
+        if replace_index and not new_index.is_dir():
+            return {"ok": False, "error": "包内没有索引目录"}
+
+        # 先完成文档检查和还原,冲突时配置、索引和商品关联都保持原状。
+        written = skipped = 0
+        docs_dir = workdir / DOCS_ARCNAME
+        bindings = None
+        if restore_docs:
+            bindings_file = workdir / SOURCE_BINDINGS_NAME
+            if (manifest.get("includes_external_documents") is True
+                    and manifest.get("includes_provider_bindings") is True and bindings_file.is_file()):
+                bindings = json.loads(bindings_file.read_text(encoding="utf-8"))
+                if not isinstance(bindings, dict) or not isinstance(bindings.get("bindings"), list):
+                    raise ValueError("数据包中的商品关联格式无效")
+            written, skipped = _restore_documents(docs_dir, manifest, say,
+                                                 overwrite_internal=replace_index)
 
         applied = {}
-        if apply_provider:
-            applied = apply_provider_config(manifest)
-            if applied:
-                say("已应用包内嵌入服务配置")
-
-        written = skipped = 0
-        if restore_docs:
-            written, skipped = _restore_documents(workdir / DOCS_ARCNAME, manifest, say)
-
-        replaced = False
+        picked = []
         if replace_index:
-            new_index = workdir / INDEX_ARCNAME
-            if not new_index.is_dir():
-                return {"ok": False, "error": "包内没有索引目录"}
+            # 必须先恢复 settings 并刷新内存,否则 set_many 会把旧覆盖值写回磁盘。
+            settings = workdir / SETTINGS_NAME
+            if settings.is_file():
+                config.SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(settings, config.SETTINGS_FILE)
+                config.reload()
+                say("已恢复配置覆盖值")
+            if apply_provider:
+                applied = apply_provider_config(manifest)
+                if applied:
+                    say("已应用包内嵌入服务配置")
+
             backup = _backup_index()
             say("替换索引")
             shutil.rmtree(config.DB_PATH, ignore_errors=True)
             shutil.move(str(new_index), config.DB_PATH)
             # 旧表句柄指向已被删除的 inode;不重置会继续读旧数据或报错
             library.reset_table()
-            replaced = True
+            picked = _apply_partition_priority(manifest)
+            if picked:
+                say(f"已把包内可用分区写入优先级: {', '.join(picked)}")
 
-        picked = _apply_partition_priority(manifest) if replaced else []
-        if picked:
-            say(f"已把包内可用分区写入优先级: {', '.join(picked)}")
+        bindings_merged = 0
+        if bindings:
+            selected = _selected_bindings(bindings, manifest, docs_dir)
+            if selected["bindings"]:
+                bindings_merged = provider_bindings.merge_payload(selected)
 
         return {
             "ok": True, "documents_written": written, "documents_skipped": skipped,
-            "index_replaced": replaced, "index_backup": backup,
+            "provider_bindings_merged": bindings_merged,
+            "index_replaced": replace_index, "index_backup": backup,
             "provider_applied": applied, "partition_priority": picked,
             "elapsed": round(time.time() - t0, 1), "manifest": manifest,
         }
+    except (ValueError, OSError, tarfile.TarError) as exc:
+        return {"ok": False, "error": str(exc)}
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -429,30 +533,81 @@ def _apply_partition_priority(manifest: dict) -> list[str]:
     return usable
 
 
-def _restore_documents(docs_dir: Path, manifest: dict, say) -> tuple[int, int]:
-    """把包内 PDF 还原到语料库;已存在且 md5 相同的跳过。"""
-    if not docs_dir.is_dir():
-        return 0, 0
-    import hashlib
-    known = {d["file"]: d.get("md5") for d in manifest.get("documents", [])}
-    written = skipped = 0
-    for i, path in enumerate(sorted(docs_dir.rglob("*")), 1):
-        if not path.is_file():
+def _md5(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "md5").hexdigest()
+
+
+def _preflight_documents(docs_dir: Path, manifest: dict, *,
+                         overwrite_internal: bool) -> tuple[list[tuple[Path, Path]], int]:
+    """只读预检全部候选;清单也列有未打包的索引项,不能要求每项都有原件。"""
+    selected = _selected_documents(manifest.get("documents", []),
+                                   include_internal=manifest.get("includes_documents", True),
+                                   include_external=manifest.get("includes_external_documents", True))
+    if docs_dir.is_symlink() or (docs_dir.exists() and not docs_dir.is_dir()):
+        raise ValueError("包内文档目录无效")
+    pending = []
+    targets = set()
+    skipped = 0
+    for path in sorted(docs_dir.rglob("*")):
+        rel = path.relative_to(docs_dir).as_posix()
+        if path.is_symlink():
+            raise ValueError(f"包内文档不能是符号链接: {rel}")
+        if path.is_dir():
             continue
-        rel = path.relative_to(docs_dir).as_posix().replace("/", os.sep)
-        target = Path(config.PDF_ROOT) / rel
-        want = known.get(rel)
-        if target.is_file() and want:
-            digest = hashlib.md5(target.read_bytes()).hexdigest()
-            if digest == want:
+        if not path.is_file() or rel not in selected:
+            raise ValueError(f"包内文档不在所选清单中: {rel}")
+        want = selected[rel]
+        if not isinstance(want, str) or not re.fullmatch(r"[a-f0-9]{32}", want):
+            raise ValueError(f"包内文档缺少有效 md5: {rel}")
+        # 即使本地已有相同版本,也必须校验包内原件。
+        if _md5(path) != want:
+            raise ValueError(f"包内文档内容与清单 md5 不符: {rel}")
+        target = Path(doc_utils.resolve_source(rel))
+        if target in targets:
+            raise FileExistsError(f"多个文档指向同一目标: {rel}")
+        targets.add(target)
+        if target.exists():
+            if not target.is_file():
+                raise FileExistsError(f"手册目标不是普通文件: {rel}")
+            if _md5(target) == want:
                 skipped += 1
                 continue
+            external = _origin(rel) == "external"
+            if external or not overwrite_internal:
+                kind = "外部手册" if external else "手册"
+                raise FileExistsError(f"{kind}目标已存在且内容不同,拒绝覆盖: {rel}")
+        for parent in target.parents:
+            if parent.exists():
+                if not parent.is_dir():
+                    raise FileExistsError(f"手册目标的父路径不是目录: {rel}")
+                if not os.access(parent, os.W_OK | os.X_OK):
+                    raise PermissionError(f"手册目标目录不可写: {rel}")
+                break
+        pending.append((path, target))
+    if any(parent in targets for target in targets for parent in target.parents):
+        raise FileExistsError("手册目标之间存在文件与目录冲突")
+    return pending, skipped
+
+
+def _restore_documents(docs_dir: Path, manifest: dict, say, *,
+                       overwrite_internal: bool = True) -> tuple[int, int]:
+    """所有原件及目标均通过预检后,逐个在目标目录内原子落盘。"""
+    pending, skipped = _preflight_documents(docs_dir, manifest, overwrite_internal=overwrite_internal)
+    for i, (path, target) in enumerate(pending, 1):
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, target)
-        written += 1
-        if written % 20 == 1:
-            say(f"还原 PDF {i}(新增 {written})")
-    return written, skipped
+        fd, temp_name = tempfile.mkstemp(prefix=".bundle-", suffix=".tmp", dir=target.parent)
+        try:
+            with os.fdopen(fd, "wb") as output, path.open("rb") as source:
+                shutil.copyfileobj(source, output)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temp_name, target)
+        finally:
+            Path(temp_name).unlink(missing_ok=True)
+        if i % 20 == 1:
+            say(f"还原文档 {i}/{len(pending)}")
+    return len(pending), skipped
 
 
 def _backup_index() -> str | None:

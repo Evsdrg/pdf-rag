@@ -16,20 +16,24 @@ concurrency:
 
 jobs:
   backend:
-    name: 后端单测 (Python 3.13)
+    name: 后端单测 (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.13", "3.14"]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
           # 与 Dockerfile 的 uv 版本保持一致,保证 uv.lock 的解析行为相同
-          version: "0.12.17"
-          python-version: "3.13"
+          version: "0.13.8"
+          python-version: ${{ matrix.python-version }}
       - name: 同步依赖
-        run: uv sync --frozen
+        run: uv sync --frozen --group test
       - name: 运行单测
-        run: uv run python -m unittest discover -s tests
+        run: uv run --frozen --group test python -X dev -W error::ResourceWarning -W error::FutureWarning -m unittest discover -s tests
 
   frontend:
     name: 前端测试与构建
@@ -64,5 +68,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
       - name: 检查 Markdown 链接与敏感信息
-        run: python3 tools/check_docs.py
+        run: python tools/check_docs.py

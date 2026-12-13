@@ -5,16 +5,21 @@ import { Type } from "typebox";
 const BASE = (process.env.PDF_RAG_URL ?? "http://127.0.0.1:8100").replace(/\/+$/, "");
 const TIMEOUT_MS = Number(process.env.PDF_RAG_TIMEOUT_MS ?? 30000);
 
-function url(path: string, params: Record<string, unknown>) {
+function url(path: string, params: Record<string, unknown>, prefix = "/api/v2") {
 	const qs = new URLSearchParams();
 	for (const [key, value] of Object.entries(params)) {
-		if (value !== undefined && value !== null && value !== "") qs.set(key, String(value));
+		if (Array.isArray(value)) {
+			if (key === "files" && value.length === 0) qs.set(key, "");
+			for (const item of value) qs.append(key, String(item));
+		} else if (value !== undefined && value !== null && value !== "") {
+			qs.set(key, String(value));
+		}
 	}
-	return `${BASE}/api/v2/${path}${qs.size ? `?${qs}` : ""}`;
+	return `${BASE}${prefix}${path.startsWith("/") ? "" : "/"}${path}${qs.size ? `?${qs}` : ""}`;
 }
 
-async function request(path: string, params: Record<string, unknown>) {
-	const response = await fetch(url(path, params), { signal: AbortSignal.timeout(TIMEOUT_MS) });
+async function request(path: string, params: Record<string, unknown>, prefix = "/api/v2") {
+	const response = await fetch(url(path, params, prefix), { signal: AbortSignal.timeout(TIMEOUT_MS) });
 	if (!response.ok) {
 		const body = await response.text();
 		throw new Error(`PDF-RAG HTTP ${response.status}: ${body.slice(0, 1000)}`);
@@ -47,12 +52,43 @@ export default function pdfRagExtension(pi: ExtensionAPI) {
 		});
 	}
 
+	function registerProvider(name: string, label: string, description: string, path: string,
+		parameters: ReturnType<typeof Type.Object>) {
+		pi.registerTool({
+			name: `pdf_rag_${name}`, label, description, parameters,
+			annotations: { readOnlyHint: true }, promptSnippet: description,
+			async execute(_id, params) {
+				const values = params as Record<string, unknown>;
+				const route = path.replace(/\{(provider|product_id)\}/g, (_match, key: string) =>
+					encodeURIComponent(String(values[key] ?? "")));
+				const query = { ...values };
+				delete query.provider;
+				delete query.product_id;
+				const response = await request(route, query, "/api");
+				const data = await response.json();
+				return { content: [{ type: "text", text: JSON.stringify(data) }], details: data };
+			},
+		});
+	}
+
 	register("search", "手册检索", "混合检索参数/规格,返回页码片段与块引用;检查降级提示。", "search", Type.Object({
 		query: Type.String({ minLength: 1, maxLength: 200 }), category,
 		top_k: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
 		file: Type.Optional(Type.String({ description: "文件路径字面子串" })),
+		files: Type.Optional(Type.Array(Type.String(), { maxItems: 50, description: "精确文件路径集合" })),
 		max_per_doc: Type.Optional(Type.Integer({ minimum: 0, maximum: 20 })),
 		structured: Type.Optional(Type.Boolean({ description: "启用无模型的实验性实体扩展" })),
+	}));
+
+	registerProvider("provider_search", "元器件搜索", "按需查询已启用数据源并返回全部候选。", "/providers/{provider}/search", Type.Object({
+		provider: Type.String(), query: Type.String({ minLength: 1, maxLength: 200 }),
+		limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 30 })),
+	}));
+	registerProvider("provider_part", "元器件详情", "读取一个明确商品编号的参数、库存和阶梯价。", "/providers/{provider}/products/{product_id}", Type.Object({
+		provider: Type.String(), product_id: Type.String(),
+	}));
+	registerProvider("provider_documents", "元器件手册", "列出商品附件与已绑定本地手册,不自动下载。", "/providers/{provider}/products/{product_id}/documents", Type.Object({
+		provider: Type.String(), product_id: Type.String(),
 	}));
 
 	register("grep", "手册精确查找", "正则查符号,不调用模型;每页聚合contexts,计数是索引文本口径。", "grep", Type.Object({

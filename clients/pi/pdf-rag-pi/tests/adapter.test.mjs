@@ -18,12 +18,15 @@ async function loadAdapter() {
   }
 }
 
-test('register ten read-only tools and preserve v2 JSON continuation', async () => {
+test('register thirteen read-only tools and preserve v2 JSON continuation', async () => {
   const adapter = await loadAdapter();
   const tools = new Map();
   adapter({ registerTool: (tool) => tools.set(tool.name, tool) });
-  assert.equal(tools.size, 10);
+  assert.equal(tools.size, 13);
   for (const tool of tools.values()) assert.equal(tool.annotations.readOnlyHint, true);
+  assert.ok(tools.has('pdf_rag_provider_search'));
+  assert.ok(tools.has('pdf_rag_provider_part'));
+  assert.ok(tools.has('pdf_rag_provider_documents'));
   const previous = globalThis.fetch;
   let requested;
   globalThis.fetch = async (url) => {
@@ -42,7 +45,29 @@ test('register ten read-only tools and preserve v2 JSON continuation', async () 
   }
 });
 
-test('search forwards the optional structured bridge flag', async () => {
+test('provider tools use the management REST namespace and preserve full candidate responses', async () => {
+  const adapter = await loadAdapter();
+  const tools = new Map();
+  adapter({ registerTool: (tool) => tools.set(tool.name, tool) });
+  const previous = globalThis.fetch;
+  const candidate = { provider_product_id: 'C123', manufacturer_part_number: 'LM358', manufacturer: 'Vendor A' };
+  let requested;
+  globalThis.fetch = async (url) => {
+    requested = new URL(url);
+    return new Response(JSON.stringify({ schema_version: 2, candidates: [candidate] }));
+  };
+  try {
+    const result = await tools.get('pdf_rag_provider_search').execute('id',
+      { provider: 'lcsc', query: 'LM358', limit: 10 });
+    assert.equal(requested.pathname, '/api/providers/lcsc/search');
+    assert.equal(requested.searchParams.get('query'), 'LM358');
+    assert.equal(result.details.candidates[0].provider_product_id, 'C123');
+  } finally {
+    globalThis.fetch = previous;
+  }
+});
+
+test('search forwards the optional structured bridge flag and exact file set', async () => {
   const adapter = await loadAdapter();
   const tools = new Map();
   adapter({ registerTool: (tool) => tools.set(tool.name, tool) });
@@ -56,11 +81,18 @@ test('search forwards the optional structured bridge flag', async () => {
     return new Response(JSON.stringify({ schema_version: 2, results: [hit], structured: { enabled: true, status: 'used' } }));
   };
   try {
-    const result = await tools.get('pdf_rag_search').execute('id', { query: 'QMC6309 voltage', structured: true });
+    const result = await tools.get('pdf_rag_search').execute('id', {
+      query: 'QMC6309 voltage', structured: true, files: ['external/lcsc/C1.pdf', 'internal/QMC.pdf'],
+    });
     assert.deepEqual(result.details.results[0], hit);
     assert.deepEqual(JSON.parse(result.content[0].text).results[0], hit);
     assert.equal(requested.pathname, '/api/v2/search');
     assert.equal(requested.searchParams.get('structured'), 'true');
+    assert.deepEqual(requested.searchParams.getAll('files'), ['external/lcsc/C1.pdf', 'internal/QMC.pdf']);
+    await tools.get('pdf_rag_search').execute('id', { query: 'voltage', files: [] });
+    assert.deepEqual(requested.searchParams.getAll('files'), ['']);
+    await tools.get('pdf_rag_search').execute('id', { query: 'voltage' });
+    assert.equal(requested.searchParams.has('files'), false);
   } finally {
     globalThis.fetch = previous;
   }

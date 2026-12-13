@@ -366,6 +366,7 @@ def _expand_neighbors(index: EntityIndex, seeds: tuple[str, ...], models: set[st
 
 
 def search(table, query: str, *, category: str | None = None, file: str | None = None,
+           files: list[str] | tuple[str, ...] | None = None,
            limit: int = 80, seed_rows: list[dict] | None = None) -> EntitySearch:
     keys = extract_entities(query, query=True, limit=MAX_QUERY_ENTITIES)
     models = {key for key in keys if _kind(key) == "model"}
@@ -378,6 +379,8 @@ def search(table, query: str, *, category: str | None = None, file: str | None =
     model_scope = set().union(*groups.values()) if groups else set()
     slots = evidence_slots(query)
     file_norm = file.replace("\\", "/") if file else ""
+    files_norm = (None if files is None else
+                  {path.replace("\\", "/") for path in files})
 
     rarity_cache: dict[str, float] = {}
     order_cache: dict[str, tuple] = {}
@@ -401,9 +404,11 @@ def search(table, query: str, *, category: str | None = None, file: str | None =
 
     def accepts(uid):
         meta = index.metadata_by_uid[uid]
+        path = meta["file"].replace("\\", "/")
         return ((not models or uid in model_scope)
                 and (not category or meta["category"] == category)
-                and (not file_norm or file_norm in meta["file"]))
+                and (not file_norm or file_norm in path)
+                and (files_norm is None or path in files_norm))
 
     def hits(entities):
         return {key for key, actual in resolved.items() if entities.intersection(actual)}

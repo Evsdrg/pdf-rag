@@ -1,7 +1,8 @@
 """与 MCP 共用的唯一 REST 查询/读取协议。"""
 import json
+from typing import Annotated
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse, Response
 
 from . import agent_api, agent_images
@@ -17,10 +18,14 @@ def _call(function, **kwargs):
 @router.get("/search")
 def search(query: str, category: str = "", top_k: int = 5, file: str = "",
            max_per_doc: int = 0, mode: str = "mixed", rerank: bool = True,
-           structured: bool = False):
+           structured: bool = False,
+           files: Annotated[list[str] | None, Query(description="重复传精确路径;省略不限,files= 表示空范围")] = None):
+    # HTTP 重复参数没有空数组表示法。仅单独的 files= 对应 MCP 的 [],混入空路径仍报错。
+    if files == [""]:
+        files = []
     return _call(agent_api.search, query=query, category=category, top_k=top_k,
                  file=file, max_per_doc=max_per_doc, mode=mode, rerank=rerank,
-                 structured=structured)
+                 structured=structured, files=files)
 
 
 @router.get("/grep")

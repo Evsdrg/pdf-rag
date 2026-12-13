@@ -8,7 +8,7 @@
 
 ```text
 浏览器       → Web UI（Vue 3，由后端托管）
-MCP 客户端   → /mcp（10 个 pdf_rag_* 工具）
+MCP 客户端   → /mcp（13 个 pdf_rag_* 工具，含可选元器件数据源查询）
 Web / pi     → /api/v2/*（统一查询与读取协议）
 管理接口     → /api/*（索引、配置、数据包和统计）
                     │
@@ -17,7 +17,7 @@ Web / pi     → /api/v2/*（统一查询与读取协议）
 
 ## 快速上手
 
-要求 Python 3.13 和 [uv](https://docs.astral.sh/uv/)。前端产物已随仓库提供，仅使用系统时不需要 Node.js。
+默认使用 Python 3.14；项目支持 Python 3.13 及以上版本，并使用 [uv](https://docs.astral.sh/uv/)。前端产物已随仓库提供，仅使用系统时不需要 Node.js。
 
 ```bash
 cp .env.example .env        # 填入自己的嵌入服务配置和 EMBED_API_KEY
@@ -25,8 +25,8 @@ uv sync
 uv run run_backend.py       # http://127.0.0.1:8100
 ```
 
-1. 将 PDF/Markdown 手册放入 `pdf/`，或在 `.env` 中设置 `PDF_ROOT`。
-2. 打开 Web「索引状态」，手动触发**增量索引**。
+1. 将 PDF/Markdown 手册放入 `pdf/`，或在 `.env` 中设置 `PDF_ROOT`。立创等外部来源手册使用默认 `data/external/`，不要写入只读的 `PDF_ROOT`。
+2. 打开 Web「索引状态」，手动触发**增量索引**；外部手册可在「元器件数据源」页按商品选择并导入。
 3. 在「检索测试」查询，或使用 MCP / REST 读页与检索。
 
 没有嵌入凭据时仍可使用全文和精确检索，但向量通道会明确降级。密钥只放在环境层，不进入索引、数据包、配置页面或公开文档。配置详见 [配置说明](docs/CONFIGURATION.md)。
@@ -100,7 +100,8 @@ uv run python -m backend.ingest --rebuild  # 重建主表文本；不是换模�
 ## 开发与验证
 
 ```bash
-uv run python -m unittest discover -s tests
+uv sync --group test
+uv run --group test python -X dev -W error::ResourceWarning -W error::FutureWarning -m unittest discover -s tests
 cd web && pnpm install && pnpm test && pnpm build
 node --experimental-strip-types --test clients/pi/pdf-rag-pi/tests/adapter.test.mjs
 python tools/check_docs.py
@@ -108,7 +109,7 @@ python tools/check_docs.py
 
 - 后端和客户端测试使用临时夹具或确定性替身，不请求上游模型。
 - 真实检索质量使用 `uv run python eval_retrieval.py` 评估；方法、环境和历史基线见[评测记录](docs/BENCHMARKS.md)，不要把离线协议测试当成准确率证明。
-- GitHub Actions 分别运行后端测试、前端测试与构建、文档检查；依赖安装仍需要可访问的软件包源。
+- GitHub Actions 分别在 Python 3.13 和 3.14 上运行后端测试，并运行前端测试与构建、文档检查；依赖安装仍需要可访问的软件包源。
 - `web/dist` 是 Docker 镜像直接使用的受跟踪构建产物，前端改动后需重新构建。
 
 ## 鸣谢

@@ -4,7 +4,7 @@ import collections, os, pathlib, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent   # 仓库根目录
 sys.path.insert(0, str(ROOT))
-import fitz
+import pymupdf as fitz
 import lancedb
 from backend import config
 

@@ -9,14 +9,16 @@ import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from datetime import datetime
+from pathlib import Path
 
-import fitz
+import pymupdf as fitz
 import httpx
 import lancedb
 import pyarrow as pa
 
 from . import config
 from . import doc_utils
+from . import ingest_lock
 from . import library
 from . import ocr_policy
 from . import ocr_queue
@@ -32,9 +34,12 @@ MB = 1024 * 1024
 
 # ---------- 文件扫描 ----------
 
-def iter_pdfs(root: str):
+def iter_pdfs(root: str, *, exclude: tuple[str, ...] = ()):
+    excluded = tuple(os.path.realpath(path) for path in exclude)
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in config.SKIP_DIRS]
+        dirnames[:] = [d for d in dirnames if d not in config.SKIP_DIRS and
+                       not any(os.path.commonpath((os.path.realpath(os.path.join(dirpath, d)), item)) == item
+                               for item in excluded)]
         for fn in filenames:
             if fn.lower().endswith((".pdf",) + doc_utils.MD_SUFFIXES):
                 full = os.path.join(dirpath, fn)
@@ -43,6 +48,23 @@ def iter_pdfs(root: str):
                 # Windows 反斜杠路径(早期在 Windows 上建索引),Linux 侧全部失配。
                 rel = os.path.relpath(full, root).replace(os.sep, "/")
                 yield full, rel
+
+
+def source_files() -> dict[str, str]:
+    """扫描两个明确的数据根,并为外部来源保留稳定命名空间。"""
+    doc_utils.source_roots()
+    files = {}
+    for full, rel in iter_pdfs(config.PDF_ROOT):
+        if rel == "external" or rel.startswith("external/"):
+            raise ValueError(doc_utils.RESERVED_SOURCE_ERROR)
+        files[rel] = full
+    for full, rel in iter_pdfs(config.EXTERNAL_ROOT):
+        files[doc_utils.EXTERNAL_FILE_PREFIX + rel] = full
+    return files
+
+
+def source_root(rel: str) -> str:
+    return config.EXTERNAL_ROOT if rel.replace("\\", "/").startswith(doc_utils.EXTERNAL_FILE_PREFIX) else config.PDF_ROOT
 
 
 def file_md5(path: str) -> str:
@@ -766,45 +788,15 @@ LOCK_FILE = os.path.join(_PROJ_ROOT, "ingest.lock")
 # 运行状态/锁保持进程级;只有需要跨容器保留的历史由 library 写到 data/。
 
 
-def pid_exists(pid: int) -> bool:
-    """进程是否存活(跨平台)。
-
-    原实现只用 ctypes.windll(Windows 专有),Linux 上进容器跑增量索引会直接
-    AttributeError —— 与 backend/main.py 的 _pid_alive 统一为同一口径。
-    """
-    if os.name != "nt":
-        try:
-            os.kill(pid, 0)
-            return True
-        except OSError:
-            return False
-    import ctypes
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not h:
-        return False
-    ctypes.windll.kernel32.CloseHandle(h)
-    return True
-
-
 def acquire_lock():
-    if os.path.exists(LOCK_FILE):
-        try:
-            pid = int(open(LOCK_FILE, encoding="utf-8").read().strip())
-        except (ValueError, OSError):
-            pid = 0
-        if pid and pid_exists(pid):
-            sys.exit(f"错误: ingest 已在运行 (PID {pid}),请勿重复启动")
-    with open(LOCK_FILE, "w", encoding="utf-8") as f:
-        f.write(str(os.getpid()))
+    try:
+        ingest_lock.claim(Path(LOCK_FILE))
+    except ingest_lock.IngestBusy as exc:
+        sys.exit(f"错误: {exc},请勿重复启动")
 
 
 def release_lock():
-    try:
-        if os.path.exists(LOCK_FILE):
-            os.remove(LOCK_FILE)
-    except Exception:
-        pass
+    ingest_lock.release(Path(LOCK_FILE))
 
 
 def dir_size_mb(path: str) -> float:
@@ -833,6 +825,8 @@ def write_state(state: dict):
 
 def extract_one(args):
     rel, full, md5, root = args
+    if root is None:
+        root = source_root(rel)
     ocr_dir = tempfile.mkdtemp(prefix="pdfrag_ocr_")
     try:
         category_dir = category_from_dir(full, root)
@@ -1010,8 +1004,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rebuild", action="store_true",
                     help="清空**主表**全量重建(向量分区不动:文件没变则 uid 不变,向量仍有效)")
+    ap.add_argument("--only", nargs="+", default=None,
+                    help="仅重处理指定的库内路径,不扫描其它文件或清理删除项")
     ap.add_argument("--force", nargs="*", default=None,
-                    help="强制重处理:指定文件(相对路径),不带参数则全部文件")
+                    help="强制重处理 PDF_ROOT 文件(相对路径),不带参数则扫描该根下全部文件")
     ap.add_argument("--rebuild-vectors", metavar="MODEL", default=None,
                     help="对指定模型重算**全部块**的向量(需先把它设为当前 embed_model)。"
                          "默认保留该模型原有分区数据(按 uid 覆盖写入)")
@@ -1239,55 +1235,23 @@ def _append_history(added: int, removed: int, n_chunks: int, elapsed: float, ski
         print(f"  [警告] 索引历史写入失败: {type(exc).__name__}: {exc}", file=sys.stderr)
 
 
-def _run(args):
-    root = config.PDF_ROOT
-    if not os.path.isdir(root):
-        sys.exit(f"PDF_ROOT 不存在: {root}")
-
-    db = lancedb.connect(config.DB_PATH)
-    if args.drop_old_vectors and not args.rebuild_vectors:
-        sys.exit("--drop-old-vectors 只能与 --rebuild-vectors 一起用"
-                 "(它是「重建这个模型时是否先清空」的开关)")
-    if args.rebuild_vectors:
-        _run_rebuild_vectors(db, args)
-        return
-    if args.rebuild_fts:
-        if "chunks" not in vecstore.table_names(db):
-            sys.exit("chunks 主表不存在,请先执行全量入库")
-        table = db.open_table("chunks")
-        ensure_fts_index(table, replace=True)
-        _auto_optimize([("chunks", table)])
-        print("完成: 已重建主表全文索引 (base_tokenizer=icu)")
-        return
-
-    table, known = None, {}
-    if "chunks" in vecstore.table_names(db) and not args.rebuild:
-        table = db.open_table("chunks")
-        pairs = library.scan_columns(table, ["file", "md5"])
-        known = {r["file"]: r["md5"] for r in pairs}
-
-    files = {rel: full for full, rel in iter_pdfs(root)}
-    if args.rebuild:
-        db.drop_table("chunks", ignore_missing=True)
-    to_index, removed = _plan_work(files, known, args)
-
+def _run_plan(db, table, to_index: list, removed: set[str], *, known_files: set[str],
+              kind: str, root: str | None) -> None:
     total = len(to_index)
     state = {
-        "phase": "extracting", "total_files": total,
+        "kind": kind, "phase": "extracting", "total_files": total,
         "extract": {"done": 0, "total": total}, "embed": {"done": 0, "total": 0},
         "chunks": 0, "elapsed": 0.0, "current": "", "errors": [], "skipped": [],
     }
     if not to_index and not removed:
-        print(f"无需更新 ({len(files)} 个 PDF)")
+        print(f"无需更新 ({len(known_files)} 个目标文件)")
         write_state({**state, "phase": "done", "current": "无需更新"})
         return
 
     t0, n_batches = time.time(), [0]
     extracted = _extract_phase(to_index, root, state, t0)
-    known_main = set() if args.rebuild else set(known)
     table, n_chunks = _index_phase(db, table, extracted, state, t0, n_batches,
-                                   known_files=known_main)
-
+                                   known_files=known_files)
     slug = vecstore.current_slug()
     part = vecstore.open_partition(db, slug)
     _finalize_removed(db, table, part, slug, removed)
@@ -1303,6 +1267,111 @@ def _run(args):
     _append_history(len(to_index), len(removed), n_chunks, elapsed, state["skipped"])
     write_state({**state, "phase": "done", "done": total, "elapsed": elapsed,
                  "current": "", "finished_at": datetime.now().isoformat(timespec="seconds")})
+
+
+def _run_only(paths: list[str]) -> None:
+    """只处理调用方明确选择的文件;不扫描语料,也不推断文件删除。"""
+    doc_utils.source_roots()
+    selected = {}
+    for raw in paths:
+        rel = raw.replace("\\", "/")
+        if not rel or rel.startswith("/") or ".." in rel.split("/"):
+            sys.exit(f"非法的 only 路径: {raw}")
+        try:
+            full = doc_utils.resolve_source(rel)
+        except FileNotFoundError:
+            sys.exit(f"文件不存在或路径越界: {raw}")
+        if not os.path.isfile(full) or not full.lower().endswith((".pdf",) + doc_utils.MD_SUFFIXES):
+            sys.exit(f"文件不存在或格式不支持: {raw}")
+        selected[rel] = full
+    if len(selected) != len(paths):
+        sys.exit("only 路径重复")
+
+    db = lancedb.connect(config.DB_PATH)
+    table = db.open_table("chunks") if "chunks" in vecstore.table_names(db) else None
+    to_index = [(rel, full, file_md5(full)) for rel, full in selected.items()]
+    _run_plan(db, table, to_index, set(), known_files=set(selected),
+              kind="selected_files", root=None)
+
+
+def run_external_sync() -> None:
+    """只同步 EXTERNAL_ROOT 命名空间;不触碰 PDF_ROOT 文件或索引行。"""
+    doc_utils.source_roots()
+    root = config.EXTERNAL_ROOT
+    if not os.path.isdir(root):
+        os.makedirs(root, exist_ok=True)
+    db = lancedb.connect(config.DB_PATH)
+    table = db.open_table("chunks") if "chunks" in vecstore.table_names(db) else None
+    pairs = library.scan_arrow(table, ["file", "md5"], where="file LIKE 'external/%'").to_pylist() if table else []
+    known = {row["file"]: row["md5"] for row in pairs}
+    files = {doc_utils.EXTERNAL_FILE_PREFIX + rel: full
+             for full, rel in iter_pdfs(root)}
+    to_index, removed = _plan_work(files, known, argparse.Namespace(force=None))
+    _run_plan(db, table, to_index, removed, known_files=set(known),
+              kind="external_sync", root=None)
+
+
+def _run(args):
+    only = getattr(args, "only", None)
+    if only is not None:
+        if (getattr(args, "rebuild", False) or getattr(args, "rebuild_vectors", None)
+                or getattr(args, "rebuild_fts", False) or getattr(args, "drop_old_vectors", False)):
+            sys.exit("--only 不能与 rebuild/向量/FTS 重建选项同时使用")
+        _run_only(only)
+        return
+
+    root = config.PDF_ROOT
+    if not os.path.isdir(root):
+        sys.exit(f"PDF_ROOT 不存在: {root}")
+    try:
+        doc_utils.source_roots()
+    except ValueError as exc:
+        sys.exit(str(exc))
+
+    db = lancedb.connect(config.DB_PATH)
+    if getattr(args, "drop_old_vectors", False) and not getattr(args, "rebuild_vectors", None):
+        sys.exit("--drop-old-vectors 只能与 --rebuild-vectors 一起用"
+                 "(它是「重建这个模型时是否先清空」的开关)")
+    if getattr(args, "rebuild_vectors", None):
+        _run_rebuild_vectors(db, args)
+        return
+    if getattr(args, "rebuild_fts", False):
+        if "chunks" not in vecstore.table_names(db):
+            sys.exit("chunks 主表不存在,请先执行全量入库")
+        table = db.open_table("chunks")
+        ensure_fts_index(table, replace=True)
+        _auto_optimize([("chunks", table)])
+        print("完成: 已重建主表全文索引 (base_tokenizer=icu)")
+        return
+
+    table, all_known = None, {}
+    if "chunks" in vecstore.table_names(db) and not args.rebuild:
+        table = db.open_table("chunks")
+        pairs = library.scan_columns(table, ["file", "md5"])
+        all_known = {r["file"]: r["md5"] for r in pairs}
+    if args.rebuild:
+        files = source_files()
+        known = {}
+        db.drop_table("chunks", ignore_missing=True)
+        table = None
+    else:
+        files = {}
+        for full, rel in iter_pdfs(root):
+            if rel == "external" or rel.startswith("external/"):
+                sys.exit(doc_utils.RESERVED_SOURCE_ERROR)
+            files[rel] = full
+        # Ordinary PDF_ROOT sync owns only its own namespace; external rows are managed
+        # by the separate external sync job and must never look deleted here.
+        known = {rel: md5 for rel, md5 in all_known.items()
+                 if not rel.startswith(doc_utils.EXTERNAL_FILE_PREFIX)}
+    if args.force and any(p.replace("\\", "/").startswith(doc_utils.EXTERNAL_FILE_PREFIX)
+                          for p in args.force):
+        sys.exit("外部文件请使用 --only 或 python -m backend.external_ingest")
+
+    to_index, removed = _plan_work(files, known, args)
+    _run_plan(db, table, to_index, removed,
+              known_files=set() if args.rebuild else set(known),
+              kind="full_sync", root=config.PDF_ROOT if not args.rebuild else None)
 
 if __name__ == "__main__":
     main()

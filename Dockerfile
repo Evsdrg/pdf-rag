@@ -1,7 +1,7 @@
 # pdf-rag 后端(含 Web UI) + MCP 服务共用镜像。
 # pdf/ parsed/ index.lance/ 三份(共约 620MB)不进镜像 —— 由 compose bind mount
 # 提供,镜像只含代码与依赖(~400MB),升级代码不必动数据。
-FROM python:3.13-slim
+FROM python:3.14-slim
 
 # 中文路径/文件名必需:slim 默认 POSIX locale 会让文件系统编码退化为 ASCII
 ENV LANG=C.UTF-8 \
@@ -13,8 +13,8 @@ WORKDIR /app
 
 # 依赖层:先只拷贝清单以利用层缓存;uv 版本与仓库 uv.lock 的生成版本一致
 COPY pyproject.toml uv.lock ./
-RUN pip install --no-cache-dir uv==0.12.17 \
-    && uv sync --frozen --no-install-project
+RUN pip install --no-cache-dir uv==0.13.8 \
+    && uv sync --frozen --no-install-project --no-default-groups
 
 # 代码层
 COPY backend/ backend/

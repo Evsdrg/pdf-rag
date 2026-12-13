@@ -12,7 +12,7 @@ import {
 } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
 import {
-  applyBundle, buildBundle, bundleDownloadUrl, configExportUrl, deleteBundle,
+  applyBundle, buildBundle, bundleDownloadUrl, bundleImportBlocker, configExportUrl, deleteBundle,
   importConfig, inspectBundle, listBundles,
   type BundleEntry, type InspectResult,
 } from '../api'
@@ -25,6 +25,7 @@ const bundles = ref<BundleEntry[]>([])
 
 // 构建参数
 const includeDocs = ref(true)
+const includeExternal = ref(false)
 const level = ref(6)
 
 // 导入状态
@@ -32,7 +33,11 @@ const inspected = ref<InspectResult | null>(null)
 const restoreDocs = ref(true)
 const replaceIndex = ref(true)
 /** 数据与模型强绑定:默认应用包内嵌入服务配置,否则模型不一致时向量不可比 */
-const applyProvider = ref(true)
+const applyProviderPreference = ref(true)
+const applyProvider = computed({
+  get: () => replaceIndex.value && applyProviderPreference.value,
+  set: (value: boolean) => { applyProviderPreference.value = value },
+})
 
 const buildHint = computed(() =>
   includeDocs.value
@@ -54,7 +59,7 @@ async function load() {
 async function build() {
   building.value = true
   try {
-    const r = await buildBundle(includeDocs.value, level.value)
+    const r = await buildBundle(includeDocs.value, level.value, includeExternal.value)
     message.success(`已构建 ${(r.bytes / 1048576).toFixed(0)} MB,耗时 ${r.elapsed}s`)
     await load()
   } catch (e) {
@@ -76,7 +81,7 @@ async function inspect(name: string) {
 const blocking = computed(() => {
   const t = inspected.value
   if (!t) return ''
-  return applyProvider.value ? t.blocking_if_apply : t.blocking_if_keep
+  return bundleImportBlocker(t, restoreDocs.value, replaceIndex.value, applyProvider.value)
 })
 
 const changedProviders = computed(() =>
@@ -85,7 +90,7 @@ const changedProviders = computed(() =>
 
 async function doImport() {
   const target = inspected.value
-  if (!target) return
+  if (!target || blocking.value) return
   importing.value = true
   try {
     const r = await applyBundle(target.name, restoreDocs.value, replaceIndex.value, applyProvider.value)
@@ -148,7 +153,7 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
     title: '内容', key: 'content', width: 190,
     render: (r) => {
       const m = r.manifest
-      if (!m) return h(NTag, { size: 'small', type: 'error' }, () => '清单不可读')
+      if (!m?.counts) return h(NTag, { size: 'small', type: 'error' }, () => '清单不可读')
       return h(NSpace, { size: 4 }, () => [
         h(NTag, { size: 'small' }, () => `${m.counts.documents} 文档`),
         h(NTag, { size: 'small' }, () => `${m.counts.chunks} 块`),
@@ -160,7 +165,7 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
   },
   {
     title: '嵌入模型', key: 'model', width: 170,
-    render: (r) => r.manifest
+    render: (r) => r.manifest?.embedding
       ? h('span', { class: 'muted' }, `${r.manifest.embedding.model} / ${r.manifest.embedding.dim ?? '?'}d`)
       : '—',
   },
@@ -201,12 +206,16 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
           <span class="label">包含 PDF 手册</span>
         </n-space>
         <n-space align="center" :size="6">
+          <n-switch v-model:value="includeExternal" size="small" />
+          <span class="label">包含外部来源手册</span>
+        </n-space>
+        <n-space align="center" :size="6">
           <span class="label">压缩级别</span>
           <n-input-number v-model:value="level" size="small" :min="1" :max="19" style="width: 110px" />
         </n-space>
         <n-button type="primary" :loading="building" @click="build">构建数据包</n-button>
       </n-space>
-      <div class="hint small">{{ buildHint }}</div>
+      <div class="hint small">{{ buildHint }} 外部来源手册默认不打包,只有勾选后才加入数据包。</div>
     </n-card>
 
     <n-card title="已有数据包" class="card">
@@ -230,8 +239,8 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
       <div class="grid">
         <div><span class="k">包名</span>{{ inspected.name }}</div>
         <div><span class="k">创建时间</span>{{ inspected.manifest.created_at }}</div>
-        <div><span class="k">文档 / 块</span>{{ inspected.manifest.counts.documents }} / {{ inspected.manifest.counts.chunks }}</div>
-        <div><span class="k">嵌入模型</span>{{ inspected.manifest.embedding.model }} / {{ inspected.manifest.embedding.dim ?? '?' }} 维</div>
+        <div><span class="k">文档 / 块</span>{{ inspected.manifest.counts?.documents ?? '—' }} / {{ inspected.manifest.counts?.chunks ?? '—' }}</div>
+        <div><span class="k">嵌入模型</span>{{ inspected.manifest.embedding?.model ?? '—' }} / {{ inspected.manifest.embedding?.dim ?? '?' }} 维</div>
         <div><span class="k">源语料库</span>{{ inspected.manifest.source?.pdf_root ?? '—' }}</div>
       </div>
 
@@ -260,14 +269,17 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
           <span class="label">替换索引</span>
         </n-space>
         <n-space align="center" :size="6">
-          <n-switch v-model:value="applyProvider" size="small" />
+          <n-switch v-model:value="applyProvider" :disabled="!replaceIndex" size="small" />
           <span class="label">应用包内服务配置</span>
         </n-space>
       </n-space>
 
-      <n-alert type="warning" class="gap">
+      <n-alert v-if="replaceIndex" type="warning" class="gap">
         替换索引会先自动备份现有索引到 <code>index.lance.bak-&lt;时间戳&gt;</code>;
         导入后若需回退,把备份目录改回 <code>index.lance</code> 即可。
+      </n-alert>
+      <n-alert v-else-if="restoreDocs" type="info" class="gap">
+        仅还原手册，保留现有索引和服务配置，无需匹配包内向量模型。
       </n-alert>
       <n-alert v-if="applyProvider && changedProviders.length" type="warning" class="gap">
         将把嵌入服务切换为包内配置。请确认本地 <code>EMBED_API_KEY</code> 对该服务有效 ——

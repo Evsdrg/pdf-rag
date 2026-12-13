@@ -6,7 +6,7 @@
 
 | 类别 | 内容 | 来源与生效 |
 |---|---|---|
-| 环境/部署常量 | `PDF_ROOT`、`DB_PATH`、密钥、MCP 挂载、监听地址 | 从 `.env` 或进程环境读取，通常需要重启 |
+| 环境/部署常量 | `PDF_ROOT`、`DB_PATH`、`EXTERNAL_ROOT`、数据源开关、密钥、MCP 挂载、监听地址 | 从 `.env` 或进程环境读取，通常需要重启 |
 | 可调参数 | 嵌入契约、向量分区、检索、缓存、提取、并发、OCR | 内置默认值 → `.env` 中对应 `env_key` 的初始值 → `data/settings.json` 覆盖值 |
 
 当前注册表有 **56 项可调参数 / 10 个后端分组**。Web 配置中心再按任务组织常用项和高级项，不应把前端任务分类与后端分组数量混为一谈。
@@ -20,6 +20,9 @@
 | 变量 | 用途与注意事项 |
 |---|---|
 | `PDF_ROOT` | 手册根目录；留空使用 `<项目>/pdf`。只接受其下的相对文档路径 |
+| `EXTERNAL_ROOT` | 外部来源手册根目录；默认 `<项目>/data/external`，必须与 `PDF_ROOT` 互不嵌套 |
+| `EXTERNAL_MAX_BYTES` | 单份外部下载的最大字节数；默认 67108864（64 MiB） |
+| `LCSC_ENABLED` | 默认 `0`；设为 `1` 后启用按需立创查询，不在启动时探测商城 |
 | `DB_PATH` | LanceDB 目录；留空使用 `<项目>/index.lance` |
 | `EMBED_BASE_URL` | OpenAI 兼容的 `/v1` 服务根地址，嵌入与重排共用 |
 | `EMBED_API_KEY` | 嵌入/重排服务凭据；不随源码或数据包提供 |
@@ -28,7 +31,7 @@
 | `EMBED_INPUT_TYPE_DOC` / `EMBED_INPUT_TYPE_QUERY` | 建库/查询输入类型，Cohere 等模型需要成对配置 |
 | `RERANKER_MODEL` | 重排模型，不改变向量空间 |
 | `OCR_API_KEY` | 远程 OCR 凭据，只在环境层 |
-| `ADMIN_TOKEN` | 管理接口令牌；留空时 `/api/admin/*` 返回 403 |
+| `ADMIN_TOKEN` | 管理令牌；留空时管理与外部资料写接口（需 `X-Admin-Token`）均返回 403 |
 | `MCP_INPROC` | 默认 1，MCP 与后端同进程挂载 `/mcp`；设 0 时独立运行 `server.py` |
 | `BACKEND_HOST` / `BACKEND_PORT` | 监听地址和端口，默认 `127.0.0.1:8100` |
 

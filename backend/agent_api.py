@@ -136,7 +136,7 @@ def _identity(query: str, hits: list[dict]) -> tuple[list, list]:
 
 def search(query: str, category: str = "", top_k: int = 5, file: str = "",
            max_per_doc: int = 0, mode: str = "mixed", rerank: bool = True,
-           structured: bool = False) -> dict:
+           structured: bool = False, files: list[str] | None = None) -> dict:
     if not query.strip() or len(query) > 200:
         raise library.LibraryError("query 需包含 1–200 个字符")
     check_int(top_k, "top_k", 1, 20)
@@ -145,13 +145,21 @@ def search(query: str, category: str = "", top_k: int = 5, file: str = "",
         raise library.LibraryError("mode 需为 mixed、fts 或 vector")
     if not isinstance(structured, bool):
         raise library.LibraryError("structured 需为布尔值", details={"parameter": "structured"})
+    if files is not None:
+        if not isinstance(files, list) or len(files) > 50 or any(
+                not isinstance(item, str) or not item or len(item) > 1024 for item in files):
+            raise library.LibraryError("files 需为至多50个有效相对路径")
+        files = list(dict.fromkeys(item.replace("\\", "/") for item in files))
     diagnostics = {}
+    # 取表与检查分类期间也可能发生索引替换,不能让旧句柄加入新代次的检索。
+    snapshot = retrieval.search_snapshot()
     table = require_table()
     cat = library.normalize_category(category)
     check_category(table, cat)
     hits = retrieval.search(table, query, category=cat or None,
                             top_k=top_k, file=file or None, max_per_doc=max_per_doc,
-                            mode=mode, rerank=rerank, structured=structured, diagnostics=diagnostics)
+                            mode=mode, rerank=rerank, structured=structured, files=files,
+                            diagnostics=diagnostics, snapshot=snapshot)
     hits = [dict(hit) for hit in hits]
     for hit in hits:
         reference = hit.get("snippet_ref")
@@ -179,6 +187,27 @@ def search(query: str, category: str = "", top_k: int = 5, file: str = "",
     if json_size(payload) > MAX_RESPONSE_BYTES:
         raise library.LibraryError("返回内容超过上限,请缩小查询范围", code="RESPONSE_TOO_LARGE")
     return payload
+
+
+def provider_list() -> dict:
+    from . import provider_service
+    return response(**provider_service.list_providers())
+
+
+def provider_search(provider: str, query: str, limit: int = 30) -> dict:
+    from . import provider_service
+    check_int(limit, "limit", 1, 30)
+    return response(**provider_service.search(provider, query, limit))
+
+
+def provider_product(provider: str, product_id: str) -> dict:
+    from . import provider_service
+    return response(**provider_service.product(provider, product_id))
+
+
+def provider_documents(provider: str, product_id: str) -> dict:
+    from . import provider_service
+    return response(**provider_service.documents(provider, product_id))
 
 
 def status() -> dict:

@@ -15,27 +15,36 @@ Web / MCP / REST 三种入口对外提供**同一套**能力。
 它不是一个通用 RAG 框架：语料是**器件手册**（结构化强、型号密集、表格多），
 检索目标不是"找相关文档"而是"定位参数值在哪一页的哪一段"。整个设计围绕这个目标。
 
-## 2. 分层与依赖方向
+## 2. 数据源 Provider 与手册根
+
+`backend/providers/` 定义轻量 Provider 协议和显式注册表。适配器只负责上游查询与数据归一；`provider_service.py` 承担共享缓存服务生命周期和响应转换；REST、MCP、Web 不直接拼上游 URL。首个适配器为默认关闭的 LCSC。后续来源可按同一边界增加，不扫描或导入环境中的任意 Python 插件。
+
+商品与文档通过 `data/source_bindings.json` 中的 `(provider, external_id)` 与逻辑文件路径、MD5、SHA-256 建立多对多关联。导入和查询共用按表版本缓存的 `file, md5` 投影：MD5 用于找候选，再核对磁盘文件的两个哈希；已索引的普通手册也可直接绑定，不必复制进外部目录。绑定文件的读改写由独立的跨进程锁保护，再以临时文件原子替换，独立于 LanceDB 主表和 `uid`。数据包按实际携带的 PDF 路径和内容筛选关联。
+
+`PDF_ROOT` 和 `EXTERNAL_ROOT` 是互不嵌套的两个来源根。原手册仍使用原相对路径，外部手册在索引中统一使用 `external/` 前缀。普通增量只管理 PDF_ROOT；独立外部同步任务只管理 external 命名空间；`--only` 仅重处理列出的文件，不扫描或清理其他来源。两类写入共享 ingest 锁。
+
+## 3. 分层与依赖方向
 
 ```
  入口层      web/ (Vue)        server.py (MCP)      clients/pi (REST 示例)
                  │                    │                      │
                  └────────┬───────────┴──────────────────────┘
                           ▼
- 传输层      backend/main.py / agent_routes.py (FastAPI) ← 参数→调用→序列化
+ 传输层      backend/main.py / agent_routes.py / provider_routes.py (FastAPI)
                           │
                           ▼
- 领域层      backend/agent_api.py ← MCP/REST 返回、分页与诊断
-             backend/agent_documents.py / agent_grep.py / agent_images.py ← 按需读取能力
+ 领域层      backend/agent_api.py / backend/provider_service.py
+             backend/providers/ ← 显式 Provider 接口与来源适配器
+             backend/agent_documents.py / agent_grep.py / agent_images.py
              backend/agent_paging.py ← 输出预算与版本绑定游标
              backend/library.py   ← 共享索引句柄/元数据/参数解析
-             backend/retrieval.py ← 检索核心
+             backend/retrieval.py ← 检索核心与精确文件范围
              backend/entity.py    ← 默认关闭的查询期实体桥
              backend/vecstore.py  ← 向量分区
              backend/bundle.py    ← 数据包
                           │
                           ▼
- 基础层      backend/config.py (配置中心)  doc_utils.py (PDF/MD 提取)
+ 基础层      backend/config.py (配置中心)  doc_utils.py (来源路径解析)
              backend/ocr.py (OCR 抽象)     LanceDB（外部存储引擎）
 ```
 

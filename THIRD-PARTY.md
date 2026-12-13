@@ -1,25 +1,26 @@
 # 依赖许可清单与第三方声明
 
 主许可证见 [README](README.md#许可证) 与 [LICENSE](LICENSE)。本文件是对当前锁定环境
-（2026-10-24 复核）的许可记录与第三方版权声明。依赖版本变化后应重新核对，
+（2026-12-13 复核）的许可记录与第三方版权声明。依赖版本变化后应重新核对，
 不把包数量当成长期不变的承诺。
 
 ## 依赖许可清单
 
-对已安装的 82 个包逐一核对 `dist-info`，强 copyleft 为 PyMuPDF；MPL 的文件级弱 copyleft 另列：
+对当前 Python 3.14 安装的 86 个包（含 test 组）逐一核对 `dist-info`；PyMuPDF 为已确认的强 copyleft 依赖，MPL 的文件级弱 copyleft 另列：
 
 | 组件 | 许可证 | 对项目的影响 |
 |---|---|---|
-| **PyMuPDF 1.28** | **AGPL-3.0 / 商业双许可** | **决定整体许可证** |
-| LanceDB 0.36 / PyArrow 25 | Apache-2.0 | 无 |
-| FastAPI / Starlette / Uvicorn / FastMCP | MIT 或 BSD | 无 |
-| Pydantic 2.x / MCP SDK / httpx / AnyIO | MIT / BSD-3 | 无 |
+| **PyMuPDF 2.2** | **AGPL-3.0 / 商业双许可** | **决定整体许可证** |
+| pymupdf-layout 2.2 | PyPI 元数据未声明许可证；依赖 PyMuPDF 2.2 与 PyMuPDF4LLM 2.2 | 单独许可证以发行条款为准 |
+| LanceDB 0.42.1 / PyArrow 26.0.1 | Apache-2.0 | 无 |
+| FastAPI / Starlette / Uvicorn / FastMCP | MIT、BSD 或 Apache-2.0 | 无 |
+| Pydantic 2.x / MCP SDK / httpx / httpx2 / AnyIO | MIT / BSD-3 | 无 |
 | numpy / pandas / zstandard / python-dotenv | BSD | 无 |
 | certifi / tqdm | MPL-2.0（文件级弱 copyleft） | 无（未修改其源码） |
 | **前端**：Vue 3 / Vue Router / naive-ui / Vite / vue-tsc | MIT | 无 |
 | **前端**：TypeScript | Apache-2.0 | 无 |
 | **OCR**：PaddleOCR | Apache-2.0 | 无（可选组件，独立进程） |
-| 运行时：Python 3.13 / Node.js | PSF / MIT 类 | 无 |
+| 运行时：Python 3.14（默认；支持 >=3.13）/ Node.js | PSF / MIT 类 | 无 |
 
 > 清单可直接复现：
 > `.venv/bin/python -c "import importlib.metadata as m; [print(d.metadata['Name'], d.version,

@@ -23,17 +23,18 @@ def _call(function, **kwargs) -> ToolResult:
 @mcp.tool(name="pdf_rag_search", output_schema=None)
 def pdf_rag_search(query: str, category: str = "", top_k: int = 5,
                    file: str = "", max_per_doc: int = 0,
-                   structured: bool = False) -> ToolResult:
+                   structured: bool = False, files: list[str] | None = None) -> ToolResult:
     """在手册库做 BM25 + 型号子串 + 向量混合检索,不是工作区文件搜索。
 
     query 支持中文/英文;category 按类别,file 按文件路径字面子串筛选。
     返回 schema_version=2 的 JSON:results 含 file/page/snippet/score/rerank_score。
     degraded/notice 标明降级;重排分是相关性信号,不是答案正确率。
     file/page 可直接传给读页工具;max_per_doc 限制同一文件条数(0 使用服务配置)。
+    files 可精确限定最多 50 个手册路径,与 file 子串条件可以同时使用。省略时不限,传 [] 则无结果。
     structured=true 时额外启用无模型的实验性实体桥;它只补充候选,最终证据仍是原始 chunk。
     """
     return _call(agent_api.search, query=query, category=category, top_k=top_k,
-                 file=file, max_per_doc=max_per_doc, structured=structured)
+                 file=file, max_per_doc=max_per_doc, structured=structured, files=files)
 
 
 @mcp.tool(name="pdf_rag_grep", output_schema=None)
@@ -137,6 +138,24 @@ def pdf_rag_status() -> ToolResult:
     分别表示未索引和失效引用。last_ingest_status=unknown表示无可用历史时间。
     """
     return _call(agent_api.status)
+
+
+@mcp.tool(name="pdf_rag_provider_search", output_schema=None, annotations={"readOnlyHint": True})
+def pdf_rag_provider_search(provider: str, query: str, limit: int = 30) -> ToolResult:
+    """按需查询已启用的元器件数据源,返回所有候选,不自动选定有歧义的型号。"""
+    return _call(agent_api.provider_search, provider=provider, query=query, limit=limit)
+
+
+@mcp.tool(name="pdf_rag_provider_part", output_schema=None, annotations={"readOnlyHint": True})
+def pdf_rag_provider_part(provider: str, product_id: str) -> ToolResult:
+    """读取一个明确商品编号的详情、参数、库存与阶梯价格。"""
+    return _call(agent_api.provider_product, provider=provider, product_id=product_id)
+
+
+@mcp.tool(name="pdf_rag_provider_documents", output_schema=None, annotations={"readOnlyHint": True})
+def pdf_rag_provider_documents(provider: str, product_id: str) -> ToolResult:
+    """列出已启用来源的附件与本地商品-手册绑定;不下载或写入文件。"""
+    return _call(agent_api.provider_documents, provider=provider, product_id=product_id)
 
 
 if __name__ == "__main__":

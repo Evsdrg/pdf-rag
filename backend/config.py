@@ -28,6 +28,10 @@ load_dotenv(ROOT / ".env")
 # 与 DEPLOY.md「留空即用包内布局」的承诺一致(getenv 只对"变量不存在"生效)。
 PDF_ROOT = os.getenv("PDF_ROOT") or str(ROOT / "pdf")
 DB_PATH = os.getenv("DB_PATH") or str(ROOT / "index.lance")
+# 外部来源文档单独存放,不写入部署中通常只读的 PDF_ROOT。
+EXTERNAL_ROOT = os.getenv("EXTERNAL_ROOT") or str(ROOT / "data" / "external")
+EXTERNAL_MAX_BYTES = int(os.getenv("EXTERNAL_MAX_BYTES", str(64 * 1024 * 1024)))
+LCSC_ENABLED = os.getenv("LCSC_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
 
 # 嵌入服务密钥始终只从环境读取,绝不入库、不入包、不进前端。
 EMBED_API_KEY = os.getenv("EMBED_API_KEY", "")

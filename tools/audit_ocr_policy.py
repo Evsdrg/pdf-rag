@@ -9,7 +9,7 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import fitz
+import pymupdf as fitz
 
 from backend.ocr_policy import DocumentPolicy
 
