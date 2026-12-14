@@ -19,7 +19,8 @@ import lancedb
 import lancedb.index as LI
 import pyarrow as pa
 
-from backend import ingest, library
+from backend import ingest, library, vecstore
+from tests.support import override_config
 
 
 def _vector(row: int):
@@ -58,11 +59,32 @@ class IndexHealthTest(unittest.TestCase):
               "model_no": "QMC6309", "vector": _vector(i)} for i in range(20)]))
         # 用 IVF_FLAT:默认 IVF_PQ 需要 256 行才能训练,小夹具建不出来。
         part.create_index("vector", config=LI.IvfFlat(distance_type="cosine", num_partitions=1))
-        health = library.index_health(self.table)
+        vecstore.upsert_partition_meta(self.db, "probe__768__", model="probe", dim=768, blocks=20, files=1)
+        with override_config(embed_model="probe", embed_dimensions=768, embed_input_type_doc="",
+                             vector_models_priority="", vector_models_exclude=""):
+            health = library.index_health(self.table)
         self.assertEqual(health["status"], "ok", health["warnings"])
         self.assertEqual(health["rows"], 20)
         self.assertEqual(health["fts_index"], ["text_idx"])
         self.assertEqual(health["warnings"], [])
+
+    def test_physical_partition_without_matching_selection_is_not_healthy(self):
+        ingest.ensure_fts_index(self.table)
+        part = vecstore.ensure_partition(self.db, 'legacy__768__', 768)
+        part.add([{**{k: v for k, v in row.items() if k not in ('text', 'model_no')}, 'vector': _vector(i)}
+                  for i, row in enumerate(_chunks())])
+        part.create_index('vector', config=LI.IvfFlat(distance_type='cosine', num_partitions=1))
+        vecstore.upsert_partition_meta(self.db, 'legacy__768__', model='legacy', dim=768, blocks=20, files=1)
+        with override_config(embed_model='vendor/legacy', embed_dimensions=768, embed_input_type_doc='',
+                             vector_models_priority='', vector_models_exclude=''):
+            health = library.index_health(self.table)
+            self.assertEqual(health['status'], 'degraded')
+            self.assertIn('VECTOR_NO_PARTITION', [w['code'] for w in health['warnings']])
+            self.assertIs(health['vector_partitions'][0]['selected'], False)
+            with override_config(vector_models_priority='legacy'):
+                healthy = library.index_health(self.table)
+                self.assertEqual(healthy['status'], 'ok')
+                self.assertIs(healthy['vector_partitions'][0]['selected'], True)
 
     def test_missing_fts_index_is_flagged(self):
         health = library.index_health(self.table)
@@ -93,6 +115,28 @@ class IndexHealthTest(unittest.TestCase):
         self.assertGreater(health["data_bytes"], 60_000)
         # 正常规模的小索引不应该被判为碎片化
         self.assertNotIn("INDEX_FRAGMENTED", [w["code"] for w in health["warnings"]])
+
+    def test_disk_usage_prunes_root_workspaces_but_counts_live_metadata(self):
+        # 真实表内的文件照计,只有索引顶层保留名才代表工作区。
+        nested = self.db_path / "chunks.lance" / ".ingest-rebuild"
+        nested.mkdir()
+        (nested / "live").write_bytes(b"x" * 200_000)
+        pending = self.db_path / ".ingest-pending-fixture__4__.json"
+        pending.write_bytes(b'["a.md"]')
+        active = [p for p in self.db_path.rglob("*") if p.is_file()]
+        total = sum(p.stat().st_size for p in active)
+        for rel in (".ingest-rebuild/new", ".ingest-rebuild/switching", ".pdfrag-index-bak-old",
+                    ".pdfrag-index-stage-next", ".bundle-tmp"):
+            folder = self.db_path / rel / "chunks.lance"
+            folder.mkdir(parents=True)
+            with (folder / "data").open("wb") as stream:
+                stream.truncate(5_000_000)
+        with patch.object(library, "_arrow_bytes", return_value=1_000_000):
+            health = library.index_health(self.table)
+        self.assertEqual((health["disk_bytes"], health["disk_files"]), (total, len(active)))
+        self.assertEqual(health["fragmentation_ratio"], round(total / 1_000_000, 2))
+        self.assertNotIn("INDEX_FRAGMENTED", [w["code"] for w in health["warnings"]])
+        self.assertEqual(ingest.dir_size_mb(str(self.db_path)), round(total / 1048576, 1))
 
     def test_arrow_size_cache_avoids_repeat_scans(self):
         self.db.create_table("vec_probe__768__", data=pa.Table.from_pylist([
@@ -156,7 +200,9 @@ class IndexHealthTest(unittest.TestCase):
 
     def test_health_never_raises_on_broken_paths(self):
         """健康度采集失败不能拖垮 status 接口。"""
-        with patch.object(library.config, "DB_PATH", "/nonexistent/path"):
+        broken = self.root / "not-a-directory"
+        broken.touch()
+        with patch.object(library.config, "DB_PATH", str(broken / "index.lance")):
             health = library.index_health(self.table)
         self.assertIn("status", health)
         self.assertIn("warnings", health)
@@ -167,7 +213,10 @@ class StatusIntegrationTest(unittest.TestCase):
         """status 必须带上 health 字段,否则前端/客户端看不到诊断。"""
         from backend import agent_api
 
-        payload = agent_api.status()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.multiple(library.config, DB_PATH=str(root / "index.lance"), PDF_ROOT=str(root / "manuals"),
+                            EXTERNAL_ROOT=str(root / "external"), SETTINGS_FILE=root / "settings.json"):
+            payload = agent_api.status()
         self.assertIn("health", payload)
         self.assertIn("status", payload["health"])
         self.assertIsInstance(payload["health"]["warnings"], list)

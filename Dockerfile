@@ -22,9 +22,10 @@ COPY web/dist/ web/dist/
 COPY tools/ tools/
 COPY server.py run_backend.py ./
 
-# run_backend.py 要在工作目录创建守护锁(run_backend.lock);容器以 uid 1000 运行,
-# /app 属主是 root,放开写权限
-RUN chmod 0777 /app
+# 构建端 umask 可能为 077；非 root 用户也必须能导入子包、读取前端资源。
+# 仅处理镜像内的应用文件，不改数据卷。守护进程仍需在 /app 下创建锁。
+RUN chmod -R a+rX,go-w backend web/dist tools server.py run_backend.py \
+    && chmod 0777 /app
 
 ENV PATH="/app/.venv/bin:$PATH"
 

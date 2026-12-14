@@ -2,7 +2,7 @@
 import logging
 from datetime import datetime
 
-from . import agent_documents, agent_grep, config, library, retrieval
+from . import agent_documents, agent_grep, config, library, retrieval, scope as query_scope
 from .agent_paging import MAX_RESPONSE_BYTES, bounded_items, fingerprint, json_size
 
 log = logging.getLogger("pdfrag.agent_api")
@@ -46,20 +46,26 @@ def _read_budget(max_chars: int) -> int:
     return check_int(value, "max_chars", 256, 12000)
 
 
-def read_page(file: str, page: int, max_chars: int = 0, cursor: str = "") -> dict:
+def read_page(file: str, page: int, max_chars: int = 0, cursor: str = "",
+              expected_md5: str = "") -> dict:
     check_int(page, "page", 1, 1_000_000)
-    return agent_documents.read(file, [page], _read_budget(max_chars), cursor, single=True)
+    return agent_documents.read(file, [page], _read_budget(max_chars), cursor, single=True,
+                                expected_md5=expected_md5)
 
 
-def read_pages(file: str, pages: str, max_chars: int = 0, cursor: str = "") -> dict:
+def read_pages(file: str, pages: str, max_chars: int = 0, cursor: str = "",
+               expected_md5: str = "") -> dict:
     numbers = library.parse_page_spec(pages, max_pages=50)
-    return agent_documents.read(file, numbers, _read_budget(max_chars), cursor)
+    return agent_documents.read(file, numbers, _read_budget(max_chars), cursor,
+                                expected_md5=expected_md5)
 
 
-def read_section(file: str, section_id: str, max_chars: int = 0, cursor: str = "") -> dict:
+def read_section(file: str, section_id: str, max_chars: int = 0, cursor: str = "",
+                 expected_md5: str = "") -> dict:
     if not section_id:
         raise library.LibraryError("section_id 不可为空", code="INVALID_SECTION")
-    return agent_documents.read(file, [], _read_budget(max_chars), cursor, section_id=section_id)
+    return agent_documents.read(file, [], _read_budget(max_chars), cursor, section_id=section_id,
+                                expected_md5=expected_md5)
 
 
 def get_outline(file: str, max_level: int = 2, limit: int = 60, cursor: str = "") -> dict:
@@ -83,7 +89,7 @@ def list_files(category: str = "", file: str = "", model_no: str = "", kind: str
              and (not model_no or model_no.casefold() in f["model_no"].casefold())
              and (not kind or f["kind"] == kind)]
     scope = ("files", cat, file, model_no, kind)
-    revision = fingerprint((config.DB_PATH, table.version, files))
+    revision = library.table_identity(table) or fingerprint((config.DB_PATH, table.version, files))
     return bounded_items(files, "files", response(), scope, revision, limit, cursor)
 
 
@@ -105,15 +111,20 @@ def check_category(table, category: str):
 
 
 def grep(pattern: str, category: str = "", file: str = "", max_hits: int = 20,
-         context: int = 60, flex_separator: bool = True, cursor: str = "") -> dict:
+         context: int = 60, flex_separator: bool = True, cursor: str = "",
+         files: list[str] | None = None, match_mode: str = "regex") -> dict:
     check_int(max_hits, "max_hits", 1, 100)
     check_int(context, "context", 0, 500)
     if not pattern or len(pattern) > 300:
         raise library.LibraryError("pattern 需包含1–300个字符")
+    if match_mode not in ("literal", "symbol", "regex"):
+        raise library.LibraryError("match_mode 需为 literal、symbol 或 regex")
+    paths = query_scope.validate_files(files)
     table = require_table()
     cat = library.normalize_category(category)
     check_category(table, cat)
-    return agent_grep.grep(table, pattern, cat, file, max_hits, context, flex_separator, cursor)
+    return agent_grep.grep(table, pattern, cat, file, max_hits, context, flex_separator, cursor,
+                           files=paths, match_mode=match_mode)
 
 
 def _identity(query: str, hits: list[dict]) -> tuple[list, list]:
@@ -136,7 +147,10 @@ def _identity(query: str, hits: list[dict]) -> tuple[list, list]:
 
 def search(query: str, category: str = "", top_k: int = 5, file: str = "",
            max_per_doc: int = 0, mode: str = "mixed", rerank: bool = True,
-           structured: bool = False, files: list[str] | None = None) -> dict:
+           structured: bool = False, files: list[str] | None = None,
+           detail: str = "standard") -> dict:
+    if detail not in ("compact", "standard", "debug"):
+        raise library.LibraryError("detail 需为 compact、standard 或 debug")
     if not query.strip() or len(query) > 200:
         raise library.LibraryError("query 需包含 1–200 个字符")
     check_int(top_k, "top_k", 1, 20)
@@ -145,11 +159,7 @@ def search(query: str, category: str = "", top_k: int = 5, file: str = "",
         raise library.LibraryError("mode 需为 mixed、fts 或 vector")
     if not isinstance(structured, bool):
         raise library.LibraryError("structured 需为布尔值", details={"parameter": "structured"})
-    if files is not None:
-        if not isinstance(files, list) or len(files) > 50 or any(
-                not isinstance(item, str) or not item or len(item) > 1024 for item in files):
-            raise library.LibraryError("files 需为至多50个有效相对路径")
-        files = list(dict.fromkeys(item.replace("\\", "/") for item in files))
+    files = query_scope.validate_files(files)
     diagnostics = {}
     # 取表与检查分类期间也可能发生索引替换,不能让旧句柄加入新代次的检索。
     snapshot = retrieval.search_snapshot()
@@ -167,23 +177,30 @@ def search(query: str, category: str = "", top_k: int = 5, file: str = "",
             reference = dict(reference)
             hit["snippet"] = reference.pop("text", hit["snippet"])
             hit["snippet_ref"] = reference
+        if detail == "compact":
+            for field in ("category", "product", "score", "rerank_score", "retrieval_trace"):
+                hit.pop(field, None)
     omitted = 0
     while len(hits) > 1 and json_size(hits) > MAX_RESPONSE_BYTES - 5000:
         hits.pop()
         omitted += 1
     identities, warnings = _identity(query, hits)
+    hint = "缩小 files/category 范围或改用 compact 后重查" if omitted else ""
     payload = response(query=query, count=len(hits), results=hits,
-                    truncated=bool(omitted), omitted_results=omitted,
-                    continuation_hint="缩小 file/category 或 top_k 后重查" if omitted else "",
-                    identity=identities, warnings=diagnostics.get("warnings", []) + warnings,
-                    vector_partitions=diagnostics.get("vector_partitions", []),
-                    structured=diagnostics.get("structured", {"enabled": bool(structured), "status": "disabled"}),
-                    timings_ms=diagnostics.get("timings_ms", {}),
-                    upstream=diagnostics.get("upstream", {}),
-                    degraded=diagnostics.get("degraded", []),
-                    notice=diagnostics.get("notice", ""),
-                    counts={**diagnostics.get("counts", {}), "returned": len(hits)},
-                    cached=diagnostics.get("cached", False))
+                       truncated=bool(omitted), omitted_results=omitted, continuation_hint=hint,
+                       continuation={"type": "refine_query", "reason": "response_budget"} if omitted else None,
+                       identity=identities, warnings=diagnostics.get("warnings", []) + warnings,
+                       degraded=diagnostics.get("degraded", []), notice=diagnostics.get("notice", ""))
+    if detail != "compact":
+        payload.update(vector_partitions=diagnostics.get("vector_partitions", []),
+                       structured=diagnostics.get("structured", {"enabled": bool(structured), "status": "disabled"}),
+                       timings_ms=diagnostics.get("timings_ms", {}), upstream=diagnostics.get("upstream", {}),
+                       counts={**diagnostics.get("counts", {}), "returned": len(hits)},
+                       cached=diagnostics.get("cached", False))
+    if detail == "debug":
+        payload["debug"] = {"mode": mode, "rerank": rerank, "structured": structured,
+                            "file_count": len(files) if files is not None else None,
+                            "vector_stale_hits": diagnostics.get("vector_stale_hits", 0)}
     if json_size(payload) > MAX_RESPONSE_BYTES:
         raise library.LibraryError("返回内容超过上限,请缩小查询范围", code="RESPONSE_TOO_LARGE")
     return payload
@@ -205,9 +222,9 @@ def provider_product(provider: str, product_id: str) -> dict:
     return response(**provider_service.product(provider, product_id))
 
 
-def provider_documents(provider: str, product_id: str) -> dict:
+def provider_documents(provider: str, product_id: str, local_only: bool = False) -> dict:
     from . import provider_service
-    return response(**provider_service.documents(provider, product_id))
+    return response(**provider_service.documents(provider, product_id, local_only=local_only))
 
 
 def status() -> dict:

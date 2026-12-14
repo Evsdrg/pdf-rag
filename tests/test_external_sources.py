@@ -10,7 +10,10 @@ from unittest.mock import patch
 import pymupdf as fitz
 from fastapi import HTTPException
 
-from backend import config, doc_utils, ingest, library, main, provider_bindings, bundle, provider_service
+from backend import (bundle, config, doc_utils, document_import, ingest, library, main,
+                     provider_bindings, provider_service)
+from backend.providers.base import safe_external_name
+from backend.providers import ProductAttachment, ProductDetail, Provider, ProviderRegistry
 import tests  # noqa: F401 -- isolate persistent data before provider sidecars are used
 
 
@@ -221,7 +224,7 @@ class ExternalSourceTest(unittest.TestCase):
 
     def test_external_pdf_suffix_survives_byte_limit(self):
         for stem in ("A" * 300, "规格" * 300):
-            result = main._safe_external_name(stem + ".PDF", "fallback.pdf")
+            result = safe_external_name(stem + ".PDF", "fallback.pdf")
             self.assertTrue(result.endswith(".pdf"))
             self.assertLessEqual(len(result.encode("utf-8")), 180)
 
@@ -290,16 +293,62 @@ class ExternalSourceTest(unittest.TestCase):
         first = b"first document"
         second = b"second document with different bytes"
         model = "VeryLongModel" * 100
-        first_rel, first_stored = main._store_provider_pdf(
-            "C123", model, first, hashlib.sha256(first).hexdigest())
-        second_rel, second_stored = main._store_provider_pdf(
-            "C123", model, second, hashlib.sha256(second).hexdigest())
+        first_rel, first_stored = document_import.store_pdf(
+            "lcsc", "C123", model, first, hashlib.sha256(first).hexdigest())
+        second_rel, second_stored = document_import.store_pdf(
+            "lcsc", "C123", model, second, hashlib.sha256(second).hexdigest())
         self.assertTrue(first_stored)
         self.assertTrue(second_stored)
         self.assertNotEqual(first_rel, second_rel)
         self.assertTrue(second_rel.lower().endswith(".pdf"))
         self.assertLessEqual(len(Path(second_rel).name.encode("utf-8")), 180)
         self.assertEqual(Path(doc_utils.resolve_source(second_rel)).read_bytes(), second)
+
+    def _other_provider(self, first_path="external/OEM/p-42/guide.pdf"):
+        provider = Provider("oem", enabled=True)
+        provider.supports_sync = True
+        provider.get_product_detail = lambda code: ProductDetail("oem", code, "MCU-X")
+        provider.list_attachments = lambda code: (ProductAttachment("https://example.invalid/guide.pdf"),)
+        provider.download_attachment = lambda url, max_bytes: self._pdf_bytes()
+        provider.import_paths = lambda code, model, digest: (first_path, f"external/OEM/{code}/{digest}.pdf")
+        self.enterContext(patch.object(provider_service, "_REGISTRY", ProviderRegistry([provider])))
+        self.enterContext(patch.object(library, "get_table", return_value=None))
+        self.enterContext(patch.object(main, "_ingest_busy", return_value=""))
+        return provider_service.attachments("oem", "p-42")["attachments"][0]["document_id"]
+
+    def test_administrator_can_import_and_sync_by_capability_without_lcsc_conventions(self):
+        document = self._other_provider()
+        with patch.object(main, "_spawn_ingest") as spawn:
+            result = main.import_provider_document("oem", "p-42", document, "secret-token")
+            self.assertEqual(result["file"], "external/OEM/p-42/guide.pdf")
+            self.assertEqual(result["product_id"], "p-42")
+            spawn.assert_called_once_with(["--only", result["file"]])
+            spawn.reset_mock()
+            main.sync_provider_documents("oem", "secret-token")
+            spawn.assert_called_once_with([], module="backend.external_ingest")
+        row, = provider_bindings.list_bindings()
+        self.assertEqual((row["provider"], row["external_id"], row["category"]), ("oem", "p-42", "OEM"))
+
+    def test_provider_path_must_be_an_external_pdf(self):
+        for name in ("guide.pdf", "external/../guide.pdf", "external/foo/guide.txt", "external//guide.pdf"):
+            with self.subTest(path=name), patch.object(main, "_spawn_ingest") as spawn:
+                document = self._other_provider(name)
+                with self.assertRaises(HTTPException) as error:
+                    main.import_provider_document("oem", "p-42", document, "secret-token")
+                self.assertEqual(error.exception.status_code, 422)
+                spawn.assert_not_called()
+                self.assertEqual(list(self.internal.iterdir()), [])
+                self.assertEqual(list(self.external.iterdir()), [])
+
+    def test_query_only_provider_is_rejected_before_downloading(self):
+        registry = ProviderRegistry([Provider("catalog", enabled=True)])
+        with patch.object(provider_service, "_REGISTRY", registry), \
+             patch.object(provider_service, "attachment_by_id") as lookup, \
+             patch.object(main, "_ingest_busy", return_value=""):
+            with self.assertRaises(HTTPException) as error:
+                main.import_provider_document("catalog", "X123", "d" * 64, "secret-token")
+            self.assertEqual(error.exception.status_code, 501)
+            lookup.assert_not_called()
 
     def test_import_requires_admin_token(self):
         with self.assertRaises(HTTPException) as caught:

@@ -1,6 +1,105 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { parseExactFiles, searchDocs } from '../src/api.ts'
+import { effectScope, nextTick, reactive } from 'vue'
+import { ApiError, parseExactFiles, readPage, searchDocs, searchMessages } from '../src/api.ts'
+import { usePageReader } from '../src/composables/usePageReader.ts'
+
+test('combined degradation notice is not displayed twice with individual warnings', () => {
+  const warnings = [{ code: 'A', message: '嵌入失败' }, { code: 'B', message: '重排失败' },
+    { code: 'C', message: '型号未确认' }]
+  assert.deepEqual(searchMessages({ notice: '嵌入失败; 重排失败', warnings }), ['嵌入失败', '重排失败', '型号未确认'])
+  assert.deepEqual(searchMessages({ notice: '其他提示', warnings: [] }), ['其他提示'])
+})
+
+const digest = 'a'.repeat(32)
+const page = { text: 'first', total_pages: 10, ocr: true, warnings: [{ code: 'ocr', message: 'OCR' }], next_cursor: 'next+1' }
+const changed = () => Response.json({ error: { code: 'SOURCE_CHANGED', message: 'changed' } }, { status: 409 })
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
+
+test('reading without a digest keeps the legacy URL, signal and cache behavior', async (t) => {
+  const signal = new AbortController().signal
+  const requests: URL[] = []
+  t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
+    requests.push(new URL(input, 'http://localhost'))
+    assert.equal(init.signal, signal)
+    assert.equal(init.cache, undefined)
+    return Response.json(page)
+  })
+  await readPage('manual.pdf', 2, signal)
+  await readPage('manual.pdf', 2, signal, 'next+1', null)
+  assert.equal(requests[0]!.pathname, '/api/v2/page')
+  assert.equal(requests[0]!.search, '?file=manual.pdf&page=2')
+  assert.equal(requests[1]!.searchParams.get('cursor'), 'next+1')
+  assert.equal(requests[1]!.searchParams.has('expected_md5'), false)
+})
+
+test('page turns and continuations keep the search digest; a source conflict drops the entire old page', async (t) => {
+  const requests: URL[] = []
+  const replies = [Response.json(page), Response.json(page), changed()]
+  t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
+    requests.push(new URL(input, 'http://localhost'))
+    assert.equal(init.cache, 'no-store')
+    return replies.shift()!
+  })
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  const target = reactive({ show: true, file: 'guide+中文.md', page: 3, expectedMd5: digest })
+  const reader = scope.run(() => usePageReader(target))!
+  await flush()
+  assert.equal(reader.content.value?.text, 'first')
+  await reader.turn(1)
+  assert.equal(reader.warning.value, 'OCR')
+  await reader.readMore()
+  assert.match(reader.err.value, /源文件已变更.*重新索引.*检索/)
+  assert.equal(reader.content.value, null)
+  assert.equal(reader.warning.value, undefined)
+  await reader.readMore()
+  assert.deepEqual(requests.map((url) => url.searchParams.get('page')), ['3', '4', '4'])
+  assert.equal(requests[2]!.searchParams.get('cursor'), 'next+1')
+  for (const url of requests) {
+    assert.equal(url.searchParams.get('file'), target.file)
+    assert.equal(url.searchParams.get('expected_md5'), digest)
+  }
+})
+
+test('switching versions of one hit ignores late errors and closing discards late text', async (t) => {
+  const old = Promise.withResolvers<Response>()
+  const pending = Promise.withResolvers<Response>()
+  const replies = [old.promise, Response.json({ ...page, text: 'new' }), pending.promise]
+  const signals: AbortSignal[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    signals.push(init.signal!)
+    return replies.shift()!
+  })
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  const target = reactive({ show: true, file: 'same.pdf', page: 1, expectedMd5: digest })
+  const reader = scope.run(() => usePageReader(target))!
+  target.expectedMd5 = 'b'.repeat(32)
+  await flush()
+  assert.equal(signals[0]!.aborted, true)
+  old.resolve(changed())
+  await flush()
+  assert.equal(reader.err.value, '')
+  assert.equal(reader.content.value?.text, 'new')
+  const turn = reader.turn(1)
+  target.show = false
+  await nextTick()
+  pending.resolve(Response.json(page))
+  await turn
+  assert.equal(signals[2]!.aborted, true)
+  assert.equal(reader.content.value, null)
+  assert.equal(reader.loading.value, false)
+})
+
+test('page errors retain HTTP status and code, and mismatched response digests are rejected', async (t) => {
+  const replies = [changed(), Response.json({ error: { code: 'OTHER', message: 'busy' } }, { status: 409 }),
+    Response.json({ ...page, source_md5: 'b'.repeat(32) })]
+  t.mock.method(globalThis, 'fetch', async () => replies.shift()!)
+  await assert.rejects(readPage('x', 1), (e) => e instanceof ApiError && e.code === 'SOURCE_CHANGED' && e.status === 409)
+  await assert.rejects(readPage('x', 1), { code: 'OTHER', message: 'busy' })
+  await assert.rejects(readPage('x', 1, undefined, '', digest), { code: 'SOURCE_CHANGED' })
+})
 
 test('only an omitted files parameter leaves a search unrestricted', () => {
   assert.equal(parseExactFiles(undefined), undefined)

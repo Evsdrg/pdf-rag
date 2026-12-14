@@ -41,6 +41,14 @@ class IndexedReader:
                 "warnings": [{"code": "INDEX_REPLAY", "message": "仅回放索引文本,非实时PDF提取"}]}
 
 
+def indexed_reader_factory(rows, version):
+    def open_index(file, expected_md5=""):
+        if expected_md5:
+            raise library.LibraryError("离线回放不能核验原件版本", code="SOURCE_UNVERIFIED")
+        return IndexedReader(file, rows, version)
+    return open_index
+
+
 def packet_entries(payload):
     """模拟研究原型的传输适配器,不声称现有MCP已提供此工具。"""
     metadata = {key: value for key, value in payload.items() if key not in ("results", "bindings")}
@@ -109,8 +117,7 @@ def evaluate(data, table, rows):
     pages = {}
     for row in rows:
         pages.setdefault((row["file"], row["page"] + 1), []).append(row["text"])
-    reader_factory = lambda file: IndexedReader(file, rows, version)
-    with patch.object(agent_documents, "Reader", side_effect=reader_factory):
+    with patch.object(agent_documents, "Reader", side_effect=indexed_reader_factory(rows, version)):
         for q in data["questions"]:
             result = evidence_probe.run(table, q["query"], model=q["model"],
                 source_terms=q["source_terms"], revision=q["revision"], needs=q["needs"], refill=True)

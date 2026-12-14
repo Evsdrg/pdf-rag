@@ -124,13 +124,13 @@ def migrate(db_path: pathlib.Path, mapping: dict[str, str], *, execute: bool = F
 
     new_chunks_tbl = db.create_table("chunks", data=new_chunks, mode="overwrite")
     ingest.ensure_fts_index(new_chunks_tbl, replace=True)
-    new_chunks_tbl.optimize(cleanup_older_than=timedelta(seconds=0))
+    new_chunks_tbl.optimize(cleanup_older_than=timedelta(minutes=ingest.AUTO_OPTIMIZE_KEEP_MINUTES))
 
     for pname, new_part, _, has_idx in part_updates:
         part_tbl = db.create_table(pname, data=new_part, mode="overwrite")
         if has_idx:
             vecstore.ensure_vector_index(part_tbl, replace=True)
-        part_tbl.optimize(cleanup_older_than=timedelta(seconds=0))
+        part_tbl.optimize(cleanup_older_than=timedelta(minutes=ingest.AUTO_OPTIMIZE_KEEP_MINUTES))
 
     ingest._refresh_entity_snapshot(new_chunks_tbl)
     return summary

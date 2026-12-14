@@ -6,7 +6,7 @@ import {
 import type { SelectOption } from 'naive-ui'
 import { useMessage } from 'naive-ui'
 import { useRoute, useRouter } from 'vue-router'
-import { docLabel, getCategories, parseExactFiles, searchDocs, pdfUrl } from '../api'
+import { docLabel, getCategories, parseExactFiles, searchDocs, searchMessages, pdfUrl } from '../api'
 import type { SearchHit, SearchResponse } from '../api'
 import PageDrawer from '../components/PageDrawer.vue'
 import StructuredEvidence from '../components/StructuredEvidence.vue'
@@ -31,7 +31,7 @@ const exactFiles = computed(() => parseExactFiles(route.query.files))
 const history = ref<string[]>(JSON.parse(localStorage.getItem('search_history') || '[]'))
 
 /** 读页抽屉的目标(翻页/加载由 PageDrawer 自己负责) */
-const viewer = ref<{ file: string; page: number } | null>(null)
+const viewer = shallowRef<SearchHit | null>(null)
 
 /** 在途检索请求:新查询发出前取消旧的,避免慢响应晚到覆盖新结果 */
 let inFlight: AbortController | null = null
@@ -61,6 +61,11 @@ watch(() => route.query, (params) => {
   timingSummary.value = ''
   searched.value = false
   q.value = typeof params.query === 'string' ? params.query : ''
+  // 从「仅查本地」进入时，自动发起的第一次查询也不能调用嵌入或重排服务。
+  if (params.local_only === 'true') {
+    mode.value = 'fts'
+    rerank.value = false
+  }
   if (q.value && exactFiles.value !== undefined) void run(q.value)
 }, { immediate: true })
 onScopeDispose(() => inFlight?.abort())
@@ -134,12 +139,11 @@ async function run(query?: string) {
       disabled: '未启用', skipped: '未识别可连接实体', empty: '无匹配候选', used: '已参与召回', failed: '已降级',
     }
     diagnostics.value = [...new Set([
-      response.notice,
+      ...searchMessages(response),
       structuredStatus.enabled
         ? `结构化扩展（实验）：${statusLabels[structuredStatus.status]}`
           + (structuredStatus.status === 'used' ? `，补充 ${structuredStatus.added_pages ?? 0} 页候选` : '')
         : '',
-      ...response.warnings.map((item) => item.message),
       response.truncated ? response.continuation_hint : '',
     ].filter(Boolean))].join('；')
     searched.value = true
@@ -158,7 +162,7 @@ async function run(query?: string) {
 
 /** 打开读页抽屉(内容加载与翻页交给 PageDrawer) */
 function openPage(hit: SearchHit) {
-  viewer.value = { file: hit.file, page: hit.page }
+  viewer.value = hit
 }
 
 function fileBase(file: string) {
@@ -283,7 +287,8 @@ function fileBase(file: string) {
     </n-space>
   </n-card>
 
-  <PageDrawer v-model:show="drawerShow" :file="viewer?.file ?? ''" :page="viewer?.page ?? 1" :width="760" />
+  <PageDrawer v-model:show="drawerShow" :file="viewer?.file ?? ''" :page="viewer?.page ?? 1"
+    :expected-md5="viewer?.snippet_ref?.index_md5" :width="760" />
 </template>
 
 <style scoped>

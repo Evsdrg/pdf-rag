@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pyarrow as pa
 
-from backend import entity, retrieval
+from backend import entity, retrieval, search_cache
 from tests.support import override_config
 
 
@@ -211,7 +211,7 @@ class StructuredChannelTest(unittest.TestCase):
                 retrieval.search(table, "QMC6309", mode="fts", rerank=False, structured=True, diagnostics=diag)
         self.assertEqual(diag["degraded"], ["structured"])
         self.assertEqual(diag["structured"]["status"], "failed")
-        self.assertFalse(retrieval._RESULT_CACHE)
+        self.assertFalse(search_cache.results.entries)
 
     def test_hydration_filters_orphans_and_adds_only_one_block_per_page(self):
         rows = [row("a", "VDD 3.3 V", file="cat/A_1.pdf"),

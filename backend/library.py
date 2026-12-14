@@ -1,9 +1,11 @@
 """共享索引句柄、元数据聚合、参数解析与领域错误;读取入口在 agent_documents。"""
+import hashlib
 import json
 import logging
 import math
 import os
 import re
+import stat
 from pathlib import Path
 
 from . import config, doc_utils
@@ -36,12 +38,63 @@ class NotFound(LibraryError):
     code = "FILE_NOT_FOUND"
 
 
+# 索引根目录的约定。分区待补清单属于活动索引,不与工作区一起过滤。
+INGEST_REBUILD_DIR = ".ingest-rebuild"
+INGEST_PENDING_PREFIX = ".ingest-pending-"
+INDEX_PRIVATE_PREFIX = ".pdfrag-index-"
+BUNDLE_TEMP_PREFIX = ".bundle-"
+
+
+def is_index_workspace(name: str) -> bool:
+    return name == INGEST_REBUILD_DIR or name.startswith((INDEX_PRIVATE_PREFIX, BUNDLE_TEMP_PREFIX))
+
+
+def index_disk_usage(path: str | Path) -> tuple[int, int]:
+    """活动索引的字节数、文件数。剪枝而非事后过滤,表内历史版本仍计入碎片。"""
+    root = os.fspath(path)
+    total = count = 0
+    for directory, subdirs, names in os.walk(root):
+        if directory == root:
+            subdirs[:] = [name for name in subdirs if not is_index_workspace(name)]
+            names = [name for name in names if not is_index_workspace(name)]
+        for name in names:
+            try:
+                info = os.lstat(os.path.join(directory, name))
+            except OSError:  # 入库期间文件可能已经被替换。
+                continue
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+                count += 1
+    return total, count
+
+
 # ---------- 连接与表句柄(两侧共用) ----------
 
 _DB_CACHE = None
 _TABLE_CACHE = None
-_TABLE_VERSION = -1
+_TABLE_IDENTITY = None
 _ARROW_BYTES_CACHE = None
+
+
+def table_identity(table) -> str | None:
+    """以不可变的 Lance 版本清单识别一次提交,不读正文或枚举历史版本。
+
+    相同路径、版本号的独立数据库并不是同一代。兼容 Lance v1 和 v2 的文件名;
+    若后端不暴露本地清单则不猜身份,调用者应跳过跨句柄/持久缓存。
+    """
+    uri = getattr(table, "uri", None)
+    if not isinstance(uri, str) or not uri:
+        return None
+    version = int(table.version)
+    for name in (f"{2**64 - 1 - version:020d}", str(version)):
+        try:
+            manifest = Path(uri, "_versions", f"{name}.manifest")
+            st = manifest.stat()
+        except (OSError, ValueError):
+            continue
+        key = (uri, version, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        return hashlib.blake2s(repr(key).encode(), digest_size=16).hexdigest()
+    return None
 
 
 def get_db():
@@ -76,28 +129,20 @@ def db_table_names(db) -> list[str]:
 
 
 def get_table():
-    """表句柄单例;按 manifest 版本检测跨进程写入(ingest 增删)并自动重开。
-
-    版本相等即句柄有效 —— 曾额外跑 `to_arrow().num_rows` 做"有效性探测",
-    实为把整表(含向量列)物化进内存只为读一个行数(8.5k 行 37ms),且每个请求
-    都付这笔开销。manifest 比对本身已足够。
-
-    索引不存在时返回 None(HTTP 侧据此返回空结果;MCP 侧由调用方转成错误)。
-    """
-    global _TABLE_CACHE, _TABLE_VERSION
+    """按清单身份检测增量与整库换代;两份独立索引可能具有相同版本号。"""
+    global _TABLE_CACHE, _TABLE_IDENTITY
     db = get_db()
     if db is None:
         return None
     try:
-        fresh = db.open_table("chunks")  # 轻量:仅读最新 manifest/schema
-        if _TABLE_CACHE is not None and _TABLE_VERSION == fresh.version:
+        fresh = db.open_table("chunks")
+        identity = table_identity(fresh)
+        if identity and identity == _TABLE_IDENTITY and _TABLE_CACHE is not None:
             return _TABLE_CACHE
-        _TABLE_CACHE = fresh
-        _TABLE_VERSION = fresh.version
-        return _TABLE_CACHE
+        _TABLE_CACHE, _TABLE_IDENTITY = fresh, identity
+        return fresh
     except Exception:
-        _TABLE_CACHE = None
-        _TABLE_VERSION = -1
+        _TABLE_CACHE = _TABLE_IDENTITY = None
         return None
 
 
@@ -106,10 +151,8 @@ def reset_table():
 
     替换 `index.lance` 目录后,旧句柄指向已删除的 inode;不重置会一直读到旧数据。
     """
-    global _DB_CACHE, _TABLE_CACHE, _TABLE_VERSION, _ARROW_BYTES_CACHE, _META_CACHE
-    _DB_CACHE = None
-    _TABLE_CACHE = None
-    _TABLE_VERSION = -1
+    global _DB_CACHE, _TABLE_CACHE, _TABLE_IDENTITY, _ARROW_BYTES_CACHE, _META_CACHE
+    _DB_CACHE = _TABLE_CACHE = _TABLE_IDENTITY = None
     _ARROW_BYTES_CACHE = None
     # 目录被替换后新表可以恰好与旧表同版本。旧请求即使稍后完成也只能写旧字典。
     _META_CACHE = {}
@@ -261,22 +304,19 @@ def scan_columns(table, columns: list[str]) -> list[dict]:
 # /api/files 与 /api/extract/report 各扫一遍全表(后者还要物化 text 列),
 # 而这两份数据只在 ingest 时变化 —— 用 table.version 做失效信号。
 # 放在 library 是为了让 HTTP(main.py)与同进程的 MCP(server.py)共享一份。
-_META_CACHE: dict[str, tuple[object, int, object]] = {}
+_META_CACHE: dict[str, tuple[object, object, object]] = {}
 
 
-def cached(key: str, table, produce):
-    """按 (key, 表句柄, table.version) 缓存 produce() 的结果。
-
-    版本一变(ingest 增删)整项重建。并发请求可能各算一次,不影响正确性,
-    代价远低于每次都扫全表。MCP_INPROC=1 时两侧进程内共享同一份。
-    """
+def cached(key: str, table, produce, *, revision=None):
+    """同一份清单可跨句柄复用;附属表的修订放入 revision 而不扩张键空间。"""
     cache = _META_CACHE
-    ver = table.version
+    identity = table_identity(table)
+    signature = (identity, table.version, revision)
     hit = cache.get(key)
-    if hit is not None and hit[0] is table and hit[1] == ver:
+    if hit is not None and (identity or hit[0] is table) and hit[1] == signature:
         return hit[2]
     val = produce()
-    cache[key] = (table, ver, val)
+    cache[key] = (table, signature, val)
     return val
 
 
@@ -339,8 +379,10 @@ def category_tree(table) -> dict[str, list[str]]:
             bucket = tree.setdefault(top, set())
             rel_dir = os.path.dirname(item["file"]).replace("\\", "/").strip("/")
             parts = [p for p in rel_dir.split("/") if p]
-            for depth in range(2, len(parts) + 1):
-                if parts[0] == top:
+            # external/ 是存储命名空间,不是一级业务分类；下推时仍使用完整路径。
+            offset = 1 if parts[:1] == [doc_utils.EXTERNAL_FILE_PREFIX.rstrip("/")] else 0
+            if parts[offset:offset + 1] == [top]:
+                for depth in range(2, len(parts) + 1):
                     bucket.add("/".join(parts[:depth]))
         return {top: sorted(subs) for top, subs in sorted(tree.items())}
     return cached("category_tree", table, build)
@@ -407,7 +449,9 @@ def _normalise_history_record(value: dict) -> dict:
     record: dict = {}
     if isinstance(value.get("time"), str):
         record["time"] = value["time"][:64]
-    for key in ("added", "removed", "chunks", "elapsed"):
+    if value.get("status") in ("done", "partial", "failed"):
+        record["status"] = value["status"]
+    for key in ("added", "removed", "chunks", "elapsed", "total_files", "error_count"):
         item = value.get(key)
         if item is None or isinstance(item, int) and not isinstance(item, bool) \
                 or isinstance(item, float) and math.isfinite(item):
@@ -535,18 +579,28 @@ def index_health(table) -> dict:
 
     try:
         import lancedb
+        from . import vecstore
 
         db = lancedb.connect(str(db_path))
-        names = [n for n in db.list_tables().tables if n.startswith("vec_") and n != "vec_meta"]
+        names = [n for n in db_table_names(db) if n.startswith("vec_") and n != vecstore.META_TABLE]
+        # 有物理分区不代表查询会选中它；只读契约表，不探测上游或扫描向量。
+        selected = {vecstore.partition_table_name(m["slug"]) for m in vecstore.select_partitions(db)}
         parts = []
         for name in names:
             part = db.open_table(name)
-            parts.append({"table": name, "rows": part.count_rows(),
+            parts.append({"table": name, "rows": part.count_rows(), "selected": name in selected,
                           "indices": [i.name for i in part.list_indices()]})
         health["vector_partitions"] = parts
         if not parts:
             health["warnings"].append(
                 {"code": "VECTOR_MISSING", "message": "没有向量分区,语义检索不可用"})
+        elif not selected.intersection(names):
+            health["warnings"].append({
+                "code": "VECTOR_NO_PARTITION",
+                "message": "存在向量分区，但当前配置未选中任何可用分区。请核对模型名、维度、输入类型、优先级和排除项。"})
+        elif selected.difference(names):
+            health["warnings"].append({"code": "VECTOR_PARTITION_UNAVAILABLE",
+                                       "message": "部分已选向量分区的物理表缺失，请核对分区元数据。"})
         for part in parts:
             if part["rows"] and not part["indices"]:
                 health["warnings"].append(
@@ -563,10 +617,8 @@ def index_health(table) -> dict:
 
     # 2) 磁盘体积与碎片:长期增量会让历史版本堆积(实测曾达 9 倍开销)。
     try:
-        files = [p for p in db_path.rglob("*") if p.is_file()]
-        total = sum(p.stat().st_size for p in files)
-        health["disk_bytes"] = total
-        health["disk_files"] = len(files)
+        total, count = index_disk_usage(db_path)
+        health.update(disk_bytes=total, disk_files=count)
         # 基准必须是**真实数据量**:主表文本 + 向量列,不是按块数瞎估。
         # 早先按 400 字节/块估算,把 768 维向量漏掉,导致 2.2 倍的正常索引
         # 被误报成 28 倍碎片。拿不到数据量时不报这个指标,而不是给个错数。
@@ -609,7 +661,12 @@ def index_health(table) -> dict:
                 "removed": last.get("removed"), "chunks": last.get("chunks"),
                 "elapsed": last.get("elapsed"), "skipped": total_skipped,
                 "skipped_omitted": omitted, "skipped_examples": skipped[:5],
+                "status": last.get("status"), "total_files": last.get("total_files"),
+                "error_count": last.get("error_count"),
             }
+            if last.get("status") in ("failed", "partial"):
+                health["warnings"].append({"code": "INGEST_INCOMPLETE",
+                                           "message": "上次入库未全部成功，请查看任务错误并重试"})
         if health["last_ingest"] and health["last_ingest"]["skipped"]:
             total = health["last_ingest"]["skipped"]
             health["warnings"].append(

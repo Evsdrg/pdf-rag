@@ -1,6 +1,42 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { coveragePercentage, ingestFinishedSince } from '../src/indexHealth.ts'
+import { coveragePercentage, ingestFinishedSince, ingestSummary, vectorSummary } from '../src/indexHealth.ts'
+
+test('physical vector partitions are not necessarily selected by the current configuration', () => {
+  const part = { table: 'vec_probe', rows: 123, indices: ['vector_idx'] }
+  assert.equal(vectorSummary(null), '不可用')
+  assert.equal(vectorSummary([part]), '1 个分区 · 索引就绪')
+  assert.equal(vectorSummary([{ ...part, selected: false }]), '1 个分区 · 未选中任何分区')
+  assert.equal(vectorSummary([{ ...part, selected: true }, { ...part, indices: [], selected: false }]),
+    '已选 1 / 2 · 索引就绪')
+})
+
+test('ingest results distinguish actual writes from finished extraction and embedding attempts', () => {
+  const progress = { extract: { done: 5, total: 5 }, embed: { done: 4, total: 4 }, total_files: 5 }
+  const partial = ingestSummary({ ...progress, phase: 'partial', done: 2, removed: 1, error_count: 3, errors: ['example'] })
+  assert.deepEqual(partial, { type: 'warning', label: '部分成功', running: false, files: '2 / 5', errors: 3 })
+  const failed = ingestSummary({ ...progress, phase: 'failed', done: 0, error_count: 0, skipped: ['scan.pdf'] })
+  assert.equal(failed.type, 'error')
+  assert.equal(failed.files, '0 / 5')
+  assert.equal(failed.running, false)
+  assert.equal(ingestSummary({ ...progress, phase: 'indexing' }).running, true)
+  assert.equal(ingestSummary({ phase: 'done', done: 0, total_files: 0, removed: 1 }).type, 'success')
+  assert.notEqual(ingestSummary({ phase: 'done', errors: ['failed'] }).type, 'success')
+  assert.notEqual(ingestSummary({ phase: 'done', done: 1, total_files: 2 }).type, 'success')
+})
+
+test('history and health use added for successes and never assume missing outcomes mean success', () => {
+  const entry = { time: 'now', added: 1, removed: 0, chunks: 3, elapsed: 1, skipped: [] }
+  assert.equal(ingestSummary(entry).type, 'default')
+  assert.equal(ingestSummary(entry).files, '1 / -')
+  assert.equal(ingestSummary({ ...entry, status: 'failed', added: 0, error_count: 1 }).type, 'error')
+  const last = ingestSummary({ ...entry, status: 'partial', total_files: 2, error_count: 0,
+    skipped: 1, skipped_examples: ['scan.pdf'] })
+  assert.equal(last.type, 'warning')
+  assert.equal(last.files, '1 / 2')
+  assert.equal(last.errors, 0)
+  assert.equal(ingestSummary({ ...entry, status: 'done', total_files: 1 }).type, 'success')
+})
 
 test('partial source coverage never rounds up to 100 percent', () => {
   assert.equal(coveragePercentage({ source_status: 'ok', source_files: 386, indexed_files: 385 }), 99.7)

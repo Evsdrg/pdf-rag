@@ -14,7 +14,13 @@
 | `GET /api/extract/report` | 按文档统计提取字符量和低文本告警 |
 | `GET /api/ocr/health` | OCR 配置与最近一次真实调用；不主动探测上游 |
 
-`source_files` 是源目录 PDF/Markdown 数，`indexed_files` 是索引文件数；`unindexed_files` 与 `missing_source_files` 分别表示未索引文件和失效索引引用。`last_ingest_status=unknown` 表示没有可用历史时间，不等于刚更新或从未更新。
+`source_files` 与 `indexed_files` 分别来自源目录和索引；`unindexed_files` 是尚未索引的文件，`missing_source_files` 是找不到原件的索引引用。这里只对比路径，不核验文件内容。
+
+`last_ingest_status=recorded/unknown` 只说明有无历史时间。文档入库是否成功，看 `/api/state` 的 `phase`、`/api/history` 的 `status` 或 `health.last_ingest.status`：
+
+- `done`：本轮没有错误，也没有因无文本而跳过的文件。无需更新也可正常结束，不追加空历史。
+- `partial`：有错误或跳过，但已有成功写入或移除。`failed`：有错误或跳过，未计入成功写入或移除。两者 CLI 都非零退出，健康检查有对应历史时提示 `INGEST_INCOMPLETE`。
+- `total_files` 是本轮需处理的文件数，不是库中总数；`done`（历史中为 `added`）、`chunks`、`removed` 统计已完成的写入和删除，不用提取进度替代。`error_count` 不含无文本的 `skipped`，两处都要看。
 
 索引历史持久化在 `data/ingest_history.json`，最多保留最近 100 次真实入库记录，文件上限
 512KiB。每条摘要最多保留 100 个跳过文件路径，其余仅记 `skipped_omitted` 数量；写入时优先
@@ -46,20 +52,34 @@ uv run python -m backend.ingest --only "external/LCSC/C123/C123_LCSC_ABC123_规�
 # 仅同步外部来源命名空间,不会把 PDF_ROOT 文件判成删除
 uv run python -m backend.external_ingest
 
-# 重建主表文本；向量分区不动，提取配置与分块结果不变时 uid 保持稳定
+# 全量重提取两处来源，同盘重建主表和当前向量分区
 uv run python -m backend.ingest --rebuild
+
+# 只重建主表全文索引，不重提取或重算向量
+uv run python -m backend.ingest --rebuild-fts
 
 # 让当前模型分区覆盖全部块；先把该模型设为当前 embed_model
 uv run python -m backend.ingest --rebuild-vectors <同名模型>
 ```
 
-普通增量同步只管理 `PDF_ROOT` 的文件；外部来源使用独立的 `EXTERNAL_ROOT` 和 `external/...` 索引命名空间，由 `backend.external_ingest` 单独同步。两根路径必须互不嵌套，`PDF_ROOT/external/` 为保留路径。Web「重新提取所选」与 `/api/ingest/files` 使用 `--only`，只处理所列文件，不推断删除或扫描全库。所有写入任务共用同一把 ingest 锁。
+先核对挂载。`PDF_ROOT` 与 `EXTERNAL_ROOT` 不可互相嵌套，`PDF_ROOT/external/` 为保留路径。目录不存在或扫描失败不能当作空库处理；**挂载错位但目录可读且为空**时，增量仍可能把文件判成删除。
 
-换模型时，普通增量只覆盖变化文件；需要完整迁移才使用 `--rebuild-vectors`。`--drop-old-vectors` 默认关闭，仅清理目标模型自己的分区，详见[配置说明](CONFIGURATION.md#更换或新增模型)。
+- 普通增量只扫描 `PDF_ROOT`，额外重试明确待补的外部文件，不据此删除外部记录。`backend.external_ingest` 只同步 `external/...`，确认原件确实已删后再用它清理对应索引。管理员也可通过已启用且支持 `sync` 的来源启动同一任务；同步对象是整个本地外部根，不是刷新商城。
+- `--only`（Web「重新提取所选」、`/api/ingest/files`）只重处理列出的路径，不推断删除。改 OCR 或分块策略后，普通增量仍会跳过 MD5 未变且不在待补清单中的文件。
+- 换模型后，增量不负责填满新分区。只想重算向量用 `--rebuild-vectors`，它只重建目标分区和契约表，也使用同盘暂存和中断恢复，不替换主表。默认保留不在当前主表中的旧向量；`--drop-old-vectors` 在成功发布时才丢弃它们。见[配置说明](CONFIGURATION.md#更换或新增模型)。
 
-### 1.3 碎片与向量索引
+- 讯飞预建使用 `python -m backend.vector_profile xfyun` 只读检查；在允许将索引正文发往该服务并提供预建专用凭据后才可加 `--build`。不覆盖旧分区，不自动切换。用 `--verify` 复核后，再按[配置说明](CONFIGURATION.md#讯飞-maas先建分区再切换)切换运行模型与密钥。
+- 迁移改名手册时保留改名前的可信索引快照；[关系题锚点迁移](../tools/README.md#关系题随手册改名迁移仅-v2)只新建题集和复核清单，不应通过放宽页号、条件或原件校验来取得分数。
 
-长期增量会积累 LanceDB 版本和文件。先观察再整理：
+### 1.3 写入中断后怎样恢复
+
+**增量、定向重跑和外部同步**分批写主表与当前分区，不是跨表原子事务。写前把文件记入 `DB_PATH/.ingest-pending-<slug>.json`。中断后即使主表 MD5 已更新，也要在原模型分区下备齐原件、重跑入库。`pending` 只记录开始双写但未确认的文件，不表示整库向量缺口，也不是后台重试队列。提取或嵌入阶段就失败的指定文件，修复后应重新指定。
+
+**`--rebuild`** 扫描两处来源，同盘暂存主表、当前分区和分区元数据，保留其他模型分区。先预留暂存空间；空语料、已有外部索引缺原件、提取跳过或写入不完整时不发布。切换前旧表仍在；切换中断时保留 `DB_PATH/.ingest-rebuild`，下次持锁入库先恢复未提交的旧表，已提交则只清理暂存。不要手删该目录，重启 Web 不会代为恢复。切换按表进行，不保证并发读者看到跨表一致的瞬间快照。
+
+### 1.4 碎片与向量索引
+
+文档入库结束时会尝试自动整理主表、当前分区与契约表。整理按**版本创建时间**保留最近 10 分钟的版本，避免立即删除近期读者可能仍在使用的版本。这不是读事务保证，也不是定时清理：刚入库时磁盘占用可能暂时升高，过期版本要等下次整理才会回收。若仍有大量历史版本或碎片，先观察再整理：
 
 ```bash
 uv run python tools/compact_index.py --dry-run
@@ -71,7 +91,7 @@ uv run python tools/compact_index.py
 整理只合并碎片和清理旧版本，不应改变行数据。操作前保留现有索引与必要备份，
 完成后让后端重新持有最新表句柄。
 
-`--keep-hours` 默认保留最近 1 小时的版本；要彻底清掉历史版本用 `--keep-hours 0`
+`--keep-hours` 默认保留最近 1 小时的版本；只有停掉所有读写进程后，才可用 `--keep-hours 0` 彻底清理历史版本
 （实测 1.96 GB → 288 MB，碎片率 11.0 → 1.59）。
 
 向量分区使用可选的 `IvfFlat` 加速。没有索引时可退化为精确暴力扫描；小数据集不强行建索引。老库需要补建时：
@@ -112,13 +132,24 @@ curl -X POST -H "Content-Type: application/json" \
   http://127.0.0.1:8100/api/import/bundle
 ```
 
-数据包的 `include_external` 默认关闭；开启后只导出与实际打包的 PDF 路径、内容都匹配的商品关联。若商品复用了普通手册，须同时勾选普通手册和外部资料才会携带该关联。商品关联按文件内容 MD5/SHA-256 校验后合并，库存与价格缓存不随包携带。旧包无外部来源字段时按原 PDF_ROOT 语料处理。
+### 3.1 先检查原件与恢复现场
 
-- `replace_index=false, restore_docs=true`：只补手册及其关联，不写入包内设置，不切换嵌入服务，也不要求向量模型一致。恢复前先核验整批文件；同路径同内容跳过，内容不同则报冲突，不会先写入前面几份。
-- 替换索引且 `apply_provider=true`：应用包内服务配置，使数据与契约重新配对。
-- 替换索引时不应用且本地模型与包内不一致：可能明确拒绝导入，避免跨向量空间混用。
-- `restore_docs` 与 `replace_index` 是不同选择，应分别确认，不能把“保留手册”理解成“保留旧索引”。
-- 备份、原索引和手册都是潜在唯一副本，清理前逐路径确认，不能通配删除。
+- 数据包始终携带索引，`include_docs` 和 `include_external` 分别选择普通与外部**原件**，不是索引过滤器。清单的文档数是索引引用数。所选原件在导出前已缺失，会跳过并在响应和清单列出 `missing_documents`、`warnings`；打包途中丢失或实际写入的字节与索引 MD5 不符则导出失败，不发布半包。用 `/api/import/inspect` 看清单和契约，不能代替实际导入时的整批校验。
+- `include_external` 默认关闭。只有明确开启，才携带路径和内容均匹配的随包 PDF 绑定；复用普通手册的商品关联还须同时勾选普通手册。导入按 MD5 和 SHA-256 复核后合并，不迁移价格库存缓存。
+- API 构建和导入数据包与入库共用任务锁，忙时返回 409。索引根有 `.ingest-rebuild` 时，拒绝导出、替换本地索引或从含该现场的旧包恢复索引。先在相应库重新运行入库，由持锁入口恢复后再迁移；只补原件不受此限制。
+- `.ingest-pending-<slug>.json` 跟随活动索引迁移，不与旧库清单合并；导出时 `manifest.warnings` 会提示。迁移不会自动补写，须备齐对应原件并切回相应模型分区重跑入库。
+
+### 3.2 选择恢复范围
+
+- 只补原件：`replace_index=false, restore_docs=true`。不应用包内配置，不要求向量模型一致。先校验整批文件，同路径同内容跳过，不同内容报冲突。
+- 替换索引：`replace_index=true`。`restore_docs=false` 不还原手册和商品绑定；开启时可覆盖同路径不同内容的普通手册，外部手册仍拒绝冲突。只读挂载应先在宿主备好原件。两个恢复开关不能同时关闭。
+- `apply_provider` 指**嵌入服务**，不是商城开关。替换索引时，设为 `true` 以清单的生效契约为准；`false` 保留本地服务和分区选择，包内须有本地模型可用的分区。已有明确优先级时不自动改选；留空时可补入匹配分区。其他可调覆盖仍可随包恢复，导入后核对 `/api/config` 和 `/api/stats`。
+
+### 3.3 备份与回滚
+
+确认空间足够，先独立备份索引、手册、设置和绑定。普通索引目录在同级保留 `<目录名>.bak-<时间>`；`DB_PATH` 是挂载点时不改名挂载根，在目录内逐项切换，旧内容留在 `.pdfrag-index-bak-*`。成功后按 `index_backup` 核对备份位置。活动索引体积和再次导出均排除 `.pdfrag-index-*`、`.bundle-*` 暂存与备份，但它们仍占磁盘。
+
+导入先校验，再在目标文件系统暂存，依次发布手册、配置、索引和商品绑定。**本次进程能捕获的异常**会触发逆序回滚；撤销失败时保留并报告恢复路径。它不是跨目录原子事务，也没有断电后自动回滚保证。硬中断或提示回滚未完成时，先暂停写入，保留现场，按路径核对原件、设置、绑定和旧索引，再决定恢复哪一份。
 
 完整交付包的生成使用 `tools/build_release.py`，见[部署指南](../DEPLOY.md#3-交付包部署)。
 
@@ -136,9 +167,9 @@ curl -X POST -H "Content-Type: application/json" \
 
 1. 看 `/api/v2/status`：文件是否已索引，源目录是否包含该文件。
 2. 看搜索响应的 `degraded/notice/warnings`：区分正常无匹配、向量分区不可用、嵌入失败或重排失败。
-3. 看 `/api/stats`：目标向量分区是否被排除、覆盖率是否不足、当前优先级是否只选了另一个模型。
-4. 用 `pdf_rag_grep` 查精确型号或符号，区分检索排序问题与源文本缺失。
-5. 用文件列表按型号筛选，再用页码回读；不要只凭“有语义相近结果”断定目标型号存在。
+3. 看 `/api/stats`：目标分区是否被排除、覆盖率是否不足。`vector:stale_md5` 表示分区与主表中的原件摘要不同；过期向量已跳过，核对该分区是否需要补建。
+4. 用 `pdf_rag_grep` 查字面串（`literal`）或符号（`symbol`），区分排序问题与索引文本缺失。
+5. 用 `pdf_rag_resolve_part` 确认型号和商品号，限定 `files` 再查证据。若 `search` 有结果而 `find_evidence` 没有，检查原件和 `warnings`。`SOURCE_CHANGED` 需补回同版原件或重建对应索引；`SEARCH_INVALIDATED` 则重新检索。
 
 ### 向量或重排质量突然变差
 

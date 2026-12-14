@@ -107,13 +107,21 @@ class ExtractionParallelTest(unittest.TestCase):
                     serial = ingest.extract_chunks(str(path), "manual.pdf", "", tmp)[1]
                 lock = threading.Lock()
                 active = peak = 0
+                lanes_ready = threading.Event()
+
                 def recognize(path, **_):
                     nonlocal active, peak
                     self.assertTrue(os.path.isfile(path))
                     with lock:
-                        active += 1; peak = max(peak, active)
-                    time.sleep(.04 * (4 - int(Path(path).stem.split('p')[-1]) % 4))
-                    with lock: active -= 1
+                        active += 1
+                        peak = max(peak, active)
+                        if active >= 2:
+                            lanes_ready.set()
+                    try:
+                        self.assertTrue(lanes_ready.wait(10), "第二条 OCR 通路未启动")
+                    finally:
+                        with lock:
+                            active -= 1
                     number = int(Path(path).stem.split('p')[-1])
                     return f"Physical page {number + 1}. {long_text}", ""
                 state = {"errors": [], "skipped": []}
@@ -132,13 +140,23 @@ class ExtractionParallelTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 paths = [Path(tmp) / name for name in ["a.pdf", "b.pdf"]]
                 for path in paths: make_pdf(path, 4)
-                lock = threading.Lock(); active = peak = 0
+                lock = threading.Lock()
+                active = peak = 0
+                lanes_ready = threading.Event()
+
                 def recognize(path, **_):
                     nonlocal active, peak
                     with lock:
-                        active += 1; peak = max(peak, active)
-                    time.sleep(.06)
-                    with lock: active -= 1
+                        active += 1
+                        peak = max(peak, active)
+                        if active >= 2:
+                            lanes_ready.set()
+                    try:
+                        # 只有第一条通路需要等另一条进入，不依赖 PDF 解析/进程调度快于 60 ms。
+                        self.assertTrue(lanes_ready.wait(10), "第二条 OCR 通路未启动")
+                    finally:
+                        with lock:
+                            active -= 1
                     if Path(path).stem == "ocr_p1":
                         raise RuntimeError("page failure")
                     return "Recovered image text. " * 15, ""

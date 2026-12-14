@@ -10,6 +10,7 @@
 |---|---|---|
 | `../eval_retrieval.py` | 历史55题检索对照，支持默认/结构化方案 | 默认mixed+rerank会调用模型；`--mode fts --no-rerank`不走模型。不是默认断网工具 |
 | `eval_relations.py` | 关系证据集v2；支持标注校验及历史v1重放 | 内部封锁socket，只允许本地FTS/无重排；只读索引 |
+| `migrate_relations.py` | v2 关系题的改名重定位与逐题复核清单 | 显式本地 LanceDB 快照，只读、断网；只新建输出文件和清单，不加载部署配置 |
 | `eval_evidence_efficiency.py` | 冻结20题的来源、行绑定、补查、紧凑输出分项验证 | 内部封锁socket，只读索引；研究原型不接入生产API |
 | `eval_evidence_protocol_cost.py` | 正式序列化/分页与按需详情成本情境 | 内部封锁socket；正文为索引Reader替身，不调用OCR；不是实际模型token计量 |
 | `prepare_evidence_answer_trial.py` | 离线生成4题×两组回答对照输入 | 只有prepare入口，无模型发送代码；同名文件拒绝覆盖 |
@@ -21,7 +22,7 @@
 ### 安全的收尾检查
 
 ```bash
-.venv/bin/python -m unittest discover -s tests
+.venv/bin/python -m unittest discover -s tests -t .
 .venv/bin/python tools/check_docs.py
 git diff --check
 ```
@@ -43,6 +44,43 @@ work=$(mktemp -d)
 
 这些命令会读取现有本地索引并写指定结果文件，不会运行ingest。结果可能包含手册片段、
 短表行或来源引用，不提交、不上传。重新跑分不应覆盖已有证据或重新生成冻结标注来追分。
+
+### 检索计分与展示窗口对照
+
+```bash
+# 当前索引，每组独立进程，不改 settings.json，不传手册或查询给模型
+work=$(mktemp -d)
+uv run python eval_retrieval.py --mode fts --no-rerank --no-page-peak-per-channel --display-top-width 0 --json "$work/base.json"
+uv run python eval_retrieval.py --mode fts --no-rerank --page-peak-per-channel --display-top-width 0 --json "$work/peak.json"
+# 第三组只提高型号子串召回的权重，检查通用词命中是否挤掉指定型号
+uv run python eval_retrieval.py --mode fts --no-rerank --page-peak-per-channel --substring-bonus-rank 0 --display-top-width 0 --json "$work/peak-model.json"
+```
+
+`--display-top-width 1200` 可单独对照前两条展示扩窗；`--legacy-snippet` 只用代表块的前 400 字符评分，不改重排输入。重排池比较用 `--rerank-pool-mult 4 --rerank-pool-floor 24` 和 `--rerank-pool-mult 8 --rerank-pool-floor 64`。**只有启用重排时池大小才有效；省略 `--no-rerank` 会发送候选正文；使用 `mixed` 或 `vector` 会发送查询。**
+
+不传的调参选项沿用当前配置。JSON 的 `tuning` 记录生效值，`records` 含逐题的 `candidates` 和 `search_ms`。`timing.total_ms` 汇总检索 p50、p95 和最大值，含首查，不含评分阶段的整页核对。评测关闭结果缓存，但不强制清空查询向量缓存。对照须保持同一索引、题集及其它参数，并同时检查 `degraded_queries` 和 `timing.upstream`。
+
+### 关系题随手册改名迁移（仅 v2）
+
+索引 `uid` 包含路径。迁移只接受本地、已存在的 LanceDB 目录（里面有 `chunks.lance`），
+不读取或改写原件，不修改源题集。旧版 v1 仍用评测器重放，不自动补造 v2 审校信息。
+
+```bash
+work=$(mktemp -d)
+old=/path/to/trusted-snapshot
+new=/path/to/renamed-snapshot
+.venv/bin/python tools/migrate_relations.py --dataset eval_relations.json \
+  --trusted-old-index "$old" --index "$new" \
+  --output "$work/relocated.json" --review "$work/review.json"
+# 仅退出 0 且检查清单后，针对目标快照重新做正式校验
+DB_PATH="$new" .venv/bin/python tools/eval_relations.py --dataset "$work/relocated.json" --validate-only
+```
+
+- `--trusted-old-index` 是操作者确认与旧标注一致的快照。先对旧题做正式校验，按旧路径、UID、原件 MD5、型号、物理页和原偏移核对旧块。旧反例未标 UID 时，必须在旧文件指定页中唯一定位到含全部反例字面的块。不要把改名后的库当成旧库。
+- 改名前可把两个索引参数都指向同一份可信旧快照，先生成带 `evidence.chunk_sha256` 的新副本。该值是**完整索引块正文**原样 UTF-8 的 SHA-256（小写十六进制），不归一化空白、换行或大小写。以后以此副本为 `--dataset` 可省略旧库。
+- 新库中只按 `index_md5 + model_no + 物理页（从 1 开始）+ chunk_sha256` 唯一重定位。重复路径副本、同页重复块、正文或切块改变都不能由排名或字面近似决定。原 UID、MD5、偏移、参数、值、条件、错值、身份词、来源策略及反例仍接受正式校验；辅助摘要不能替代 UID，隔离题不解禁。
+- **没有旧摘要也没有可信快照**时，省略 `--trusted-old-index` 只列可核对的候选。即使新 UID 未变也不回填摘要。逐题查看 `review.json` 的 `old_errors`、`targets/forbidden_variants` 中的 `reason/candidates` 及 `validation_errors`。任一项未决则整题保留原标注；带 `migration_pending_review` 的草稿不能评分。须找回可信快照重跑，或逐题回查原文和审校记录，另存人工审定的 v2 文件再校验，不可只删除标志。
+- `--output` 和 `--review` 必须是索引目录外两个不同的新文件。退出码 `0` 表示全部通过锚点与字面校验（非语义确认），`1` 表示已输出待复核草稿及清单，`2` 表示参数、输入或写入失败。清单含库内路径和摘要，应仅在本地保留。
 
 ## 当前研究状态
 

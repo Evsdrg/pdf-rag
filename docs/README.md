@@ -15,9 +15,9 @@
 
 | 文档 | 只负责什么 |
 |---|---|
-| [MCP/Agent 协议](MCP-PROTOCOL.md) | 返回字段、页号、游标、引用、错误、降级和页图语义 |
-| [HTTP API 参考](HTTP-API.md) | REST 端点清单、请求参数和接口用途；字段语义链接到协议文档 |
-| [运维手册](OPERATIONS.md) | 索引维护、向量分区维护、数据包迁移、状态检查和故障排查 |
+| [MCP/Agent 协议](MCP-PROTOCOL.md) | 从型号定位到核验原件，区分本地与在线能力、缩小查询与游标续读 |
+| [HTTP API 参考](HTTP-API.md) | 手册、Provider 与管理端点清单、请求参数和错误状态 |
+| [运维手册](OPERATIONS.md) | 入库状态与补写、分区维护、数据包迁移、恢复边界和故障排查 |
 
 ## 设计与实验
 
@@ -55,5 +55,5 @@
 - 改配置或命令时同步配置说明、运维手册、`.env.example` 和交付包文本。
 - 改架构时检查相关不变量，避免把历史实现步骤写成当前约束。
 - 链接使用相对当前文件的路径；移动文件后先查引用。
-- 运行 `python tools/check_docs.py` 检查被跟踪文档的链接和敏感信息。
+- 运行 `python -B -m unittest tests.test_docs` 核对路由、工具和配置数量，再用 `python -B tools/check_docs.py` 检查跟踪文档的链接和跟踪文件中的敏感信息。
 - `.env` 只保存本机配置与密钥；`.env.example` 只保留示例。手册、索引、运行数据和内部运维记录不提交。发布源码以 `git archive HEAD` 为准。

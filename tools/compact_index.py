@@ -15,9 +15,8 @@
 106 MB、向量分区 1.6 GB(真实向量约 106 MB)。只优化 `chunks` 会看起来
 "整理过了"却几乎不释放空间,所以这里同时处理当前模型的分区表。
 
-注意:清理会有极短窗口内旧版本不可读,但服务侧按版本号校验句柄
-(见 backend/main.py 与 server.py 的 _TABLE_VERSION),会自动重开最新版本;
-清理完仍建议重启后端,让它在最新版本上重新持有句柄。
+自动整理按创建时间保留近期版本。手工指定 --keep-hours 0 会使旧版本不可读，
+只有确认其他读写进程已停止时才能使用；启动服务后会重新打开最新表。
 
 实现用 `Table.optimize()` —— 等价的 `compact_files()` / `cleanup_old_versions()`
 会走 `to_lance()`,在没装 `pylance` 的纯 lancedb 环境里直接 ImportError。
@@ -32,7 +31,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import lancedb                                          # noqa: E402
-from backend import config, vecstore                    # noqa: E402
+from backend import config, library, vecstore           # noqa: E402
 
 TABLE = "chunks"
 
@@ -46,10 +45,9 @@ def target_tables(db) -> list[str]:
 
 def stats(path: pathlib.Path) -> tuple[int, int, float]:
     """返回 (文件数, 目录 MB, 主表版本号)。目录体积是整库共享的,不是单表。"""
-    files = [p for p in path.rglob("*") if p.is_file()]
-    mb = sum(p.stat().st_size for p in files) / 1048576
+    total, count = library.index_disk_usage(path)
     t = lancedb.connect(str(path)).open_table(TABLE)
-    return len(files), mb, t.version
+    return count, total / 1048576, t.version
 
 
 def snapshot(db) -> dict:

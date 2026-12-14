@@ -18,12 +18,9 @@
 GET /api/v2/search?query=QMC6309%20VDD&structured=true
 ```
 
-MCP `pdf_rag_search`、Web「检索测试」的「结构化扩展（实验）」和 pi 工具支持同名参数。
-工具总数仍为 10，`schema_version=2` 不变。省略参数或设为 false 时不构建实体桥；
-来源去重、共享词法和内容感知惩罚修复也适用于默认三路，不能再保证与旧版排序不变。
-不需要在配置中心保存开关，也不会修改 `data/settings.json`。
+MCP `pdf_rag_search`、Web「检索测试」和 pi 工具支持同名参数；`pdf_rag_find_evidence`（REST `/api/v2/evidence`）也可显式启用。开关只作用于本次请求，不改变 `schema_version=2` 或 `data/settings.json`。省略或设为 false 时不构建实体桥；来源去重、共享词法和内容感知惩罚也适用于默认三路。
 
-搜索响应的 `structured` 是诊断对象。以下仅为字段示例，不是实测指标：
+查看诊断用 `search` 的 `detail=standard`（默认）或 `debug`。`compact` 和证据接口保留引用，不返回 `structured` 诊断对象。以下仅为字段示例，不是实测指标：
 
 ```json
 {
@@ -44,7 +41,7 @@ MCP `pdf_rag_search`、Web「检索测试」的「结构化扩展（实验）」
 
 - `disabled`：请求未启用；不会构建或访问实体索引。
 - `skipped`：没有可靠参数/符号/接口信号（仅型号或数值也跳过），不构建索引，回退原有召回。
-- `empty`：已检查实体索引，但没有匹配候选。
+- `empty`：没有匹配候选；显式空文件集合也返回此状态，无需构建实体索引。
 - `used`：产生了直接或扩展候选；不保证这些候选进入最终 top-k。
 - `failed`：构建、预算或回表失败；`degraded` 包含 `structured`，继续使用其他检索通道。
 
@@ -105,7 +102,7 @@ MCP `pdf_rag_search`、Web「检索测试」的「结构化扩展（实验）」
 主表按 uid 回表 → 页级 RRF → 去重 → 原有重排 → 原文 snippet/引用
 ```
 
-查询先按型号、category 和 file 字面条件过滤，再按查询信号的文档稀有度选择每条 posting。
+查询先按型号、`category`、`file` 字面子串和 `files` 精确集合过滤，再按查询信号的文档稀有度选择每条 posting。多级分类按逻辑目录前缀匹配，种子和邻居都不能越出范围。
 种子来自原有 FTS/子串/向量召回中的高相关页，不再直接把实体直召页当作检索管线种子。
 最多八个种子页做一跳扩展；只有页眉型号而无当前查询参数/符号/接口的页不扩展。
 显式型号限制邻居仍在解析出的型号范围内；无型号时只沿查询中的非通用符号/接口连接，
@@ -121,12 +118,7 @@ MCP `pdf_rag_search`、Web「检索测试」的「结构化扩展（实验）」
 不额外累加 RRF、不改变代表块。`added_pages` 仍计成功回表参与的页数，不仅是新增评分页。
 不把实体分数混入 reranker 分数；补充候选和证据仍可能改变 opt-in 查询排序。
 
-结构化模式还用 `backend/evidence.py` 对同页全部命中块选主证据，优先保留完整行与条件，
-只去首尾空白；副窗必须有新增查询信息且可完整放入余量，最多两个窗口。不均分或为副窗
-缩减主窗，仍共享 `snippet_width` 正文预算，附 `evidence_refs[]` 的块与组合片段偏移。
-启用窗口重排时，这份证据包同时构造重排正文与最终 snippet；不增加模型请求，
-不改变默认模式的窗口算法，也不把召回分混入重排分。`snippet_ref` 只是第一窗引用，
-多个窗口需逐项使用 `evidence_refs` 核对。
+检索通过 `backend/windows.py` 评分、`backend/evidence.py` 在同页命中块中选主证据，优先保留完整行与条件。副窗必须有新增查询信息且能完整放入余量，最多两个窗口，共用 `snippet_width`，不为副窗缩减主窗。开启窗口重排时，重排正文与最终 snippet 默认共用这份证据包。`display_top_width` 大于 `snippet_width` 时，前两条实际返回的结果会在排序后尝试扩窗；若重选会丢掉原有主副窗范围或必要表头，则只用余量补充相邻完整行，不会增加发往上游的内容。`snippet_ref` 只引用最终展示的第一窗；开启 `structured` 后，`evidence_refs[]` 逐窗给出块内与组合片段内的偏移。
 
 预算是保守实现常量，不是额外配置中心参数：
 
@@ -149,17 +141,12 @@ MCP `pdf_rag_search`、Web「检索测试」的「结构化扩展（实验）」
 失败，避免每次重扫；主表变化或 `retrieval.reset_cache()` 后可重试。临时读取异常不缓存失败。
 数据包替换仍按既有流程成对清理表句柄和检索缓存。
 
-构建结果会写成磁盘快照 `data/entity_index.pkl`，用于避免每次索引后重付冷建时间：实测
-8561 块冷建 2.0 秒、快照恢复 14 毫秒（约 140 倍），快照体积 2.0MB。安全性依赖三重校验——
-缓存格式版本、`table.version`、以及**表数据目录指纹**（`table.uri`）。只比版本号是不够的，
-因为 `version` 是每张表各自的计数器，不同库的表可以同时处于 version=1；拿不到 `uri` 时
-直接禁用快照，宁可重建也不冒复用别人索引的风险。写入是原子的（临时文件 + fsync + rename），
-任何失败（磁盘满、只读挂载、权限不足）都只影响下次冷建速度，不影响检索结果。
+构建结果可写入 `data/entity_index.pkl`。复用需同时匹配缓存格式、`table.version` 和 **Lance 版本清单指纹**（`library.table_identity`）。即使路径、版本号都相同，整库替换也不是同一份表；取不到清单身份时不读写快照。快照用临时文件、`fsync` 和改名发布，写入失败只影响下次冷建，不影响本次检索。
 构建与加载结束后调用 `malloc_trim(0)` 归还堆：实测 RSS 从 +80MB 降到 +11MB。
-`reset_cache(clear_snapshot=True)` 才会删除快照，默认保留以便进程重启后仍然秒级可用。
+`reset_cache(clear_snapshot=True)` 才会删除快照；默认保留，进程重启后仍须核对清单。
 
 空召回不是降级。构建/回表失败显式返回告警，不缓存该次搜索结果。孤儿 uid 丢弃，
-category/file 回表后再校验，原有片段偏移和证据链保持不变。
+`category/file/files` 回表后再校验，原有片段偏移和证据链保持不变。
 
 ## 5. 保守的表格条件事实
 
@@ -226,10 +213,9 @@ uv run --frozen python tools/bench_logic.py --structured-only --json /tmp/bench-
 证据对齐以及明确表头的同行条件事实；不是 SAG 全量引擎或持久化条件事实数据库。
 全库 LLM event 抽取、自动条件筛选和默认开启仍在范围外。前述开发验证不包含生产部署；
 随后经用户明确授权，`78eeacb`已在既有服务上完成可回滚升级，实体桥仍默认关闭，
-验收仅使用本地FTS/无重排，未请求上游模型或运行索引。见[部署验收记录](BENCHMARKS.md#420-授权部署验收与实际规模冷建2026-11-01)。
+验收仅使用本地 FTS、无重排，未请求上游模型或运行索引。检索实验背景见[评测记录](BENCHMARKS.md)。
 
-后续证据效率研究已按离线阶段收尾：来源/条件绑定、定向补查与紧凑输出仅在隔离原型中验证，
-没有接入现有API。额外回答模型测试未执行，保留输入和未验证门槛，不因收尾宣称真实准确率或
+后续证据效率研究的来源/条件绑定、定向补查与紧凑输出仅在隔离原型中验证，不等同于当前 API 的 `detail=compact` 或 `find_evidence`。额外回答模型测试未执行，保留输入和未验证门槛，不因收尾宣称真实准确率或
 实际token节省通过。详见[证据效率报告](EVIDENCE-EFFICIENCY-VALIDATION.md)，执行边界见
 [工具导航](../tools/README.md)。
 
@@ -247,9 +233,9 @@ uv run --frozen python tools/bench_logic.py --structured-only --json /tmp/bench-
 执行的验证入口：
 
 ```bash
-uv run --frozen python -m unittest discover -s tests
+uv run --frozen --group test python -m unittest discover -s tests -t .
 uv run --frozen python tools/eval_relations.py --validate-only
-cd web && pnpm test && pnpm build
+pnpm --dir web test && pnpm --dir web run build
 node --experimental-strip-types --test clients/pi/pdf-rag-pi/tests/adapter.test.mjs
 python tools/check_docs.py
 git diff --check

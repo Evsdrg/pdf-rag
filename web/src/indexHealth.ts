@@ -1,4 +1,41 @@
-import type { LibraryStatus } from './api'
+import type { HistoryEntry, IndexHealth, IngestState, LibraryStatus } from './api'
+
+const ingestTags = {
+  done: { type: 'success', label: '完成' },
+  partial: { type: 'warning', label: '部分成功' },
+  failed: { type: 'error', label: '失败' },
+  running: { type: 'info', label: '运行中' },
+  unknown: { type: 'default', label: '未记录' },
+  abnormal: { type: 'warning', label: '有异常' },
+} as const
+
+/** 进度条统计处理尝试；只有 run_state.done 和历史 added 是实际成功数。 */
+export function ingestSummary(run: IngestState | HistoryEntry | NonNullable<IndexHealth['last_ingest']>) {
+  const history = 'added' in run
+  const status = history ? run.status : run.phase
+  const done = history ? run.added : run.done
+  const errors = run.error_count ?? (history ? undefined : run.errors?.length)
+  const skipped = typeof run.skipped === 'number' ? run.skipped : run.skipped?.length
+  const running = status === 'extracting' || status === 'indexing'
+  // 旧版任务即使有错误也可能标记 done；缺少历史状态则不推断为成功。
+  const abnormal = errors || skipped || (!history && run.errors?.length)
+    || (done != null && run.total_files != null && done < run.total_files)
+  let tag
+  if (running) tag = ingestTags.running
+  else if (status === 'partial' || status === 'failed') tag = ingestTags[status]
+  else if (abnormal) tag = ingestTags.abnormal
+  else tag = status === 'done' ? ingestTags.done : ingestTags.unknown
+  return { ...tag, running, files: `${done ?? '-'} / ${run.total_files ?? '-'}`, errors: errors ?? '-' }
+}
+
+export function vectorSummary(partitions: IndexHealth['vector_partitions']) {
+  if (!partitions?.length) return '不可用'
+  // 旧服务不报告 selected；不要把未报告当成未选择。
+  const active = partitions.filter(part => part.selected !== false)
+  if (!active.length) return `${partitions.length} 个分区 · 未选中任何分区`
+  const count = active.length < partitions.length ? `已选 ${active.length} / ${partitions.length}` : `${active.length} 个分区`
+  return `${count} · ${active.every(part => part.indices.length) ? '索引就绪' : '有待建索引'}`
+}
 
 type CoverageStatus = Pick<LibraryStatus,
   'source_status' | 'source_files' | 'indexed_files'>

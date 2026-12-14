@@ -3,7 +3,7 @@
 包格式(单文件 `.tar.zst`,流式读写):
 
     manifest.json        版本、时间、计数、嵌入模型与维度、配置、文件清单(路径+md5)
-    index/               LanceDB 索引目录原样打包
+    index/               现役 LanceDB 索引及各分区 .ingest-pending-*.json 待补清单
     docs/<相对路径>       索引引用到的 PDF,保持相对路径
     settings.json        可调参数的运行时覆盖
     source_bindings.json  可选,仅随明确选择的原件携带的商品关联
@@ -17,14 +17,17 @@
 * **导入不盲覆盖**。先备份现有索引再替换;已存在且 md5 相同的 PDF 跳过不重复写。
 * **tar 成员路径做穿越校验**,防止 `../` 写到目标目录之外。
 """
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import tarfile
 import tempfile
 import time
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 
@@ -40,7 +43,7 @@ DOCS_ARCNAME = "docs"
 SETTINGS_NAME = "settings.json"
 SOURCE_BINDINGS_NAME = "source_bindings.json"
 DEFAULT_LEVEL = 10
-_TRUTHY = ("1", "true", "yes", "on")
+_INDEX_PRIVATE = library.INDEX_PRIVATE_PREFIX
 
 
 def _now() -> str:
@@ -92,6 +95,8 @@ def _indexed_files() -> list[dict]:
             agg[rel] = {"file": rel, "md5": r["md5"], "pages": 0,
                         "origin": _origin(rel)}
         item = agg[rel]
+        if item["md5"] != r["md5"]:
+            raise ValueError(f"索引中同一路径存在不同 md5,请重新索引后导出: {rel}")
         item["pages"] = max(item["pages"], int(r["page"]) + 1)
     return sorted(agg.values(), key=lambda x: x["file"])
 
@@ -142,7 +147,7 @@ def provider_diff(manifest: dict) -> dict:
     changed = {
         k: {"bundle": bundled.get(k), "current": v}
         for k, v in current.items()
-        if bundled.get(k) and bundled[k] != v
+        if bundled.get(k) is not None and bundled[k] != v
     }
     return {"bundle": bundled, "current": current, "changed": changed}
 
@@ -250,6 +255,16 @@ def _selected_bindings(payload: dict, manifest: dict, docs_dir: Path | None = No
     return {"version": payload.get("version"), "bindings": rows}
 
 
+def _require_stable_index() -> None:
+    """迁移不能代替持锁入库恢复:切换中根目录可能只剩一半表。"""
+    work = Path(config.DB_PATH) / library.INGEST_REBUILD_DIR
+    try:
+        work.lstat()  # 即使是残缺的目录项,也不能视为已恢复。
+    except FileNotFoundError:
+        return
+    raise ValueError(f"本地索引仍有重建恢复现场 {work.name},请先重新运行入库再迁移")
+
+
 # ==================== 导出 ====================
 
 def export_bundle(dest: Path, include_docs: bool = True, level: int = DEFAULT_LEVEL,
@@ -259,9 +274,20 @@ def export_bundle(dest: Path, include_docs: bool = True, level: int = DEFAULT_LE
         if progress:
             progress(msg)
 
+    _require_stable_index()  # 先于清单扫描,不能把暂时移走的主表当作空库。
     manifest = _manifest()
     manifest["includes_documents"] = bool(include_docs)
     manifest["includes_external_documents"] = bool(include_external)
+    # 清单位于流开头。先列出缺失路径,其余原件稍后若消失则整包失败,不发布失真的清单。
+    sources, missing = _document_sources(manifest["documents"], include_docs, include_external)
+    warnings = []
+    if missing:
+        warnings.append(f"警告:{len(missing)} 份手册缺少原件,已跳过: {', '.join(missing[:3])}")
+    if any(Path(config.DB_PATH).glob(f"{library.INGEST_PENDING_PREFIX}*.json")):
+        warnings.append("警告:分区待补清单随索引迁移,请在目标库备齐原件并用对应模型重新运行入库")
+    for warning in warnings:
+        say(warning)
+    manifest.update(missing_documents=missing, warnings=warnings)
     # 关闭外部来源时连商品关联文件也不读,普通 PDF 的关联同样需要明确选择。
     bindings = (_selected_bindings(provider_bindings.export_payload(), manifest)
                 if include_external else None)
@@ -270,30 +296,33 @@ def export_bundle(dest: Path, include_docs: bool = True, level: int = DEFAULT_LE
     t0 = time.time()
 
     cctx = zstd.ZstdCompressor(level=level, threads=-1)
-    with open(dest, "wb") as fh:
-        with cctx.stream_writer(fh) as zw:
+    with tempfile.TemporaryDirectory(prefix=library.BUNDLE_TEMP_PREFIX, dir=dest.parent) as staging:
+        tmp = Path(staging) / "export.tmp"
+        with tmp.open("wb") as fh, cctx.stream_writer(fh) as zw:
             # 流式写(不可 seek),避免在磁盘上落一个中间 tar
             with tarfile.open(fileobj=zw, mode="w|") as tar:
                 say("写入清单")
                 _tar_add_bytes(tar, MANIFEST_NAME,
                                json.dumps(manifest, ensure_ascii=False, indent=1).encode())
                 say("写入索引")
-                tar.add(config.DB_PATH, arcname=INDEX_ARCNAME)
-                if include_docs or include_external:
-                    packed = _add_documents(tar, manifest["documents"], say,
-                                            include_internal=include_docs,
-                                            include_external=include_external)
-                    if bindings and any(row["file"] not in packed for row in bindings["bindings"]):
-                        raise FileNotFoundError("商品关联的手册在打包过程中丢失,请重新导出")
+                tar.add(config.DB_PATH, arcname=INDEX_ARCNAME, filter=_index_member)
+                packed = _add_documents(tar, manifest["documents"], say,
+                                        include_internal=include_docs,
+                                        include_external=include_external, sources=sources)
                 if manifest["includes_provider_bindings"]:
+                    if any(row["file"] not in packed for row in bindings["bindings"]):
+                        raise FileNotFoundError("商品关联的手册在打包过程中丢失,请重新导出")
                     _tar_add_bytes(tar, SOURCE_BINDINGS_NAME,
                                    json.dumps(bindings, ensure_ascii=False, indent=1).encode())
                 if config.SETTINGS_FILE.is_file():
                     say("写入配置")
-                    tar.add(config.SETTINGS_FILE, arcname=SETTINGS_NAME)
+                    _tar_add_bytes(tar, SETTINGS_NAME, config.SETTINGS_FILE.read_bytes())
+        _require_stable_index()
+        size = tmp.stat().st_size
+        os.replace(tmp, dest)
 
     return {
-        "path": str(dest), "bytes": dest.stat().st_size,
+        "path": str(dest), "bytes": size, "missing_documents": missing, "warnings": warnings,
         "documents": len(manifest["documents"]), "includes_documents": bool(include_docs),
         "external_documents": sum(1 for d in manifest["documents"]
                                    if d.get("origin") == "external" or
@@ -303,25 +332,66 @@ def export_bundle(dest: Path, include_docs: bool = True, level: int = DEFAULT_LE
     }
 
 
+def _index_member(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    if info.name.startswith(f"{INDEX_ARCNAME}/"):
+        name = info.name.split("/", 2)[1]
+        if name == library.INGEST_REBUILD_DIR:
+            raise ValueError(f"打包期间出现重建恢复现场 {name},请先重新运行入库再导出")
+        if library.is_index_workspace(name):
+            return None
+    if info.issym():
+        raise ValueError(f"索引中含有不能还原的符号链接: {info.name}")
+    return info
+
+
+def _document_sources(docs: list[dict], internal: bool, external: bool):
+    sources, missing = {}, []
+    if internal or external:
+        selected = _selected_documents(docs, include_internal=internal, include_external=external)
+        for rel, md5 in selected.items():
+            try:
+                full = Path(doc_utils.resolve_source(rel))
+                if not stat.S_ISREG(full.stat().st_mode):
+                    raise ValueError(f"手册原件不是普通文件: {rel}")
+            except FileNotFoundError:
+                missing.append(rel)
+                continue
+            sources[rel] = (full, md5)
+    return sources, missing
+
+
+class _DigestReader:
+    """仅散列 tar.addfile 实际读取的字节,不先读一遍再按路径重新打开。"""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.md5 = hashlib.md5()
+
+    def read(self, size=-1):
+        data = self.stream.read(size)
+        self.md5.update(data)
+        return data
+
+
 def _add_documents(tar: tarfile.TarFile, docs: list[dict], say,
-                   *, include_internal: bool, include_external: bool) -> set[str]:
-    selected = _selected_documents(docs, include_internal=include_internal,
-                                   include_external=include_external)
-    packed = set()
-    for i, rel in enumerate(selected, 1):
-        try:
-            full = Path(doc_utils.resolve_source(rel))
-        except FileNotFoundError:
-            continue
-        if not full.is_file():
-            continue
+                   *, include_internal: bool, include_external: bool, sources=None) -> set[str]:
+    if sources is None:
+        sources, missing = _document_sources(docs, include_internal, include_external)
+        if missing:
+            say(f"警告:{len(missing)} 份手册缺少原件,已跳过")
+    for i, (rel, (full, want)) in enumerate(sources.items(), 1):
         if i % 20 == 1:
-            say(f"写入 PDF {i}/{len(selected)}")
-        tar.add(full, arcname=f"{DOCS_ARCNAME}/{rel}")
-        packed.add(rel)
-    if len(packed) < len(selected):
-        say(f"警告:{len(selected) - len(packed)} 份 PDF 不在语料库中,已跳过")
-    return packed
+            say(f"写入手册 {i}/{len(sources)}")
+        with full.open("rb") as source:
+            # 每个路径独立存为普通文件,即使两份原件是硬链接也要分别验证。
+            info = tarfile.TarInfo(f"{DOCS_ARCNAME}/{rel}")
+            metadata = os.fstat(source.fileno())
+            info.size, info.mtime = metadata.st_size, int(metadata.st_mtime)
+            reader = _DigestReader(source)
+            tar.addfile(info, reader)
+            if reader.md5.hexdigest() != want or source.read(1):
+                raise ValueError(f"手册原件与索引 md5 不符,请重新索引后导出: {rel}")
+    return set(sources)
 
 
 def _tar_add_bytes(tar: tarfile.TarFile, name: str, data: bytes):
@@ -366,7 +436,7 @@ def inspect_bundle(src: Path) -> dict:
     raise ValueError("包内缺少 manifest.json")
 
 
-def _local_usable_partitions(manifest: dict) -> list[str]:
+def _local_usable_partitions(manifest: dict, *, model: str | None = None) -> list[str]:
     """包内分区里,本地**无需切换配置就能直接用**的那些。
 
     判据:模型名与本地 `embed_model` 相同(维度/input_type 保持包内契约,查询侧
@@ -374,13 +444,13 @@ def _local_usable_partitions(manifest: dict) -> list[str]:
     老包(v1)没有 vector_partitions,退回看 embedding 块。
     """
     from . import vecstore
+    if model is None:
+        model = config.get("embed_model")
     parts = manifest.get("vector_partitions")
     if not parts:
         emb = manifest.get("embedding") or {}
-        model = emb.get("model")
-        return [vecstore.model_slug(model, emb.get("dim"))] if model == config.get("embed_model") else []
-    cur_model = str(config.get("embed_model"))
-    return [p["slug"] for p in parts if p.get("model") == cur_model]
+        return [vecstore.model_slug(model, emb.get("dim"))] if emb.get("model") == model else []
+    return [p["slug"] for p in parts if p.get("model") == model]
 
 
 def _check_compatible(manifest: dict, apply_provider: bool = True, *, replace_index: bool = True) -> str:
@@ -414,122 +484,160 @@ def apply_provider_config(manifest: dict) -> dict:
     这样"数据 + 解释它的模型"作为整体迁移:导入后不需要人工回忆/询问
     这份向量是用哪个服务、哪个模型生成的。
     """
-    block = manifest.get("provider") or {}
-    # 只写真正有差异的项:与本地一致时不制造多余的"已覆盖"状态,
-    # 否则导入后配置面板里每项都显示被覆盖,掩盖了真正被改动的那几项。
-    values = {k: block[k] for k in PROVIDER_KEYS
-              if block.get(k) and block[k] != config.get(k)}
-    if not values:
-        return {}
-    config.set_many(values)
+    values = {k: diff["bundle"] for k, diff in provider_diff(manifest)["changed"].items()}
+    if values:
+        config.set_many(values)
     return values
+
+
+def _settings_plan(path: Path, manifest: dict, previous: dict, apply_provider: bool):
+    """只计算一次最终覆盖值,不让包内配置在预检或分区选择期间短暂生效。"""
+    included = path.exists()
+    values = json.loads(path.read_text(encoding="utf-8")) if included else previous.copy()
+    if not isinstance(values, dict):
+        raise ValueError("包内 settings.json 必须是配置对象")
+    applied = {}
+    if apply_provider:
+        # 清单记录的是导出时的生效值,优先于 settings。0 和空串也属于嵌入契约。
+        block = manifest.get("provider") or {}
+        for k in PROVIDER_KEYS:
+            if block.get(k) is None:
+                continue
+            if k in values or k in previous or block[k] != config.get(k):
+                values[k] = block[k]
+            if block[k] != config.get(k):
+                applied[k] = block[k]
+    else:
+        # 不固化本来从环境/默认值读取的项,也不允许包内优先级或排除列表绕过本地选择。
+        for k in (*PROVIDER_KEYS, "vector_models_priority", "vector_models_exclude"):
+            if k in previous:
+                values[k] = config.get(k)
+            else:
+                values.pop(k, None)
+
+    values = config.validate_overrides(values)
+
+    def effective(k):
+        return values[k] if k in values else config.SPECS[k].initial()
+
+    picked = _partition_priority(manifest, effective("embed_model"), effective("vector_models_priority"))
+    if picked:
+        values["vector_models_priority"] = ", ".join(picked)
+    return values if included or values != previous else None, applied, picked
+
+
+def _binding_plan(workdir: Path, manifest: dict) -> dict | None:
+    if not (manifest.get("includes_external_documents") is True
+            and manifest.get("includes_provider_bindings") is True):
+        return None
+    payload = json.loads((workdir / SOURCE_BINDINGS_NAME).read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("bindings"), list):
+        raise ValueError("数据包中的商品关联格式无效")
+    selected = _selected_bindings(payload, manifest, workdir / DOCS_ARCNAME)
+    if not selected["bindings"]:
+        return None
+    # 提前核验本地文件可读且版本一致。目标原件双哈希仍由 merge_payload 在发布后校验。
+    if selected["version"] != provider_bindings.export_payload()["version"]:
+        raise ValueError("数据包中的商品关联版本不受支持")
+    return selected
+
+
+def _restore_config(previous: dict) -> None:
+    config.reload()
+    # override_local 等仅驻留内存的值不能因为恢复磁盘快照而消失。
+    if config.current_overrides() != previous:
+        config.override_local(previous)
 
 
 def import_bundle(src: Path, restore_docs: bool = True, replace_index: bool = True,
                   apply_provider: bool = True, progress=None) -> dict:
-    """导入数据包。
-
-    replace_index=True 时先备份现有索引再替换;False 时只还原缺失的文档及其关联。
-    仅替换索引时恢复 settings,并按 apply_provider 决定是否应用嵌入服务配置。
-    """
+    """整包预检后提交;仅补手册时不读取包内配置,也不动索引和服务。"""
     def say(msg: str):
         if progress:
             progress(msg)
 
-    manifest = inspect_bundle(src)
-    reason = _check_compatible(manifest, apply_provider=apply_provider, replace_index=replace_index)
-    if reason:
-        return {"ok": False, "error": reason}
-    if not replace_index and not restore_docs:
-        return {"ok": False, "error": "未指定要恢复的内容"}
-
-    workdir = Path(tempfile.mkdtemp(prefix="pdfrag_bundle_"))
-    backup = None
     t0 = time.time()
+    tx = _Restore()
     try:
-        say("解包")
-        dctx = zstd.ZstdDecompressor()
-        with open(src, "rb") as fh:
-            with dctx.stream_reader(fh) as zr:
-                with tarfile.open(fileobj=zr, mode="r|") as tar:
-                    _safe_extract(tar, workdir)      # 流式:只能解到临时目录再搬
+        manifest = inspect_bundle(src)
+        reason = _check_compatible(manifest, apply_provider=apply_provider, replace_index=replace_index)
+        if reason:
+            return {"ok": False, "error": reason}
+        if not replace_index and not restore_docs:
+            return {"ok": False, "error": "未指定要恢复的内容"}
 
-        new_index = workdir / INDEX_ARCNAME
-        if replace_index and not new_index.is_dir():
-            return {"ok": False, "error": "包内没有索引目录"}
+        with tempfile.TemporaryDirectory(prefix="pdfrag_bundle_", ignore_cleanup_errors=True) as tmp, tx:
+            say("解包")
+            workdir = Path(tmp)
+            with src.open("rb") as fh, zstd.ZstdDecompressor().stream_reader(fh) as zr, \
+                    tarfile.open(fileobj=zr, mode="r|") as tar:
+                _safe_extract(tar, workdir)
+            if json.loads((workdir / MANIFEST_NAME).read_bytes()) != manifest:
+                raise ValueError("解包期间清单已变化,请重新导入")
 
-        # 先完成文档检查和还原,冲突时配置、索引和商品关联都保持原状。
-        written = skipped = 0
-        docs_dir = workdir / DOCS_ARCNAME
-        bindings = None
-        if restore_docs:
-            bindings_file = workdir / SOURCE_BINDINGS_NAME
-            if (manifest.get("includes_external_documents") is True
-                    and manifest.get("includes_provider_bindings") is True and bindings_file.is_file()):
-                bindings = json.loads(bindings_file.read_text(encoding="utf-8"))
-                if not isinstance(bindings, dict) or not isinstance(bindings.get("bindings"), list):
-                    raise ValueError("数据包中的商品关联格式无效")
-            written, skipped = _restore_documents(docs_dir, manifest, say,
-                                                 overwrite_internal=replace_index)
+            pending, skipped, bindings = [], 0, None
+            if restore_docs:
+                pending, skipped = _preflight_documents(workdir / DOCS_ARCNAME, manifest,
+                                                        overwrite_internal=replace_index)
+                bindings = _binding_plan(workdir, manifest)
+            settings, applied, picked = None, {}, []
+            if replace_index:
+                previous = config.current_overrides()
+                settings, applied, picked = _settings_plan(workdir / SETTINGS_NAME, manifest,
+                                                           previous, apply_provider)
+                new_index = _stage_index(tx, workdir / INDEX_ARCNAME)
+            if settings is not None:
+                old_settings = tx.backup_file(config.SETTINGS_FILE)
+            if bindings:
+                sidecar = config.SETTINGS_FILE.parent / SOURCE_BINDINGS_NAME
+                old_bindings = tx.backup_file(sidecar)
 
-        applied = {}
-        picked = []
-        if replace_index:
-            # 必须先恢复 settings 并刷新内存,否则 set_many 会把旧覆盖值写回磁盘。
-            settings = workdir / SETTINGS_NAME
-            if settings.is_file():
-                config.SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(settings, config.SETTINGS_FILE)
-                config.reload()
+            # 所有手册先在目标文件系统暂存,然后逐一发布。后续任一步失败均逆序撤销。
+            _publish_documents(tx, pending, say)
+            if settings is not None:
+                tx.undo.callback(_restore_config, previous)
+                tx.track_file(config.SETTINGS_FILE, old_settings)
+                config.replace_overrides(settings)
                 say("已恢复配置覆盖值")
-            if apply_provider:
-                applied = apply_provider_config(manifest)
                 if applied:
                     say("已应用包内嵌入服务配置")
-
-            backup = _backup_index()
-            say("替换索引")
-            shutil.rmtree(config.DB_PATH, ignore_errors=True)
-            shutil.move(str(new_index), config.DB_PATH)
-            # 旧表句柄指向已被删除的 inode;不重置会继续读旧数据或报错
-            library.reset_table()
-            picked = _apply_partition_priority(manifest)
-            if picked:
-                say(f"已把包内可用分区写入优先级: {', '.join(picked)}")
-
-        bindings_merged = 0
-        if bindings:
-            selected = _selected_bindings(bindings, manifest, docs_dir)
-            if selected["bindings"]:
-                bindings_merged = provider_bindings.merge_payload(selected)
+                if picked:
+                    say(f"已把包内可用分区写入优先级: {', '.join(picked)}")
+            if replace_index:
+                say("替换索引")
+                tx.undo.callback(library.reset_table)
+                _switch_index(tx, new_index)
+                library.reset_table()
+            bindings_merged = 0
+            if bindings:
+                tx.track_file(sidecar, old_bindings)
+                bindings_merged = provider_bindings.merge_payload(bindings)
 
         return {
-            "ok": True, "documents_written": written, "documents_skipped": skipped,
+            "ok": True, "documents_written": len(pending), "documents_skipped": skipped,
             "provider_bindings_merged": bindings_merged,
-            "index_replaced": replace_index, "index_backup": backup,
+            "index_replaced": replace_index, "index_backup": str(tx.backup) if tx.backup else None,
             "provider_applied": applied, "partition_priority": picked,
             "elapsed": round(time.time() - t0, 1), "manifest": manifest,
         }
-    except (ValueError, OSError, tarfile.TarError) as exc:
-        return {"ok": False, "error": str(exc)}
-    finally:
-        shutil.rmtree(workdir, ignore_errors=True)
+    except Exception as exc:
+        result = {"ok": False, "error": str(exc)}
+        if tx.backup and tx.backup.exists():
+            result["index_backup"] = str(tx.backup)
+        return result
+
+
+def _partition_priority(manifest: dict, model: str, priority: str) -> list[str]:
+    if priority.strip():
+        return []
+    return _local_usable_partitions(manifest, model=model)
 
 
 def _apply_partition_priority(manifest: dict) -> list[str]:
-    """导入后把包内**本地可用**的分区写进优先级,否则多分区包等于白带。
-
-    只在用户没有显式设过优先级时才写——尊重既有选择,不覆盖用户配置。
-    返回写入的分区列表(未写时为空)。
-    """
-    from . import vecstore
-    usable = _local_usable_partitions(manifest)
-    if not usable or str(config.get("vector_models_priority") or "").strip():
-        return []
-    try:
+    """仅在没有显式选择时加入可用的分区。"""
+    usable = _partition_priority(manifest, config.get("embed_model"), config.get("vector_models_priority"))
+    if usable:
         config.set_many({"vector_models_priority": ", ".join(usable)})
-    except Exception:
-        return []
     return usable
 
 
@@ -548,6 +656,10 @@ def _preflight_documents(docs_dir: Path, manifest: dict, *,
         raise ValueError("包内文档目录无效")
     pending = []
     targets = set()
+    index = Path(config.DB_PATH).resolve()
+    settings = config.SETTINGS_FILE.resolve()
+    bindings = settings.parent / SOURCE_BINDINGS_NAME
+    reserved = {settings, settings.with_suffix(".json.tmp"), bindings, bindings.with_suffix(".lock")}
     skipped = 0
     for path in sorted(docs_dir.rglob("*")):
         rel = path.relative_to(docs_dir).as_posix()
@@ -564,6 +676,8 @@ def _preflight_documents(docs_dir: Path, manifest: dict, *,
         if _md5(path) != want:
             raise ValueError(f"包内文档内容与清单 md5 不符: {rel}")
         target = Path(doc_utils.resolve_source(rel))
+        if target in reserved or target.is_relative_to(index):
+            raise FileExistsError(f"手册目标与索引或配置路径冲突: {rel}")
         if target in targets:
             raise FileExistsError(f"多个文档指向同一目标: {rel}")
         targets.add(target)
@@ -590,31 +704,154 @@ def _preflight_documents(docs_dir: Path, manifest: dict, *,
     return pending, skipped
 
 
+class _Restore:
+    """仅在本次导入中记录撤销步骤。暂存与旧文件都在目标同盘,回滚不需要再复制。"""
+
+    def __init__(self):
+        self.undo = ExitStack()
+        self.backup: Path | None = None
+        self._work: dict[Path, Path] = {}
+        self._created: list[Path] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, error, tb):
+        if kind is not None:
+            try:
+                self.undo.close()  # 某一步回滚报错也继续尝试其余步骤
+            except Exception as exc:
+                # 回滚本身失败时不能清理可能保存着唯一副本的目录。
+                paths = list(self._work.values())
+                if self.backup:
+                    paths.append(self.backup)
+                raise RuntimeError(f"{error}; 回滚未完成: {exc}; 已保留恢复路径: "
+                                   + ", ".join(map(str, paths))) from exc
+        for folder in self._work.values():
+            shutil.rmtree(folder, ignore_errors=True)
+        if kind is not None:
+            for path in reversed(self._created):
+                try:
+                    path.rmdir()  # 仅撤销本次创建且仍为空的目录
+                except OSError:
+                    pass
+
+    def workspace(self, parent: Path, prefix: str = library.BUNDLE_TEMP_PREFIX) -> Path:
+        if parent not in self._work:
+            for path in reversed((parent, *parent.parents)):
+                if not path.exists():
+                    path.mkdir()
+                    self._created.append(path)
+            self._work[parent] = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+        return self._work[parent]
+
+    def backup_file(self, target: Path, *, link: bool = False) -> Path | None:
+        folder = self.workspace(target.parent) / "old"
+        if target.is_symlink():
+            raise ValueError(f"恢复目标不能是符号链接: {target}")
+        if not target.exists():
+            return None
+        if not target.is_file():
+            raise ValueError(f"恢复目标不是普通文件: {target}")
+        folder.mkdir(exist_ok=True)
+        old = folder / target.name
+        if link:  # 大手册只会用 replace 换 inode,优先硬链接保留原件。
+            try:
+                os.link(target, old)
+                return old
+            except OSError:
+                pass
+        shutil.copy2(target, old)
+        return old
+
+    def track_file(self, target: Path, old: Path | None):
+        if old is None:
+            self.undo.callback(target.unlink, missing_ok=True)
+        else:
+            self.undo.callback(os.replace, old, target)
+
+    def move(self, src: Path, dst: Path):
+        os.replace(src, dst)
+        self.undo.callback(os.replace, dst, src)
+
+
+def _publish_documents(tx: _Restore, pending: list[tuple[Path, Path]], say) -> None:
+    staged = []
+    for path, target in pending:
+        old = tx.backup_file(target, link=True)
+        with tempfile.NamedTemporaryFile(dir=tx.workspace(target.parent), delete=False) as output, \
+                path.open("rb") as source:
+            shutil.copyfileobj(source, output)
+            output.flush()
+            os.fsync(output.fileno())
+        staged.append((output.name, target, old))
+    for i, (name, target, old) in enumerate(staged, 1):
+        os.replace(name, target)
+        tx.track_file(target, old)
+        if i % 20 == 1:
+            say(f"还原文档 {i}/{len(staged)}")
+
+
 def _restore_documents(docs_dir: Path, manifest: dict, say, *,
                        overwrite_internal: bool = True) -> tuple[int, int]:
-    """所有原件及目标均通过预检后,逐个在目标目录内原子落盘。"""
     pending, skipped = _preflight_documents(docs_dir, manifest, overwrite_internal=overwrite_internal)
-    for i, (path, target) in enumerate(pending, 1):
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fd, temp_name = tempfile.mkstemp(prefix=".bundle-", suffix=".tmp", dir=target.parent)
-        try:
-            with os.fdopen(fd, "wb") as output, path.open("rb") as source:
-                shutil.copyfileobj(source, output)
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temp_name, target)
-        finally:
-            Path(temp_name).unlink(missing_ok=True)
-        if i % 20 == 1:
-            say(f"还原文档 {i}/{len(pending)}")
+    with _Restore() as tx:
+        _publish_documents(tx, pending, say)
     return len(pending), skipped
 
 
-def _backup_index() -> str | None:
-    """替换索引前先备份,返回备份路径。"""
-    if not Path(config.DB_PATH).exists():
-        return None
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    dest = f"{config.DB_PATH}.bak-{stamp}"
-    shutil.move(config.DB_PATH, dest)
-    return dest
+def _stage_index(tx: _Restore, incoming: Path, *, mounted: bool = False) -> Path:
+    if not incoming.is_dir():
+        raise ValueError("包内没有索引目录")
+    for entry in incoming.iterdir():
+        if entry.name == library.INGEST_REBUILD_DIR:
+            raise ValueError(f"包内索引包含重建恢复现场 {entry.name},请在来源库重新运行入库后再导出")
+        if library.is_index_workspace(entry.name):
+            raise ValueError(f"包内索引包含保留的备份或暂存目录: {entry.name}")
+    root = Path(config.DB_PATH).absolute()
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        raise ValueError("本地索引路径不是普通目录")
+    _require_stable_index()
+    if any(Path(p).resolve().is_relative_to(root.resolve())
+           for p in (config.SETTINGS_FILE, config.PDF_ROOT, config.EXTERNAL_ROOT)):
+        raise ValueError("索引目录不能包含配置或手册目录")
+    if mounted or root.is_mount() or (root.is_dir() and not os.access(root.parent, os.W_OK)):
+        folder = tx.workspace(root, _INDEX_PRIVATE + "stage-")
+    else:
+        folder = tx.workspace(root.parent)
+    staged = folder / INDEX_ARCNAME
+    # 只有包内临时副本可跨盘复制;下面所有涉及旧库的操作都必须是同盘改名。
+    shutil.move(incoming, staged)
+    return staged
+
+
+def _switch_index(tx: _Restore, staged: Path) -> None:
+    _require_stable_index()
+    root = Path(config.DB_PATH).absolute()
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    if not staged.is_relative_to(root):
+        if root.exists():
+            old = root.with_name(f"{root.name}.bak-{stamp}")
+            if old.exists() or old.is_symlink():
+                raise FileExistsError(f"索引备份路径已存在: {old}")
+            try:
+                tx.move(root, old)
+                tx.backup = old
+            except OSError as exc:
+                # 同设备 bind mount 可能无法由 is_mount 识别,只能在改名时发现。
+                if exc.errno not in (errno.EBUSY, errno.EXDEV):
+                    raise
+                staged = _stage_index(tx, staged, mounted=True)
+        if not staged.is_relative_to(root):
+            tx.move(staged, root)
+            return
+
+    # 挂载点本身不可改名。保留根目录和历次备份,在其内部按表/顶层条目逐项切换。
+    old = Path(tempfile.mkdtemp(dir=root, prefix=f"{_INDEX_PRIVATE}bak-{stamp}-"))
+    tx.backup = old
+    tx.undo.callback(old.rmdir)
+    for path in sorted(root.iterdir()):
+        if not library.is_index_workspace(path.name):
+            tx.move(path, old / path.name)
+    for path in sorted(staged.iterdir()):
+        tx.move(path, root / path.name)

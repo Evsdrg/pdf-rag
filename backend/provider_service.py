@@ -17,6 +17,8 @@ log = logging.getLogger("pdfrag.providers")
 _LOCK = RLock()
 _REGISTRY: ProviderRegistry | None = None
 _ACTIVE: Counter[ProviderRegistry] = Counter()
+_REMOTE_ERRORS = {"PROVIDER_TRANSPORT_ERROR", "PROVIDER_HTTP_ERROR", "PROVIDER_BUSINESS_ERROR",
+                  "PROVIDER_RESPONSE_INVALID"}
 
 
 def _registry() -> ProviderRegistry:
@@ -59,13 +61,13 @@ def _json(value: Any) -> Any:
     return value
 
 
-def _invoke(provider_name: str, method: str, *args, **kwargs):
+def _invoke(provider_name: str, method: str, *args, require_enabled: bool = True, **kwargs):
     with _LOCK:
         registry = _registry()
         _ACTIVE[registry] += 1
     try:
         try:
-            provider = registry.get(provider_name)
+            provider = registry.get(provider_name, require_enabled=require_enabled)
         except KeyError as exc:
             raise library.LibraryError("数据源未注册", code="PROVIDER_NOT_FOUND",
                                        details={"provider": provider_name}) from exc
@@ -93,9 +95,22 @@ def _invoke(provider_name: str, method: str, *args, **kwargs):
 
 def list_providers() -> dict:
     registry = _registry()
-    return {"providers": [{"name": name,
-                            "enabled": registry.get(name, require_enabled=False).enabled}
-                           for name in registry.names()]}
+    providers = []
+    for name in registry.names():
+        source = registry.get(name, require_enabled=False)
+        providers.append({"name": name, "enabled": source.enabled,
+                          "capabilities": list(source.capabilities)})
+    return {"providers": providers}
+
+
+def validate_product_id(provider: str, product_id: str) -> str:
+    """Return an exact canonical ID without enabling or querying the upstream."""
+    return _invoke(provider, "validate_product_id", product_id, require_enabled=False)
+
+
+def import_paths(provider: str, product_id: str, model: str, sha256: str) -> tuple[str, str]:
+    """Compute the preferred and collision-safe library paths; never fetch or write."""
+    return _invoke(provider, "import_paths", product_id, model, sha256, require_enabled=False)
 
 
 def search(provider: str, query: str, limit: int = 20) -> dict:
@@ -113,20 +128,18 @@ def product(provider: str, product_id: str, *, include_price: bool = True) -> di
     except library.LibraryError as exc:
         if exc.code == "PROVIDER_CAPABILITY_UNAVAILABLE":
             return result
-        if exc.code not in {"PROVIDER_TRANSPORT_ERROR", "PROVIDER_HTTP_ERROR", "PROVIDER_BUSINESS_ERROR",
-                            "PROVIDER_RESPONSE_INVALID", "PROVIDER_PRODUCT_NOT_FOUND"}:
+        if exc.code not in _REMOTE_ERRORS and exc.code != "PROVIDER_PRODUCT_NOT_FOUND":
             raise
         result["warnings"] = [{"code": exc.code, "message": "当前价格与库存不可用，商品详情仍可查看"}]
     return result
 
 
-def _product_id(provider: str, product_id: str) -> str:
-    value = product_id.strip()
-    return value.upper() if provider == "lcsc" and value[:1].upper() == "C" and value[1:].isdigit() else value
+def exact_product_id(provider: str, product_id: str) -> str | None:
+    return _invoke(provider, "exact_product_id", product_id, require_enabled=False)
 
 
 def attachments(provider: str, product_id: str) -> dict:
-    product_id = _product_id(provider, product_id)
+    product_id = exact_product_id(provider, product_id) or product_id.strip()
     items = _invoke(provider, "list_attachments", product_id)
     result = []
     seen = set()
@@ -145,16 +158,25 @@ def attachments(provider: str, product_id: str) -> dict:
     return {"provider": provider, "product_id": product_id, "attachments": result}
 
 
-def documents(provider: str, product_id: str) -> dict:
-    product_id = _product_id(provider, product_id)
-    result = attachments(provider, product_id)
+def documents(provider: str, product_id: str, *, local_only: bool = False) -> dict:
+    """Local bindings are keyed by an exact provider ID, never a search term."""
+    exact = (validate_product_id(provider, product_id) if local_only
+             else exact_product_id(provider, product_id))
+    result = {"provider": provider, "product_id": exact or product_id.strip(), "attachments": []}
+    if not local_only:
+        try:
+            result.update(attachments(provider, product_id))
+        except library.LibraryError as exc:
+            if not exact or exc.code not in _REMOTE_ERRORS:
+                raise
+            result["warnings"] = [{"code": exc.code, "message": "上游附件暂不可用，仅显示本地关联"}]
     local = []
     result["local_documents"] = local
     try:
-        bound = provider_bindings.list_bindings(provider=provider, external_id=product_id)
+        bound = provider_bindings.list_bindings(provider=provider, external_id=exact) if exact else []
     except (OSError, ValueError):
-        result["warnings"] = [{"code": "BINDINGS_UNAVAILABLE",
-                               "message": "本地商品关联不可读，请检查 source_bindings.json"}]
+        result.setdefault("warnings", []).append({"code": "BINDINGS_UNAVAILABLE",
+                                                  "message": "本地商品关联不可读，请检查 source_bindings.json"})
         return result
     # Most products have never been imported: no reason to open the index for those.
     index = provider_bindings.indexed_pdfs() if bound else {}
@@ -183,4 +205,4 @@ def download_attachment(provider: str, url: str, max_bytes: int) -> bytes:
 
 
 def product_documents(provider: str, product_id: str) -> list[dict]:
-    return provider_bindings.list_bindings(provider=provider, external_id=_product_id(provider, product_id))
+    return provider_bindings.list_bindings(provider=provider, external_id=validate_product_id(provider, product_id))

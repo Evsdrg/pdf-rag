@@ -9,7 +9,8 @@ from . import agent_documents, library
 MAX_IMAGE_BYTES = 2_000_000
 
 
-def _render(file: str, page: int, clip: list[float] | None = None, max_size: int = 1600):
+def _render(file: str, page: int, clip: list[float] | None = None, max_size: int = 1600,
+            expected_md5: str = ""):
     if isinstance(page, bool) or not isinstance(page, int) or page < 1:
         raise library.LibraryError("page 需为正整数")
     if isinstance(max_size, bool) or not isinstance(max_size, int) or not 256 <= max_size <= 2400:
@@ -17,6 +18,9 @@ def _render(file: str, page: int, clip: list[float] | None = None, max_size: int
     full = agent_documents.resolve(file)
     if not full.lower().endswith(".pdf"):
         raise library.LibraryError("页图仅支持PDF", code="UNSUPPORTED_FORMAT")
+    if expected_md5:
+        revision = agent_documents.revision(full)
+        digest = agent_documents.verify_source(full, expected_md5, revision)
     with fitz.open(full) as doc:
         if doc.needs_pass:
             raise library.LibraryError("文档已加密,无法渲染", code="DOCUMENT_ENCRYPTED")
@@ -44,14 +48,19 @@ def _render(file: str, page: int, clip: list[float] | None = None, max_size: int
                 metadata = {"schema_version": 2, "file": file, "page": page,
                             "page_basis": "physical", "kind": "pdf", "clip": normalized,
                             "width": pix.width, "height": pix.height, "mime_type": "image/jpeg"}
+                if expected_md5:
+                    if agent_documents.revision(full) != revision:
+                        raise agent_documents.SourceChanged("渲染期间原件发生变化，请重新检索")
+                    metadata["source_md5"] = digest
                 return metadata, data
             scale *= .7
     raise library.LibraryError("页图超过返回上限,请缩小裁剪区域", code="IMAGE_TOO_LARGE")
 
 
-def render(file: str, page: int, clip: list[float] | None = None, max_size: int = 1600):
+def render(file: str, page: int, clip: list[float] | None = None, max_size: int = 1600,
+           expected_md5: str = ""):
     try:
-        return _render(file, page, clip, max_size)
+        return _render(file, page, clip, max_size, expected_md5)
     except library.LibraryError:
         raise
     except Exception:

@@ -25,6 +25,7 @@ MAX_INDEX_ROWS = 200_000
 MAX_INDEX_BYTES = 512_000_000
 MAX_INDEX_LINKS = 4_000_000
 
+from . import library
 from .query_lex import evidence_slots, extract_entities
 
 _WEIGHTS = {"model": 6, "symbol": 3, "interface": 2, "parameter": 2, "value": 1}
@@ -77,8 +78,8 @@ _LOCK = threading.Lock()
 
 # 持久化快照。构建一次实体索引在真实规模上要数秒到数十秒(8561 块约 2s,
 # 25k 块约 7.7s,1000 手册量级约 23s),而同一份快照反序列化只要十几毫秒。
-# 文件名绑定表版本:版本不符一律重建,绝不复用可能陈旧的数据。
-_CACHE_VERSION = 1
+# 快照绑定 Lance 清单身份;仅路径和版本相等仍可能是独立替换的新库。
+_CACHE_VERSION = 2
 
 
 def cache_path() -> Path:
@@ -103,33 +104,9 @@ def _release_heap() -> None:
         pass
 
 
-def _table_fingerprint(table) -> str | None:
-    """快照归属标识:表版本 + 数据目录;拿不到可靠目录时返回 None(禁用快照)。
-
-    只校验版本号是不够的——`table.version` 是**每张表各自的计数器**,不同数据库
-    里的表可以同时处于 version=1。只比版本会让 A 库的快照被 B 库误用,检索结果
-    与主表内容脱节。
-
-    反过来,如果拿不到表的数据目录(例如测试里的替身对象),就无法证明快照属于
-    这张表;此时宁可不使用快照,也不能冒险复用别人的索引。
-    """
-    import hashlib
-
-    try:
-        uri = getattr(table, "uri", None) or ""
-    except Exception:
-        uri = ""
-    if not uri:
-        return None
-    raw = f"{uri}\x00{int(table.version)}".encode()
-    return hashlib.sha256(raw).hexdigest()[:32]
-
-
-def _load_snapshot(table) -> EntityIndex | None:
-    """读取与当前表(路径+版本)匹配的快照;任何异常都返回 None 走重建。"""
+def _load_snapshot(version: int, fingerprint: str | None) -> EntityIndex | None:
+    """无法证明归属或快照损坏时走重建。"""
     path = cache_path()
-    version = int(table.version)
-    fingerprint = _table_fingerprint(table)
     if fingerprint is None:
         return None
     try:
@@ -149,9 +126,8 @@ def _load_snapshot(table) -> EntityIndex | None:
         return None
 
 
-def _save_snapshot(index: EntityIndex, table=None) -> None:
+def _save_snapshot(index: EntityIndex, fingerprint: str | None) -> None:
     """原子写入快照。失败只影响下次冷建速度,不影响正确性。"""
-    fingerprint = _table_fingerprint(table) if table is not None else None
     if fingerprint is None:
         return                       # 无法证明归属时不写,避免污染其他表的快照
     path = cache_path()
@@ -234,8 +210,9 @@ def _cached_index(table) -> tuple[EntityIndex, bool, str, float]:
         if _LIMIT_FAILURE and _LIMIT_FAILURE[0] is table and _LIMIT_FAILURE[1] == version:
             raise IndexLimitError(_LIMIT_FAILURE[2])
         _CACHE = None
-        # 先尝试磁盘快照:表身份与版本都要匹配,不匹配就重建。
-        snapshot = _load_snapshot(table)
+        # 冷建可能持续数十秒,不能在写入时才取身份、误把旧索引标成新库。
+        fingerprint = library.table_identity(table)
+        snapshot = _load_snapshot(version, fingerprint)
         if snapshot is not None:
             _CACHE = (table, version, snapshot)
             _LIMIT_FAILURE = None
@@ -249,7 +226,7 @@ def _cached_index(table) -> tuple[EntityIndex, bool, str, float]:
         _CACHE = (table, version, index)
         _LIMIT_FAILURE = None
         try:
-            _save_snapshot(index, table)
+            _save_snapshot(index, fingerprint)
         except Exception:
             pass                     # 快照失败只影响下次冷建速度
         _release_heap()
@@ -406,7 +383,7 @@ def search(table, query: str, *, category: str | None = None, file: str | None =
         meta = index.metadata_by_uid[uid]
         path = meta["file"].replace("\\", "/")
         return ((not models or uid in model_scope)
-                and (not category or meta["category"] == category)
+                and library.category_matches(meta["category"], path, category)
                 and (not file_norm or file_norm in path)
                 and (files_norm is None or path in files_norm))
 

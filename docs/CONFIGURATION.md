@@ -9,11 +9,15 @@
 | 环境/部署常量 | `PDF_ROOT`、`DB_PATH`、`EXTERNAL_ROOT`、数据源开关、密钥、MCP 挂载、监听地址 | 从 `.env` 或进程环境读取，通常需要重启 |
 | 可调参数 | 嵌入契约、向量分区、检索、缓存、提取、并发、OCR | 内置默认值 → `.env` 中对应 `env_key` 的初始值 → `data/settings.json` 覆盖值 |
 
-当前注册表有 **56 项可调参数 / 10 个后端分组**。Web 配置中心再按任务组织常用项和高级项，不应把前端任务分类与后端分组数量混为一谈。
+当前注册表有 **59 项可调参数 / 10 个后端分组**。Web 配置中心再按任务组织常用项和高级项，不应把前端任务分类与后端分组数量混为一谈。
 
-`data/settings.json` 是运行时配置，不属于源码。Web 或 `PUT /api/config` 保存覆盖值；单项/全部恢复默认只处理允许调整的参数。密钥 `EMBED_API_KEY`、`OCR_API_KEY`、`ADMIN_TOKEN` **永远只在环境层**，不进入 `config.SPECS`、设置快照、数据包或前端。
+`data/settings.json` 只保存运行时覆盖值。Web 或 `PUT /api/config` 按批校验，写入临时文件并替换成功后才更新内存；校验或落盘失败，整批不生效。
 
-测试必须重定向 `SETTINGS_FILE`，不能写穿实际运行配置。
+- 新写入的布尔项接受 `true/false`、`1/0`、`yes/no`、`on/off`；数值必须有限且在范围内，布尔值不能充当数字，整数项不截掉小数。
+- 恢复默认会清除对应覆盖，回到环境初值或内置默认值（进程环境优先于 `.env`）。`POST /api/config/reset` 不带请求体或传 `{}` 才是重置全部；指定 `names` 时须为非空的有效名称数组。
+- 保存、重置和导入配置会重置本进程的检索客户端与缓存；独立 stdio 进程不会自动重读覆盖文件。
+
+`EMBED_API_KEY`、`OCR_API_KEY`、`ADMIN_TOKEN` **只在环境层**，不进入 `config.SPECS`、设置快照、数据包或前端。测试必须重定向 `SETTINGS_FILE`，不能写穿实际运行配置。
 
 ## 2. 常用环境变量
 
@@ -23,16 +27,20 @@
 | `EXTERNAL_ROOT` | 外部来源手册根目录；默认 `<项目>/data/external`，必须与 `PDF_ROOT` 互不嵌套 |
 | `EXTERNAL_MAX_BYTES` | 单份外部下载的最大字节数；默认 67108864（64 MiB） |
 | `LCSC_ENABLED` | 默认 `0`；设为 `1` 后启用按需立创查询，不在启动时探测商城 |
-| `DB_PATH` | LanceDB 目录；留空使用 `<项目>/index.lance` |
-| `EMBED_BASE_URL` | OpenAI 兼容的 `/v1` 服务根地址，嵌入与重排共用 |
-| `EMBED_API_KEY` | 嵌入/重排服务凭据；不随源码或数据包提供 |
+| `DB_PATH` | LanceDB 专用目录；留空使用 `<项目>/index.lance`。不要把配置或手册放在其下；挂载点内要为切换与备份留空间 |
+| `EMBED_BASE_URL` | 嵌入与重排共用的兼容接口根地址（含 `/v1` 或 `/v2`，不含 `/embeddings`、`/rerank`） |
+| `XFYUN_API_KEY` | 仅 `backend.vector_profile xfyun --build` 读取的专用凭据，不借用当前模型密钥 |
+| `MODEL_MAX_CONCURRENCY` | 同一 `data/` 卷上的模型请求总在途上限。0（默认）不额外限制；启用时 1–256 |
+| `MODEL_QUEUE_TIMEOUT` | 等待共享名额的秒数，默认 180，范围 `(0, 3600]`；不等同于单次 HTTP 超时 |
+| `EMBED_API_KEY` | 嵌入/重排服务凭据；不随源码或数据包提供。无需认证的本地服务可留空，此时不发 Authorization 请求头 |
 | `EMBED_MODEL` | 新写入向量时使用的当前模型，不是所有旧分区的全局查询契约 |
 | `EMBED_DIMENSIONS` | 新分区的向量维度；查询时仍以各分区元数据为准 |
 | `EMBED_INPUT_TYPE_DOC` / `EMBED_INPUT_TYPE_QUERY` | 建库/查询输入类型，Cohere 等模型需要成对配置 |
 | `RERANKER_MODEL` | 重排模型，不改变向量空间 |
 | `OCR_API_KEY` | 远程 OCR 凭据，只在环境层 |
-| `ADMIN_TOKEN` | 管理令牌；留空时管理与外部资料写接口（需 `X-Admin-Token`）均返回 403 |
-| `MCP_INPROC` | 默认 1，MCP 与后端同进程挂载 `/mcp`；设 0 时独立运行 `server.py` |
+| `ADMIN_TOKEN` | `/api/admin/*` 与 Provider 导入、同步要求 `X-Admin-Token`；留空时这些接口返回 403。不是全站鉴权 |
+| `MCP_INPROC` / `MCP_PATH` | 默认 `1`，与后端同进程挂载 `/mcp`；设 `0` 只取消挂载，不自动拉起独立服务 |
+| `MCP_TRANSPORT` / `MCP_HOST` / `MCP_PORT` | 独立 `server.py` 默认 `stdio`；选择 `http` 时默认监听 `0.0.0.0:8101` |
 | `BACKEND_HOST` / `BACKEND_PORT` | 监听地址和端口，默认 `127.0.0.1:8100` |
 
 `.env.example` 是示例，不是所有部署都应照抄的服务契约。完整可调项及范围以 Web 配置中心和 `backend/config.py` 注册表为准。
@@ -43,8 +51,8 @@
 
 - `vector_models_priority`：逗号分隔的分区 slug 或模型名，决定检索顺序；留空时只使用当前配置对应的分区。
 - `vector_models_exclude`：排除指定分区或模型，与优先级冲突时以排除为准。
-- 同一查询可使用多个分区，但同一个块只采用第一个命中的向量；不同模型的距离不混算。
-- `vector_coverage_min` 默认 1.0。分区没有覆盖全部主表块时会标记降级；FTS/子串仍可召回。
+- 同一查询可使用多个分区，同一块只计第一个通过版本核对的命中，不混算不同模型的距离。
+- `vector_coverage_min` 默认 1.0，按主表与分区匹配的 `(uid, md5)` 统计块覆盖率。设为 0 只关闭覆盖率告警，仍会跳过过期向量并报 `vector:stale_md5`。
 - 分区选择或覆盖不足不等于文档不存在。用 `/api/stats` 看分区覆盖，用 `/api/v2/status` 看源文件与索引覆盖。
 
 详细设计见[向量分区](VECTOR-PARTITION.md)。
@@ -52,7 +60,7 @@
 ### 更换或新增模型
 
 1. 将 `embed_model`、维度、输入类型和服务地址设为新契约。
-2. 普通增量索引只给**本轮变化文件**写新分区，不代表完整迁移。
+2. 普通增量只处理新增、变化和当前分区明确待补的文件，不代表完整迁移。
 3. 需要让新模型覆盖全部块时，先把它设为当前模型，再运行：
 
    ```bash
@@ -62,14 +70,59 @@
 4. 配置 `vector_models_priority` 选择目标分区，并检查覆盖率。
 5. 旧分区默认保留，便于回退；`--drop-old-vectors` 只清理目标模型自己的分区，默认关闭，不能当作通用清理命令。
 
-`--rebuild` 是**重建主表文本**的操作，向量分区不动；文件内容、提取配置与分块结果不变时 uid 保持稳定。它不是换模型的专用命令，也不应被描述成所有模型变化的唯一选择。
+`--rebuild` 重新提取两处来源的手册，在同盘暂存主表和当前分区。只有整份文档的块、正文和版本等均吻合且不在待补清单中，才复用当前分区的向量；其他模型分区保留原样。只想换模型时不必重提取。`embed_dimensions=0` 仅表示请求不发送维度，不是离线建库开关；写分区请设置明确的正维度。
+
+### 讯飞 MaaS：先建分区再切换
+
+已有库**不必先改线上模型**。以下命令与服务使用同一工作目录、`DB_PATH` 和入库锁；Docker 部署请在同一个后端容器中执行。预检和核验不访问上游。只有明确运行 `--build` 才会把 `chunks` 中的**全部文本（含外部来源手册）**提交给讯飞，须先确认这些内容允许外发。它不上传 PDF，不调用 OCR，不改 `settings.json`，不接管现有模型的凭据。
+
+```bash
+uv run python -m backend.vector_profile xfyun           # 只读预检
+# 单独为预建进程设置 XFYUN_API_KEY 后，确认有权外发全部索引正文才执行下一行
+uv run python -m backend.vector_profile xfyun --build   # 只建新分区，拒绝覆盖或提前选中
+uv run python -m backend.vector_profile xfyun --verify  # ready=false 时退出码非零
+```
+
+命令的标准输出是 JSON 报告，构建进度和错误发到标准错误。`--build` 必须完整拼写。检查时注意：
+
+- `source_keys_valid` 要求主表非空、UID 非空且唯一、每行有格式有效的原件 MD5。旧库即使可按 UID 查询，也不能省略切换核验所需的摘要。
+- `selected` 是当前已选分区。`target_configured=true` 表示优先级或默认模型已指向目标，建表后可能自动选用；即使现在 `selected` 为空或暂时排除了目标，预建仍会拒绝。
+- `ready` 要求同名契约唯一，模型、服务根地址、输入类型、向量类型和维度符合预期，声明块数、实际行数与逐块 `(uid, md5)` 覆盖均匹配。它不表示已选中或语义准确，也不验证同一原件重新 OCR 后的文字差异。若已存在不完整的同名分区，不要改名复用其它 Qwen 向量；核对来源后按[更换或新增模型](#更换或新增模型)走暂存重建。
+
+确认 `ready=true` 后再在维护窗口切换：保存旧配置和分区选择，停止旧进程，将 `recommended_settings` 中的模型和检索参数、配套的 `EMBED_API_KEY` 同时应用到服务，再启动并检查 `/api/stats` 及一次 `mode=vector` 查询。**不要给仍在使用旧地址的进程换上新密钥**。如果保留历史 `data/settings.json`，先核对其中的覆盖值和 `vector_models_exclude`；不要为了迁移而清除所有设置。回退时恢复原配置和配套密钥，旧分区无需重建。
+
+全新部署可直接配置以下环境值；不需要预建命令，正常入库即可。远程 OCR 需要另行启用并提供 `OCR_API_KEY`，仅配置向量不启用 OCR。
+
+```dotenv
+EMBED_BASE_URL=https://maas-api.cn-huabei-1.xf-yun.com/v2
+EMBED_MODEL=xop3qwen8bembedding
+EMBED_DIMENSIONS=768
+EMBED_INPUT_TYPE_DOC=
+EMBED_INPUT_TYPE_QUERY=
+VECTOR_MODELS_PRIORITY=xop3qwen8bembedding__768__
+RERANKER_MODEL=xop3qwen8breranker
+EMBED_BATCH=16
+EMBED_WORKERS=1
+MODEL_MAX_CONCURRENCY=1
+RERANK_POOL_MULT=4
+RERANK_POOL_FLOOR=24
+# 以下为可选的远程 OCR，启用后会外发候选页图
+# OCR_BACKEND=remote
+# OCR_API_BASE=https://maas-api.cn-huabei-1.xf-yun.com/v2
+# OCR_MODEL=xoppaddleocrv16
+# OCR_PROMPT=OCR
+# OCR_WORKERS=1
+```
 
 ## 4. 检索与缓存
 
-- `snippet_width` 控制返回片段目标宽度；`window_stride_div` 控制窗口定位精细度。
-- 候选池和重排池分别由 `cand_*`、`rerank_pool_*` 控制。修改它们会改变检索质量与上游载荷，应按[评测方法](BENCHMARKS.md#6-测试方法学)验证。
+`mode/rerank/detail/structured` 是请求参数，不写入配置。普通搜索默认混合召回并重排；只查本地同时传 `mode=fts` 和 `rerank=false`。证据查询默认就是这组参数，另开 `include_context` 才可能触发 OCR。`local_only` 只用于商品附件查询，不是全局离线开关。
+
+- `snippet_width`（默认 900）控制基础证据窗口及窗口重排输入；滑窗步长约为宽度除以 `window_stride_div`。`display_top_width`（默认 0）比它大时，按最终返回顺序扩展前两条证据，并同步更新引用。新窗口必须保留原有主副窗范围和必要表头，不能通过换块或移走原片段来扩窗。设为 1200 可以多保留一些上下文；不会把额外文字发给重排器，也不会绕过响应字节预算。
+- `page_peak_per_channel` 默认关闭。开启后，全文、型号子串和向量各自只计同页最高分，再合计三路分数；同页其余块仍可用于证据定位。长表格重复命中时可用该项做对照，暂不替换默认累加算法。
+- `cand_*` 控制每路召回。重排池取 `max(top_k × rerank_pool_mult, rerank_pool_floor)`；默认 `4 / 24`，`top_k=5` 时最多 24 页，`top_k=10` 时最多 40 页。`file` 或 `files` 限定时另有 `max(top_k × 4, 24)` 上限。不重排时不受重排池限制。恢复旧配置可设为 `8 / 64`。调整前按[评测方法](BENCHMARKS.md#6-测试方法学)比较候选覆盖及降级次数。
 - `max_per_doc` 限制同一文件结果数，跨型号比较时可避免单文档占满结果。
-- 查询缓存键包含影响结果的参数、表版本和分区选择。配置改变后不能继续返回旧参数的结果。
+- 查询结果按主表清单身份、请求范围和检索参数缓存。向量检索还核对所选分区的清单身份与查询契约；只更新分区或同路径替换同版本号的索引也会失效。查询向量缓存另区分服务地址、模型、输入类型、维度和查询文本。
 - `penalty_cover/penalty_toc_rev` 需内容特征才生效；有数值+参数/符号证据或模型原始相关性≥0.9时不罚，不把第1页一概当封面。
 - `block_sim_threshold` 仅为旧配置兼容保留，已停用；来源去重只折叠同 MD5 同页，不按标题/型号相似度选最新版。
 - **降级结果不缓存**，避免临时故障被固化到 TTL 内。
@@ -83,10 +136,12 @@
 |---|---|---|
 | `extract_workers` | 同时解析多少份本地文档，包含文本、表格和渲染 | 下一轮索引 |
 | `ocr_workers` | 整轮索引共享的 OCR 请求通路数，同一 PDF 也可多页并行 | 下一轮索引 |
-| `embed_batch` | 每次嵌入请求携带的块数 | 后续嵌入请求 |
-| `embed_workers` | 嵌入请求并发数 | 后续索引任务 |
+| `embed_batch` | 每批嵌入请求携带的块数 | 下一轮索引 |
+| `embed_workers` | 嵌入请求并发数 | 下一轮索引 |
 
-`extract_workers × ocr_workers` **不是**总 OCR 并发；实际请求上限由共享的 `ocr_workers` 决定。读页接口不属于索引 OCR 池。增加并发前应同时考虑 CPU、内存、服务商限流和本地 OCR 算力，不能只根据逻辑核数放大。
+`extract_workers × ocr_workers` **不是**总 OCR 并发。读页不属于索引 OCR 池；需要约束整台部署时，在所有相关进程启动前设置相同的 `MODEL_MAX_CONCURRENCY`，并让它们共享可写、支持独占文件锁的 `data/` 卷。启用后，入库嵌入、查询向量、重排、远程整页/区域 OCR 共用 `.model-slots/` 中的名额。只在网络调用期间持有，退避和本地解析不占名额，进程退出后由系统释放。不要在运行时删除这些锁文件。不同卷、关闭限流的进程、其他机器和本地 Paddle 服务不受此预算约束。它不是 QPS 限制，也不保证请求公平性。
+
+模型返回的重排编号须是请求位置的完整排列，分数须有限；异常时保留原召回顺序并报 `rerank` 降级。嵌入响应也校验数量、编号、维度、float32 分量及零向量，不缓存或写入不可信结果。
 
 ## 6. OCR 与文本提取
 
@@ -94,8 +149,10 @@
 - `ocr_min_chars` 是低文本候选线，不是“低于此值就一定 OCR”的硬规则。
 - `ocr_smart_filter` 结合整份文档的低文本分布、连续段、图片、矢量和页面文字位置，证据不足时保留 OCR；关闭后恢复仅按字数触发。
 - `min_chars_per_page` 是文档提取质量告警线，不是 OCR 触发线。
-- 改变策略不会自动重提取旧文件；需要由用户显式重跑指定文件或索引任务。
-- OCR 失败时读页保留可用原生文本并返回 `warnings`，错误提示不会冒充手册正文。
+- 改变策略不会自动重提取旧文件；需要由用户显式重跑指定文件或索引任务。入库和读页均用原生线框检测表格，不调用曾导致读页进程异常退出的 PyMuPDF 2.2 布局推理。无框表格可能只有原生文字，请核对页图。
+- 远程 OCR 必须正常结束。`OCR_TRUNCATED`、`OCR_INVALID_RESPONSE`、`OCR_LOW_QUALITY`、`OCR_EMPTY` 或 `OCR_FAILED` 时保留原生文本并报告告警。质检针对截断、明显重复、乱码和表格文字漂移，不能证明每个符号、条件或数值都正确。
+- `table_regions` 默认关闭。启用时按原生 PDF 的表头及词坐标核对数值列；无法确定的行不转表，出现 `TABLE_UNCERTAIN` 时回看页图。不会自动请求表格 OCR。对于明确的 Min/Typ/Max，数值逆序的行不产生结构化事实。启用后若要更新已索引的正文，请按需对指定文件运行 `--only`。
+- 独立区域识别只接受指定 PDF、物理页、原件摘要和一个裁剪框，要求 `table_regions=true`、`ocr_backend=remote`、`ocr_min_chars>0`。确认页图允许外发后，设置 `DIGEST` 为检索返回的 `snippet_ref.index_md5`，运行 `python -m backend.table_regions --file '目录/手册.pdf' --page 5 --expected-md5 "$DIGEST" --clip 46 99 566 215`。坐标单位为 **PDF 点**，不是 `/render` 的归一化坐标。仅发送裁剪区一次，用 `Table Recognition:` 识别，返回 Markdown 或拒绝原因，不写索引。合并、未知标签或错列时不自动猜测缺失值。
 
 策略与并发边界见[架构设计](ARCHITECTURE.md#5-索引构建流水线)。
 

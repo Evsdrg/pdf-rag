@@ -45,6 +45,16 @@ class TableFactsTest(unittest.TestCase):
         self.assertEqual(facts[1]["unit"], "mA")
         self.assertEqual(facts[1]["values"]["typ"], "2.5")
 
+    def test_reversed_limits_or_out_of_bounds_typical_skip_only_the_bad_row(self):
+        for numbers in ('3.6 | 3.3 | 2.5', '2.5 | 2.4 | 3.6', '2.5 | 3.7 | 3.6',
+                        '2.5 | - | 2.4', '- | 0 | -0.1', '1.00000000000000001 | 1 | -'):
+            with self.subTest(numbers=numbers):
+                text = TABLE.replace('1.62 | 1.80 | 1.98', numbers)
+                facts = table_facts.extract(row(text))
+                self.assertEqual([f['symbol'] for f in facts], ['IDD'])
+        text = TABLE.replace('1.62 | 1.80 | 1.98', '-1.30 | -1.25 | -1.25')
+        self.assertEqual(table_facts.extract(row(text))[0]['values']['min'], '-1.30')
+
     def test_same_parameter_different_conditions_are_not_merged(self):
         text = """| Parameter | Unit | Conditions | Value |
 |---|---|---|---|

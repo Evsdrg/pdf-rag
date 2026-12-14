@@ -1,60 +1,85 @@
 # MCP / Agent 返回协议
 
-本文记录 MCP 与唯一 REST 查询/读取接口 `/api/v2/*` 的返回契约。旧 `/api/search`、`page/pages/outline/grep/files/categories` 已移除，不保留兼容别名；Web 和 pi 扩展示例都使用统一协议。索引、配置、数据包管理及原文件下载接口不受此移除影响。
+MCP 提供 **16 个只读工具**，与 REST 共用手册查询、原件读取和 Provider 查询逻辑。只读指不改手册、索引或配置，不等于每次都离线。文本工具返回单份 JSON 文本（`schema_version: 2`），不在 `structuredContent` 里重复；页图另带图片块。路径和请求参数见 [HTTP API 参考](HTTP-API.md)。
 
-## 1. 返回与错误
+## 1. 从型号查到原文
 
-文本工具返回一份 JSON 文本，含 `schema_version: 2`。不同时复制到 `structuredContent`，避免重复载荷。
+### 先确认是哪一颗器件
 
-- 单页：`file/kind/page/page_basis/total_pages/text/ocr/warnings`。
-- 多页、章节：`file/kind/page_basis/total_pages/pages[]`；单页越界在该项内返回 `error`，其余项继续。
-- 文件列表：`files/count/total/truncated/next_cursor`。
-- 目录：`outline/count/total/truncated/next_cursor`；条目含 `section_id`。
-- 精确查找：`results/count/total`，一项对应一页，内含 `contexts[]`。
-- 搜索：`results/count/degraded/notice/warnings/identity/vector_partitions/structured/timings_ms/upstream/cached/counts`。
+`pdf_rag_resolve_part(query, provider="", limit=20)` 默认只查本地。按完整商品号可通过绑定找回已索引的普通 PDF，即使文件名不含商品号。只有明确传 `provider` 才另查商城。`query` 为 1–200 个字符，`limit` 为 1–30。
 
-搜索可选参数 `structured=true` 启用默认关闭的无模型实体桥实验；`structured` 响应对象
-只表示本次桥接的运行诊断，不是抽取事实或答案置信度。省略或设为 false 时不构建实体桥；
-共享词法、来源保全与页面惩罚仍走当前修正版，不承诺与历史版本排序相同。
+按型号或商品号比对，不区分大小写。**有精确匹配就只留精确候选，再判歧义，最后按上限截取**。例如查 `ABC123` 不会把 `ABC123B` 混入精确结果；若两个商品号都对应 `ABC123`，即使 `limit=1` 也不是唯一命中。
 
-`pdf_rag_search.files` 可传最多 50 个逻辑文件路径，进行精确手册集合过滤。省略时不限定文件，`files: []` 表示零命中（对应 REST 的 `files=`），不会退回全库。原有 `file` 参数仍是字面子串，二者可同时使用。`external/...` 路径定位 `EXTERNAL_ROOT` 中的手册。等待共享检索时若收到 `SEARCH_INVALIDATED`，说明索引或缓存已重置，应重新发起查询。
+- `resolution=exact`：唯一精确的型号或商品候选；`partial`：只有一个近似候选；`not_found`：没有候选。`ambiguous` 表示多个候选、商城截断或型号冲突等，按品牌、封装、商品号核实。`candidates[].exact` 只判断查询是否精确命中型号或编号。
+- **手册另判**：顶层与每个候选都有 `manual_resolution=not_found|unique|ambiguous` 和 `manual_count`，分别按全部匹配候选、单个候选关联的不同索引路径计，均在截断前判断。存在多条路径时提示 `MANUAL_AMBIGUOUS`，不改变型号的 `resolution`。即使版本标签相同或可能是内容副本，也不能据此认定同一厂商、同一订购行。`unique` 也不保证原件仍可读。
+- `total` 仍是筛选后的候选数。`candidates[].files` 仍为路径字符串数组（每项至多 50 份，省略数见 `files_omitted`），`file_versions` 是同序索引版本提示，`""` 表示未知。不要按顺序、版本大小或截断后的可见数量替用户选择。空列表不是全库搜索的理由。
 
-`provider_search`、`provider_part`、`provider_documents` 是独立的在线数据源工具，分别搜索候选、读取明确商品的详情、列出附件和本地绑定。只有启用的 Provider 才能请求；LCSC 默认关闭并且不会启动探测。它们不是手册检索通道，获取具体技术证据仍应使用 `pdf_rag_search/read_page`。
+### 再查证据
 
-`provider_documents` 只读。下载与入库通过 Web 管理界面执行并校验 `X-Admin-Token`；MCP 不暴露写工具。
+`pdf_rag_find_evidence` 默认 `mode="fts"`、`rerank=false`、`include_context=false`，返回 `evidence[]`，不生成答案。`top_k` 默认 3、最多 5。`model_no` 按完整型号匹配，不区分大小写，与 `category`、`files` 取交集；型号对应超过 50 份时先缩小范围。
 
-预期错误为 `error: {code, message, details}`。MCP 同时设置 `isError`；HTTP v2 映射为 4xx/5xx。常见码：`FILE_NOT_FOUND`、`PAGE_OUT_OF_RANGE`、`INVALID_ARGUMENT`、`INVALID_CURSOR`、`STALE_CURSOR`、`CATEGORY_NOT_FOUND`、`INDEX_NOT_FOUND`、`UNSUPPORTED_FORMAT`。未预期错误只返回安全摘要，细节留服务日志。HTTP 参数类型校验仍由 FastAPI 返回标准 422。
+指定 `model_no` 时，`manual_resolution/manual_count` 按上述交集计算，而不是按前 `top_k` 条计算。零路径不放宽；同型号还有多份手册时返回成功响应，但 `count=0`、`evidence=[]`，`warnings` 含 `MANUAL_AMBIGUOUS`。`manuals[]` 列出待选的 `file/model_no/version/c_id`，受 50 条及总字节预算限制。即使 `truncated=false`，也要按 `continuation={type:"refine_query",reason:"manual_ambiguous"}` 确认范围，不能将无证据当作参数不存在。
 
-OCR 失败保留可用原生文本并在 `warnings` 中给出 `OCR_FAILED`；错误提示不充当原文。`ocr` 表示实际选用了 OCR 文本，不是上游健康状态。
+例如 `ABC123` 的 `resolution=exact`、`manual_count=2`，先确认用户要的是哪家厂商、哪一修订，再传 `model_no="ABC123", files=["chips/vendor-A/ABC123_rev1.pdf"]` 重查。版本文字不是精确选择器，`top_k=1` 也不消歧。若要比较版本，每次只传一份文件，分别引用参数、单位和适用条件。无 `model_no` 时也检查指定文件集、查询中识别的型号或实际命中型号是否存在同型号歧义；不把自由文本当作精确筛选器。探索跨文档候选仍用 `search`/`grep`。
 
-## 2. 输出预算与续读
+每条证据的 `version` 和 `c_id` 是索引提示，未知时为空字符串，不代替原件摘要。
 
-- 文件列表默认 30、最多 100 项，可筛选 `category/file/model_no/kind`；`file/model_no` 是大小写不敏感的字面子串。
-- 目录默认两级、60 项，可用 `max_level=6` 展开；最多 100 项。
-- 单页、多页、章节的 `max_chars=0` 默认使用 `page_max_chars` 配置（初始8000），实际预算最高12000；也可显式指定256–12000。多页是整次预算，不是每页预算。
-- `read_pages` 最多指定 50 页，支持 `62,63`、`62-65`，先校验容量再展开范围。
-- 列表、目录、精确查找和文档读取另有 32000 字节 JSON 上限，Unicode 和转义字符按真实序列化大小计。
-- 搜索过大时保留排序靠前结果，并返回 `omitted_results` 和缩小查询提示；不声称结果完整。
+每条的 `text` 是**索引片段**。即使不取上下文，也会核对原件 MD5、能否打开和页号范围；通过才返回 `source_verified=true`、`file/page/page_basis` 与 `snippet_ref`。缺摘要（`SOURCE_UNVERIFIED`）、缺原件、原件变化或页码越界的命中会被跳过，原因见 `warnings`，因此 `count` 可能为零。核验版本不等于确认参数值或适用条件。
 
-`truncated=true` 时，保持文件/页码/章节或筛选条件不变，原样传回 `next_cursor`。游标绑定进程、数据版本和请求范围，不能自行构造；服务重启后重新从首批读取。索引、文件或提取配置变化返回 `STALE_CURSOR`。
+`include_context=true` 才回读 `context[]`，可能触发 OCR。按页号返回前页末尾（`basis=end`）、命中页、后页开头（`basis=start`）的摘录，各最多 500 字，只取存在的页。逐页看 `truncated/ocr/warnings`，不要把摘录当完整页。
 
-同版本的按需页提取有短期有界缓存（5 分钟、64 项、16 MB），用于避免续读重复 OCR；失效后重新读取不保证复用旧 OCR 调用。
+`snippet_match` 单独说明索引片段和**命中页回读文本**的对应关系，不是 OCR 正确率：
+
+- `not_checked`：默认未回读，不能用 `source_verified` 代替文字核对。
+- `exact`：完整片段出现在回读文本中，按片段中心摘录（`basis=snippet`）。
+- `anchor_only`：只找到含查询词、在该页唯一的相同整行，围绕这行摘录（`basis=anchor`）。未核对整段，仍需看表头、单位和条件。
+- `not_matched` 或 `no_text`：分别报 `SNIPPET_NOT_MATCHED`、`PAGE_TEXT_EMPTY`，返回页首或空摘录。可能是格式变化、扫描页或提取错误，不能据此断定换版。PDF 请用同一 `file/page` 和 `expected_md5=snippet_ref.index_md5` 调用 `pdf_rag_render_page` 核对。
+
+### 需要在线资料时
+
+`pdf_rag_list_providers` 只读本地注册表。`enabled` 是在线开关，`capabilities` 是适配器实现的能力（`search/product/price_stock/attachments/download/import/sync`），不代表上游健康或授权。立创 `lcsc` 默认关闭。
+
+- `pdf_rag_provider_search` 按需查商品候选，不替调用方消歧；`pdf_rag_provider_part` 查明确商品的详情、价格和库存。
+- `pdf_rag_provider_documents` 默认查在线附件和本地绑定，不下载。已知确切商品号（如 `C123`）时传 `local_only=true`，即使在线开关关闭也只读 `local_documents`，`attachments` 为空。分别看 `exists` 和 `indexed`，不能拿型号代替商品号。
+- 附件导入、外部同步走 Web / REST 管理端，不是 MCP 工具。商品信息不替代手册证据。
+
+## 2. 检索范围、输出预算与续读
+
+`pdf_rag_list_categories` 返回 `categories/subcategories`；一级按分类名，多级按完整目录前缀（外部手册保留 `external/`）。`pdf_rag_list_files` 默认 30、最多 100 项，可筛选 `category/file/model_no/kind`；这里的 `file/model_no` 是不区分大小写的子串。`pages_basis=indexed_max_page` 表示最大已索引页号，不是原件总页数。
+
+`search`、`grep` 和 `find_evidence` 的 `files` 是最多 50 个精确逻辑路径。省略不限，`[]`（REST 单独的 `files=`）表示零命中；不接受空路径与实际路径混传。搜索和 grep 还可用 `file` 做区分大小写的字面子串过滤，`%`、`_` 不是通配符。各条件同时生效。
+
+`pdf_rag_search` 的 `query` 为 1–200 个字符，`top_k` 默认 5、范围 1–20，`max_per_doc=0` 沿用配置。MCP 和 REST 的选择一致：
+
+| 参数 | 语义 |
+|---|---|
+| `mode` | 默认 `mixed`；`fts` 走全文与型号子串，`vector` 走向量 |
+| `rerank` | 默认 `true`，独立于召回方式。只查本地需同时用 `mode="fts"` 和 `rerank=false` |
+| `detail` | 默认 `standard`；`compact` 省略打分、检索轨迹和计时等诊断，保留引用、身份提示和降级信息；`debug` 另带实际开关、文件范围计数和 `debug.vector_stale_hits` |
+| `structured` | 默认 `false`。显式开启无模型实体桥只补充检索线索，不关闭原有向量或重排调用 |
+
+先看顶层 `truncated` 和 `continuation`，不要把所有截断都当成翻页：
+
+- `type=cursor`：文件、目录、grep、单页、多页和章节可续读。保持范围不变，把 `next_cursor` 原样传作 `cursor`。游标绑定进程、请求范围与版本；重启或换进程后从首批重读。
+- `type=refine_query`：搜索、型号解析和证据查询**不接收游标**。改用更精确的型号、商品号或 `files/category` 重查。搜索因响应预算截断时还给出 `reason=response_budget`、`omitted_results` 和 `continuation_hint`，可改用 `compact`。`top_k` 本身不是全库匹配总数。
+- 无需继续时 `continuation=null`。上述接口按序列化后的 JSON 控制在 32000 字节内；单项或必要元数据过大时可能返回 `ITEM_TOO_LARGE` 或 `RESPONSE_TOO_LARGE`。
 
 ## 3. 章节与来源引用
 
-`pdf_rag_get_outline` 返回的 `section_id` 可直接传 `pdf_rag_read_section`，同名标题仍有不同标识。
+`pdf_rag_read_page` 返回 `file/kind/page/page_basis/total_pages/text/ocr/warnings`。页号从 1 开始：PDF 为物理页（`physical`），Markdown 按一级标题分页（`h1_section`），围栏代码块中的 `#` 不算标题。`pdf_rag_read_pages` 接受 `62,63`、`62-65` 等写法，最多 50 页。部分越界只在相应 `pages[]` 项返回 `error`；**全部越界则整次失败**（`PAGE_OUT_OF_RANGE`，HTTP 400）。
+
+单页、多页与章节共享同一预算规则：`max_chars=0` 取 `page_max_chars`（初始 8000，实际最高 12000），也可显式指定 256–12000。一次请求共用预算，不是每页一份。OCR 失败保留可用原生文本并报 `OCR_FAILED`；`ocr` 表示实际用了 OCR 文本。同一修订版的提取和摘要短期缓存（5 分钟、64 项、16 MB），续读不保证永远免 OCR。
+
+**按索引版本回读**：把搜索的 `snippet_ref.index_md5` 或 grep 的 `results[].index_md5` 原样传作 `expected_md5`（32 位十六进制）。单页、多页、章节和页图均支持，续读也应带上。通过后返回 `source_md5`，不一致报 `SOURCE_CHANGED`（HTTP 409）。省略则读当前原件，不保证与索引同版；文件名中的 `version` 不能代替摘要。
+
+`pdf_rag_get_outline` 默认两级、60 项，最多六级、100 项。把 `outline[].section_id` 传给 `pdf_rag_read_section`，同名标题仍有不同标识。
 
 - Markdown：按标题层级读取，包含子节，不包含下一个同级或上级标题。
 - PDF：按书签页范围读取，`section_basis=bookmark_pages`；相邻书签共享物理页时可能包含相邻节，不伪称页内精确定位。无书签不自动推断章节。
 
-搜索的 `snippet` 使用经过保守展示处理的窗口，并提供 `snippet_ref`：`chunk_id/index_md5/start_offset/end_offset/offset_basis/truncated_before/truncated_after/table_header/warnings`。偏移基于索引块，不是实时读页或图像坐标。展示可有限扩展到行边界、移除无意义控制字符，但不会猜测修复单位、公式、乱码；默认检索送重排器的窗口不因此改变。
+搜索的 `snippet_ref` 含 `chunk_id/index_md5/start_offset/end_offset/offset_basis/truncated_before/truncated_after/table_header/warnings`。偏移基于索引块，不是实时读页偏移或图像坐标。窗口尽量保留完整行和连续表头，清理无意义控制字符，不猜测修复单位、公式或乱码。
 
-`structured=true` 时主证据优先使用完整 `snippet_width` 预算，尽量贴齐完整行；只有余量足够
-且副窗新增查询证据时才加入第二窗，不均分预算、不为副窗截掉主证据条件。
-`evidence_refs[]` 分别提供每个窗口的块偏移及组合片段内的 `snippet_start/snippet_end`；
-`snippet_ref` 保留第一窗引用用于旧调用方，不能用它解释整个多窗片段。连续 Markdown 表头
-可加入窗口预算，不继承已经结束的表格。开启 `rerank_on_window` 时重排正文与最终 `snippet`
-完全一致（可另外前置文档身份行）；关闭该设置时仍显式使用整代表块重排。
+主证据优先使用 `snippet_width` 预算；仅在有余量且副窗增加查询证据时才补第二窗。`snippet_ref` 只引用第一窗。`structured=true` 时另有 `evidence_refs[]`，逐窗提供块偏移及组合片段内的 `snippet_start/snippet_end`。开启 `rerank_on_window` 时重排使用基础窗口正文（可前置文档身份行）；关闭则用整代表块重排。`display_top_width` 大于 `snippet_width` 时，最终前两条结果在保留原证据范围和必要表头的前提下扩窗，引用随展示片段更新，不影响重排。
 
 同 MD5、同物理页的候选可折叠，优先引用查询指定身份；不同字节的同型号/相似标题文件
 不会自动合并版本。结果可含最多四个 `source_aliases`（`file/model_no/index_md5/scope=same_bytes`）
@@ -78,15 +103,21 @@ OCR 失败保留可用原生文本并在 `warnings` 中给出 `OCR_FAILED`；错
 它是保守的行列投影，不是完整参数数据库，不推断缺列、修复 OCR 或数值换算；
 缺失/破损表回退原文。事实可不在 snippet 窗口内，需单独按来源核对。
 
-`grep` 按文件/页聚合，每页最多五个不同上下文；同一索引块内重叠的窗口合并成连续文本，正文和表格的确定重复可合并，不同条件行与远离的内容区域保留。`indexed_matches` 是索引文本出现次数（可能包含正文/表格重复和分块重叠），不等于印刷页次数；`omitted_contexts` 只统计超出五个而未返回的窗口，`contexts_truncated` 表示确有窗口未展示。最多返回 100 页，可用游标继续。
+`pdf_rag_grep` 只查本地索引，`pattern` 为 1–300 个字符。`match_mode` 选法：
 
-向量通道成功但无命中是正常空召回，不是服务故障。降级按全文、子串、嵌入、分区、维度、覆盖率、重排区分，空结果仍给出诊断；不缓存降级结果。
+- `literal`：原样查 `AT+MODE` 等文本，`+` 不用转义。
+- `symbol`：查 `VDD_IO` 也能命中 `VDD IO`，只有下划线和连续空白等价，其他字符按字面处理。
+- `regex`（默认）：保留正则语义，特殊字符需转义。`flex_separator` 仅在此模式可调，默认 `true`，设为 `false` 使用原正则。
 
-`timings_ms` 是本次请求的阶段耗时（毫秒），可能包含 `result_cache_lookup`、`fts`、`substring`、`vector`、`structured`、`candidate_finalize`、`rerank`、`result_render` 和 `total`；未执行的阶段不出现。命中结果缓存时只保留本次缓存查找与总耗时，不复用原请求的阶段耗时。`upstream` 只报告本次请求的嵌入/重排调用次数、尝试次数、重试次数和累计耗时，以及查询向量缓存命中/未命中计数；不包含查询文本、正文、密钥或服务地址。它是性能诊断，不是上游可用性探测，也不代表答案质量。
+`max_hits` 按命中页计（默认 20，最多 100），`context` 指匹配前后各取多少字符（默认 60，范围 0–500）。`results[]` 每项一页，带 `index_md5`；旧索引无摘要或同页命中混有不同版本时可能为 `null`。`contexts[]` 最多五个不同窗口，含块标识和偏移；同块重叠窗口合并。`indexed_matches` 含正文/表格重复和分块重叠，不等于印刷页次数。`omitted_contexts` 只统计超出五个的窗口，`contexts_truncated` 不等于还有下一页。
+
+向量通道成功但无命中是正常空召回。降级看 `degraded/notice/warnings`；`vector:stale_md5`（`VECTOR_STALE_MD5`）表示向量与主表版本不符，已跳过。降级结果不缓存。`identity` 的 `unconfirmed` 表示返回文档未确认该型号，重排分不是答案正确率。
+
+`standard/debug` 下，`timings_ms` 只列实际执行的阶段。混合检索的向量与本地召回有重叠，不能把各段相加当作 `total`。命中结果缓存只计本次查找与总耗时；等待同一冷查询会有 `result_cache_wait`，不算缓存命中。`upstream` 只统计本请求的嵌入/重排调用、尝试、重试、耗时和查询向量缓存命中/未命中；不含正文、凭据或服务地址。
 
 每次检索还会在服务端写一行 `retrieval_timing {json}` 日志，字段与响应中的计时同源，另带 `mode/rerank/structured/cached/degraded`；不含查询文本、文件名或正文。可用 `tools/timing_report.py` 汇总 p50/p95，默认排除结果缓存命中。
 
-`status` 中 `source_files` 是源目录内 PDF/Markdown 数，`indexed_files` 是索引文件数；
+`pdf_rag_status` 中 `source_files` 是源目录内 PDF/Markdown 数，`indexed_files` 是索引文件数；
 `unindexed_files` 和 `missing_source_files` 分别表示未索引文件与失效索引引用。按格式计数、
 最多五个示例帮助定位，不返回整份差异清单。`source_status` 表示本次目录扫描是否完成；
 `last_ingest_status=unknown` 明确表示没有可用的入库时间记录。状态只读本地文件名和真实调用历史，
@@ -99,21 +130,20 @@ OCR 失败保留可用原生文本并在 `warnings` 中给出 `OCR_FAILED`；错
 - `status` 为 `ok` / `degraded` / `missing` / `unknown`；`degraded` 时逐条给出 `warnings[].code`。
 - `fts_index` 与 `vector_partitions[].indices` 列出实际存在的索引；缺失会报
   `FTS_INDEX_MISSING` / `VECTOR_MISSING` / `VECTOR_INDEX_MISSING`（后者意味着向量检索退化为暴力扫描）。
+  `vector_partitions[].selected` 表示当前配置是否选中了这个物理分区。已有分区却一个也没选中时会报 `VECTOR_NO_PARTITION`，先检查模型名称（含厂商前缀）、维度、输入类型和分区优先级/排除项，不要直接重算全库。已选分区中只有部分物理表存在时会报 `VECTOR_PARTITION_UNAVAILABLE`。
   FTS 元数据读取失败返回 `FTS_INDEX_UNAVAILABLE`，不会把未知状态当成健康。
-- `fragmentation_ratio` = 索引目录体积 / 真实数据体积（含向量列）。超过 4 倍报
+- `fragmentation_ratio` = 活动索引体积 / 真实数据体积（含向量列）。不计重建现场和数据包迁移的暂存、备份。超过 4 倍报
   `INDEX_FRAGMENTED`，提示可用 `tools/compact_index.py` 合并历史版本。
   数据量低于 1MB 时不判碎片，避免小索引的固定开销造成误报。任一分区不可读时返回
   `DATA_SIZE_UNAVAILABLE`，不使用部分体积计算碎片比。
-- `last_ingest` 带上次索引的 `added/removed/chunks/elapsed/skipped`；`skipped` 是保留路径与
-  `skipped_omitted` 之和，示例仍有界。有跳过时报告 `FILES_SKIPPED`，表示这些文件未产生文本、没有进入索引。
-- `entity_snapshot` 只表示快照文件存在及其大小/时间；实际是否复用仍需通过表目录和版本指纹校验，
-  失配时会重建，不能把文件存在等同于必然秒级启动。
+- `last_ingest` 带上次入库的 `status/total_files/added/removed/chunks/elapsed/error_count/skipped`。`partial` 或 `failed` 报 `INGEST_INCOMPLETE`；`skipped` 含 `skipped_omitted`，无文本跳过另报 `FILES_SKIPPED`。恢复步骤见[运维手册](OPERATIONS.md#13-写入中断后怎样恢复)。
+- `entity_snapshot` 只表示快照文件存在及其大小/时间；复用还须通过缓存格式、主表版本和 Lance 清单指纹校验。
 
 采集失败不会让 `status` 整体失败：返回 `HEALTH_UNAVAILABLE` 并把其余字段照常给出。
 
 ## 5. 按需页图
 
-`pdf_rag_render_page(file, page, clip?, max_size=1600)` 在本地用 MuPDF 渲染 PDF，一次一页，不调用 OCR、视觉、嵌入或重排服务。
+`pdf_rag_render_page(file, page, clip?, max_size=1600, expected_md5?)` 在本地用 MuPDF 渲染 PDF，一次一页，不调用 OCR、视觉、嵌入或重排服务。
 
 - `clip=[x0,y0,x1,y1]` 为当前页面方向的归一化坐标，需满足 `0≤x0<x1≤1`、`0≤y0<y1≤1`。
 - 最长边 256–2400 像素，默认 1600；JPEG 不超过 2 MB，必要时自动缩小。
@@ -121,37 +151,27 @@ OCR 失败保留可用原生文本并在 `warnings` 中给出 `OCR_FAILED`；错
 - `GET /api/v2/render` 返回 JPEG 二进制，引用 JSON 位于 `X-PDF-RAG-Metadata`，不落盘、不缓存响应。
 - Markdown 不支持页图；是否能消费图片取决于客户端及其模型能力。
 
-## 6. HTTP 对照与客户端
+## 6. 错误与客户端
 
-MCP 与 `/api/v2/*` 共用领域入口，参数名基本相同；`render.clip` 在 HTTP 查询中用 JSON 字符串表示。
-搜索的 `mode/rerank` 仅REST暴露，MCP `pdf_rag_search` 使用默认混合召回与重排，不能向它传
-`mode=fts/rerank=false`。需要确保不调用上游的验收应走REST显式FTS/无重排，或MCP的grep/文件列表；
-`structured=true`只保证实体桥本身不请求模型，不会关闭默认搜索中的向量/重排。
-完整端点清单和管理接口见[HTTP API 参考](HTTP-API.md)，本文不重复维护另一份端点表。
+预期错误为 `error: {code, message, details}`，MCP 同时设置 `isError`。REST 只读查询按错误映射状态码，FastAPI 类型校验仍返回标准 422。管理端错误另见 [HTTP API 参考](HTTP-API.md)。
 
-Web 与 pi 使用同一结构，不猜测旧数组响应。pi 安装与工具说明见[客户端文档](../clients/pi/pdf-rag-pi/README.md)。
+| 情况 | 处理 |
+|---|---|
+| 400 `INVALID_ARGUMENT`、`PAGE_OUT_OF_RANGE`、`CATEGORY_NOT_FOUND` | 检查参数、原件页数和类别；不要用索引中的最大页号推算物理页数 |
+| 400 `INVALID_CURSOR` / `STALE_CURSOR` | 游标不属于本请求，或数据、提取配置已变。重读首批，章节标识失效则重新取目录 |
+| 400 `INDEX_NOT_FOUND` / 404 `FILE_NOT_FOUND` | 区分缺索引与缺原件，分别检查索引和来源目录 |
+| 409 `SOURCE_CHANGED` | 原件与指定摘要不符。确认版本、补回原件或重索引后再查，不要去掉摘要拼接两版内容 |
+| 409 `SEARCH_INVALIDATED` | 检索期间索引或配置重置，重新发起查询，不沿用旧候选 |
+| 500 `INTERNAL_ERROR` | 响应仅含安全摘要，细节看服务日志 |
+
+Web 与 pi 使用统一协议，不猜测旧数组响应。pi 安装与工具说明见[客户端文档](../clients/pi/pdf-rag-pi/README.md)。
 
 ### 传输无状态与会话
 
-MCP 的 Streamable HTTP 传输按 **无状态**（`stateless_http=True`）运行，内嵌模式与独立
-`server.py` 两种形态一致。服务端不分配、也不校验 `Mcp-Session-Id`，每个请求自包含。
+内嵌和独立的 Streamable HTTP 都按 `stateless_http=True` 运行，不分配或校验 `Mcp-Session-Id`。工具不使用 sampling、elicitation、进度通知或资源订阅；重启后无需因旧会话重新 `initialize`。**会话无状态不表示游标跨进程有效**：游标和章节标识由当前进程签名，多副本部署需让同一次续读落在同一进程。
 
-这样选的依据是代码事实：十三个工具都不接收 FastMCP 的 `Context`，不使用 sampling、
-elicitation、进度通知、资源订阅或服务端主动推送；续读游标本身是带 HMAC 签名的
-自包含结构（见 `backend/agent_paging.py`），跨请求不需要服务端记忆。会话不承载任何业务语义。
-
-此前的有状态模式只在进程内存里保存会话，容器重启或空闲超时后，客户端继续使用旧的
-`Mcp-Session-Id` 会收到 `404` + `{"code":-32600,"message":"Session not found"}`。
-改为无状态后，重启、重连和多副本都不再需要重新 `initialize`。
-
-代价是服务端无法再主动联系客户端，即 sampling、elicitation、进度与订阅不可用。
-本服务不提供这些能力，因此无功能损失；若将来要加，需同时改回有状态并重新评估部署形态。
-
-客户端地址应写成带尾斜杠的 `/mcp/`。请求 `/mcp` 会收到 `307` 重定向到 `/mcp/`，
-不跟随重定向的客户端会失败。
+内嵌地址写成 `/mcp/`。`/mcp` 会 `307` 重定向到 `/mcp/`，不跟随重定向的客户端会失败。
 
 ## 7. 离线验收
 
-`tests/test_agent_protocol.py`、`test_agent_paging.py`、`test_agent_search.py`、`test_snippet.py` 覆盖 MCP 载荷、续读、版本失效、章节、OCR 回退、页图、空召回和来源偏移。`tests/test_mcp_stateless.py` 直接打 ASGI 传输层，断言不返回 `Mcp-Session-Id`、重复 `initialize` 均成功、携带任意旧 session id 仍返回 200（有状态模式下该用例会得到 `-32600 Session not found`），并保持 13 个工具契约与 `structured` 默认 false；provider 查询仅在功能启用且用户调用时访问上游。夹具为临时文档，模型为确定性替身；协议测试禁网络连接。pi 扩展的适配测试在 `clients/pi/pdf-rag-pi/tests/`。
-
-这些测试不等于新的端到端检索质量分数。真实语料排序质量仍以 [BENCHMARKS.md](BENCHMARKS.md) 的评测方法为准，不以协议测试宣称准确率提升。
+`tests/test_mcp_stateless.py` 核对无状态传输、工具数量和只读声明；`tests/test_query_experience.py` 对照 REST 与 MCP 的本地查询，`tests/test_source_versions.py` 验证原件变更与越界，`tests/test_openapi_contract.py` 核对实际载荷和 OpenAPI。测试用临时文档和确定性替身，不以协议通过宣称检索准确率提升。质量评测方法见 [BENCHMARKS.md](BENCHMARKS.md)。

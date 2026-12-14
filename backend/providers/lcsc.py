@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -12,7 +13,15 @@ from urllib.parse import quote
 
 import httpx
 
-from .base import Provider, ProviderBusinessError, ProviderError, ProviderRequestError, ProviderResponseError
+from .base import (
+    Provider,
+    ProviderBusinessError,
+    ProviderHTTPError,
+    ProviderRequestError,
+    ProviderResponseError,
+    ProviderTransportError,
+    safe_external_name,
+)
 from .cache import ProviderCache
 from .lcsc_client import LCSCClient
 from .models import (
@@ -32,7 +41,7 @@ ITEM_PAGE_URL = "https://item.szlcsc.com/"
 ATTACHMENT_HOST = "https://atta.szlcsc.com"
 
 _C_NUMBER_RE = re.compile(r"(?<![A-Z0-9])C\d+(?![A-Z0-9])", re.IGNORECASE)
-_EXACT_C_NUMBER_RE = re.compile(r"C\d+", re.IGNORECASE)
+_EXACT_C_NUMBER_RE = re.compile(r"C[0-9]{1,31}", re.IGNORECASE)
 _PDF_DES_ID_RE = re.compile(rb'pdfDESProductId"\s*:\s*"([A-Fa-f0-9]+)"')
 
 
@@ -245,7 +254,8 @@ class LCSCProvider(Provider):
         retries: int = 2,
         backoff_seconds: float = 0.2,
         sleep: Callable[[float], None] = time.sleep,
-        cache: ProviderCache | None = None,
+        cache: ProviderCache[LCSCCandidate] | None = None,
+        identity_cache_ttl_seconds: float = 300.0,
         detail_cache_ttl_seconds: float = 1800.0,
         price_stock_cache_ttl_seconds: float = 300.0,
         cache_max_entries: int = 512,
@@ -268,6 +278,7 @@ class LCSCProvider(Provider):
         if cache is not None and clock is not None:
             raise ValueError("clock is only accepted when constructing the cache")
         cache_options: dict[str, Any] = {
+            "identity_ttl_seconds": identity_cache_ttl_seconds,
             "detail_ttl_seconds": detail_cache_ttl_seconds,
             "price_stock_ttl_seconds": price_stock_cache_ttl_seconds,
             "max_entries": cache_max_entries,
@@ -275,6 +286,22 @@ class LCSCProvider(Provider):
         if clock is not None:
             cache_options["clock"] = clock
         self.cache = cache if cache is not None else ProviderCache(**cache_options)
+
+    supports_sync = True
+
+    def exact_product_id(self, query: str) -> str | None:
+        value = super().exact_product_id(query)
+        return _standalone_c_number(value) if value else None
+
+    def import_paths(self, product_id: str, model: str, sha256: str) -> tuple[str, str]:
+        code = self.validate_product_id(product_id)
+        if not isinstance(model, str) or not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            raise ProviderRequestError("Invalid import model or SHA-256")
+        model_safe = re.sub(r"[^A-Za-z0-9.+-]+", "_", model).strip("._") or code
+        filename = safe_external_name(f"{code}_LCSC_{model_safe}_规格书.pdf", f"{code}_规格书.pdf")
+        collision = safe_external_name(f"{sha256[:12]}_{filename}", f"{code}_manual.pdf")
+        directory = f"external/LCSC/{code}"
+        return f"{directory}/{filename}", f"{directory}/{collision}"
 
     def search(
         self,
@@ -286,6 +313,13 @@ class LCSCProvider(Provider):
         stock: bool = False,
     ) -> ProductSearchResults:
         products = self._search_products(query, limit=limit, page=page, sort=sort, stock=stock)
+        # An unfiltered, complete page can supply the identity of a subsequently
+        # selected code. Never map an MPN to one of its (possibly many) matches.
+        if page == 1 and not sort and not stock and len(products) < limit:
+            counts = Counter(item.code for item in products)
+            for item in products:
+                if counts[item.code] == 1:
+                    self.cache.identities.set(item.code, item)
         return ProductSearchResults(
             query=query.strip(),
             candidates=products,
@@ -334,16 +368,19 @@ class LCSCProvider(Provider):
             cached = self.cache.details.get(cached_code)
             if cached is not None:
                 return cached
-        candidate = self._resolve_search_product(query)
-        cached = self.cache.details.get(candidate.code)
-        if cached is not None:
-            return cached
-        detail_url = DETAIL_URL + quote(candidate.product_sign_id, safe="")
-        payload = self._client.get_json(detail_url)
-        result = _business_result(payload, "product detail")
-        detail = _parse_detail(result, candidate)
-        self.cache.details.set(candidate.code, detail)
-        return detail
+        return self._detail(self._resolve_search_product(query))
+
+    def _detail(self, candidate: LCSCCandidate) -> ProductDetail:
+        def load() -> ProductDetail:
+            url = DETAIL_URL + quote(candidate.product_sign_id, safe="")
+            payload = self._client.get_json(url)
+            return _parse_detail(_business_result(payload, "product detail"), candidate)
+
+        # A direct PDF can itself carry a short-lived signature. Such responses
+        # may be shared by concurrent readers, but not reused for a later import.
+        return self.cache.details.get_or_load(
+            candidate.code, load, cache_if=lambda item: "?" not in (item.datasheet_url or "")
+        )
 
     def get_price_stock(self, query: str) -> ProductPriceStock:
         self._ensure_enabled()
@@ -353,9 +390,9 @@ class LCSCProvider(Provider):
             if cached is not None:
                 return cached
         candidate = self._resolve_search_product(query)
-        cached = self.cache.price_stock.get(candidate.code)
-        if cached is not None:
-            return cached
+        return self.cache.price_stock.get_or_load(candidate.code, lambda: self._load_price_stock(candidate))
+
+    def _load_price_stock(self, candidate: LCSCCandidate) -> ProductPriceStock:
         payload = self._client.get_json(
             PRICE_STOCK_URL,
             params={
@@ -384,29 +421,25 @@ class LCSCProvider(Provider):
             product, "totalStockNumber", "product/list", required=True, minimum=0
         )
         tiers = _price_tiers(product.get("priceList"), "product/list")
-        price_stock = ProductPriceStock(
+        return ProductPriceStock(
             provider="lcsc",
             provider_product_id=candidate.code,
             currency="CNY",
             stock_quantity=stock_quantity,
             price_tiers=tiers,
         )
-        self.cache.price_stock.set(candidate.code, price_stock)
-        return price_stock
 
     def list_attachments(self, query: str) -> tuple[LCSCAttachment, ...]:
         self._ensure_enabled()
         candidate = self._resolve_search_product(query)
-        detail_payload = self._client.get_json(
-            DETAIL_URL + quote(candidate.product_sign_id, safe="")
-        )
-        detail_result = _business_result(detail_payload, "product detail")
-        if _required_text(detail_result, "code", "product detail").upper() != candidate.code:
-            raise ProviderResponseError("LCSC product detail returned a different code")
-        pdf_path = _string_field(detail_result, "pdfUrl", "product detail")
+        try:
+            datasheet_url = self._detail(candidate).datasheet_url
+        except _IncompleteDetail as exc:
+            # Listing only requires a matching code and valid PDF path, not e.g. prices.
+            datasheet_url = exc.datasheet_url
         direct_spec = (LCSCAttachment(
-            url=_atta_url(pdf_path), name=f"{candidate.code}_{candidate.manufacturer_part_number}_规格书.pdf",
-            kind="spec") if pdf_path else None)
+            url=datasheet_url, name=f"{candidate.code}_{candidate.manufacturer_part_number}_规格书.pdf",
+            kind="spec") if datasheet_url else None)
 
         item_url = f"{ITEM_PAGE_URL}{candidate.id}.html"
         try:
@@ -421,7 +454,7 @@ class LCSCProvider(Provider):
             )
             result = _business_result(payload, "PDF attachments")
             annexes = _parse_attachments(result, candidate.code)
-        except ProviderError:
+        except (ProviderHTTPError, ProviderTransportError, ProviderResponseError):
             if direct_spec is not None:
                 return (direct_spec,)
             raise
@@ -443,11 +476,15 @@ class LCSCProvider(Provider):
     def _resolve_search_product(self, query: str) -> LCSCCandidate:
         if not isinstance(query, str) or not query.strip():
             raise ProviderRequestError("Product lookup must be a non-empty C-number or MPN")
-        normalized = query.strip()
+        code = _standalone_c_number(query)
+        if code is not None:
+            return self.cache.identities.get_or_load(code, lambda: self._lookup_product(code, by_code=True))
+        return self._lookup_product(query.strip(), by_code=False)
+
+    def _lookup_product(self, normalized: str, *, by_code: bool) -> LCSCCandidate:
         products = self._search_products(normalized, limit=10, page=1, sort=0, stock=False)
-        c_number = _standalone_c_number(normalized)
-        if c_number is not None:
-            exact = tuple(item for item in products if item.code.casefold() == c_number.casefold())
+        if by_code:
+            exact = tuple(item for item in products if item.code == normalized)
         else:
             folded = normalized.casefold()
             exact = tuple(
@@ -459,7 +496,10 @@ class LCSCProvider(Provider):
             raise LCSCProductNotFoundError(f"No exact LCSC product match for {normalized!r}")
         if len(exact) > 1:
             raise LCSCProductAmbiguityError(normalized, exact)
-        return exact[0]
+        match = exact[0]
+        if not by_code and len(products) < 10 and sum(item.code == match.code for item in products) == 1:
+            self.cache.identities.set(match.code, match)
+        return match
 
     def close(self) -> None:
         self._client.close()
@@ -477,11 +517,29 @@ def _standalone_c_number(query: str) -> str | None:
     return query.strip().upper()
 
 
+class _IncompleteDetail(ProviderResponseError):
+    """The attachment fields were valid but this is not a cacheable product."""
+
+    def __init__(self, message: str, datasheet_url: str | None):
+        super().__init__(message)
+        self.datasheet_url = datasheet_url
+
+
 def _parse_detail(result: dict[str, Any], candidate: LCSCCandidate) -> ProductDetail:
     operation = "product detail"
-    code = _required_text(result, "code", operation).upper()
-    if code != candidate.code:
+    if _required_text(result, "code", operation).upper() != candidate.code:
         raise ProviderResponseError("LCSC product detail returned a different code")
+    pdf_path = _string_field(result, "pdfUrl", operation)
+    datasheet_url = _atta_url(pdf_path) if pdf_path else None
+    try:
+        return _product_fields(result, candidate, datasheet_url)
+    except ProviderResponseError as exc:
+        raise _IncompleteDetail(str(exc), datasheet_url) from exc
+
+
+def _product_fields(result: dict[str, Any], candidate: LCSCCandidate, datasheet_url: str | None) -> ProductDetail:
+    operation = "product detail"
+    code = candidate.code
     model = _string_field(result, "model", operation, required=True, allow_empty=False)
     name = _string_field(result, "name", operation, required=True)
     brand = _string_field(result, "brandName", operation, required=True)
@@ -489,8 +547,6 @@ def _parse_detail(result: dict[str, Any], candidate: LCSCCandidate) -> ProductDe
     catalog_id = _integer_field(result, "catalogId", operation, default=candidate.catalog_id, minimum=0)
     catalog_name = _string_field(result, "catalogName", operation, default=candidate.catalog_name)
     image = _string_field(result, "image", operation)
-    pdf_path = _string_field(result, "pdfUrl", operation)
-    datasheet_url = _atta_url(pdf_path) if pdf_path else None
 
     raw_params = result.get("param", {})
     if raw_params is None:

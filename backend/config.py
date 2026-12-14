@@ -11,14 +11,22 @@
 索引子进程与并发池在任务启动时读取快照,修改后由下一轮索引使用。
 """
 import json
+import math
 import os
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
+
+def embedding_headers() -> dict[str, str]:
+    """本地兼容服务可不设密钥，避免 HTTP 客户端拒绝空 Bearer 头。"""
+    key = EMBED_API_KEY.strip()
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
 
 # ---------- 环境类(部署相关) ----------
 
@@ -51,6 +59,12 @@ MCP_PATH = os.getenv("MCP_PATH", "/mcp")
 
 SKIP_DIRS = {".venv", ".git", "__pycache__", ".uv"}
 SETTINGS_FILE = ROOT / "data" / "settings.json"
+
+# 同一数据卷上的所有进程必须遵守相同预算；不随数据包、网页设置或单次任务改变。
+MODEL_MAX_CONCURRENCY = int(os.getenv("MODEL_MAX_CONCURRENCY") or 0)
+MODEL_QUEUE_TIMEOUT = float(os.getenv("MODEL_QUEUE_TIMEOUT") or 180)
+if not 0 <= MODEL_MAX_CONCURRENCY <= 256 or not 0 < MODEL_QUEUE_TIMEOUT <= 3600:
+    raise ValueError("MODEL_MAX_CONCURRENCY 应为 0–256，MODEL_QUEUE_TIMEOUT 应在 (0, 3600] 秒内")
 
 
 # ---------- 可调参数注册表 ----------
@@ -143,6 +157,9 @@ _SPECS = [
          "1.0 = 必须全覆盖才算可信;0 = 不检查", "VECTOR_COVERAGE_MIN", 0.0, 1.0),
 
     # ---- 检索融合 ----
+    Spec("page_peak_per_channel", "每通道同页只取最高分", "bool", False, "检索融合",
+         "实验选项：同一页的多个命中块只贡献本通道最高分，跨通道仍累加；保留全部块用于选取证据。",
+         "PAGE_PEAK_PER_CHANNEL"),
     Spec("rrf_k", "融合平滑常数", "int", 60, "检索融合",
          "RRF 融合常数:第 r 名的贡献为 1/(rrf_k+r),越大则名次差异越平缓",
          "RRF_K", 1, 1000),
@@ -157,9 +174,9 @@ _SPECS = [
          "每通道候选数下限。过浅会让答案页进不了重排池(实测大手册如 MSM8916 的"
          "答案页单通道第 6 名但融合后进不了前 40,提到 80 后 snippet@5 +14pp)",
          "CAND_FLOOR", 5, 500),
-    Spec("rerank_pool_mult", "重排池倍数", "int", 8, "检索融合",
-         "进入重排的候选数 = top_k × 该倍数", "RERANK_POOL_MULT", 1, 50),
-    Spec("rerank_pool_floor", "重排池下限", "int", 64, "检索融合",
+    Spec("rerank_pool_mult", "重排池倍数", "int", 4, "检索融合",
+         "重排候选数取 top_k × 倍数与重排池下限中的较大值，精确文件过滤另有上限", "RERANK_POOL_MULT", 1, 50),
+    Spec("rerank_pool_floor", "重排池下限", "int", 24, "检索融合",
          "进入重排的候选数下限", "RERANK_POOL_FLOOR", 5, 300),
     Spec("rerank_rank_weight", "重排名次权重", "float", 0.0, "检索融合",
          "最终排序 = 召回名次与重排名次的倒数排名融合,该值是重排项的权重。"
@@ -177,6 +194,9 @@ _SPECS = [
     # 框不住(55 条评测 snippet@1 58%→62%、snippet@5 73%→91%)。
     Spec("snippet_width", "片段宽度", "int", 900, "片段",
          "返回片段的目标宽度(字符)。片段取查询感知窗口而非块首", "SNIPPET_WIDTH", 120, 3000),
+    Spec("display_top_width", "前两条证据展示宽度", "int", 0, "片段",
+         "仅扩展最终返回的前两条证据，不改变重排输入或排名；0 或不大于片段宽度时不扩展。",
+         "DISPLAY_TOP_WIDTH", 0, 3000),
     Spec("window_stride_div", "滑窗精细度", "int", 4, "片段",
          "滑窗步长 = 片段宽度 ÷ 该值,越小越精细也越慢", "WINDOW_STRIDE_DIV", 1, 16),
     Spec("num_unit_bonus", "参数值加分", "float", 1.5, "片段",
@@ -247,6 +267,8 @@ _SPECS = [
          "调用本地 OCR 服务的超时(秒)", "OCR_TIMEOUT", 10.0, 1800.0),
     Spec("page_max_chars", "读页默认预算", "int", 8000, "文档提取",
          "单页/多页/章节的默认文本预算;实际不超过12000字符,超出可用游标续读", "PAGE_MAX_CHARS", 500, 200000),
+    Spec("table_regions", "原生表格坐标校验", "bool", False, "文档提取",
+         "实验选项：使用 PDF 原生词坐标核对表头与数值列，不会为此自动发送页图", "TABLE_REGIONS"),
     Spec("table_min_ratio", "表格有效率下限", "float", 0.10, "文档提取",
          "表格有效内容率低于该值视为误检并丢弃", "TABLE_MIN_RATIO", 0.0, 1.0),
 
@@ -275,7 +297,7 @@ _SPECS = [
          "remote 后端的模型名。实测:OCR_PROMPT=OCR 时 hunyuan-ocr 输出 markdown(标题+表格)、paddleocr-vl 走版面解析",
          "OCR_MODEL"),
     Spec("ocr_prompt", "OCR 提示词", "str", "OCR", "OCR 后端",
-         '送 remote 模型的提示词。默认 "OCR" 对两模型均最优;hunyuan 的 "doc_parse" 会改写原文,检索场景勿用',
+         '普通页面提示词，默认 "OCR"。表格区域识别使用独立任务词，不在此切换；勿用要求总结或改写的提示词',
          "OCR_PROMPT"),
 ]
 
@@ -287,38 +309,29 @@ _overrides: dict = {}
 _loaded = False
 
 
+def _read_overrides() -> dict:
+    try:
+        values = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return values if isinstance(values, dict) else {}
+
+
 def _load():
     global _overrides, _loaded
     if _loaded:
         return
     with _lock:
-        if _loaded:
-            return
-        try:
-            _overrides = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            _overrides = {}
-        _loaded = True
+        if not _loaded:
+            _overrides = _read_overrides()
+            _loaded = True
 
 
 def reload():
-    """丢弃内存里的覆盖值,从磁盘重新读取。
-
-    配置文件被**本进程之外**改过时(导入数据包会把包内 settings.json 直接复制
-    到位)必须调用:否则 `_loaded` 仍为真,进程继续用旧值;更糟的是之后任何一次
-    `set_many()` 都会把旧值 `_persist()` 回磁盘,把刚导入的配置整个覆盖掉。
-    表现是"界面说已恢复配置,但所有参数都没变",且重启前一直如此。
-
-    读-放-读全过程在锁内完成:`_lock` 是普通 Lock 且 _load 只在未加载时才取锁,
-    这里直接内联读取;若先清空标志再出锁,并发 get() 会短暂看到空覆盖值、
-    回落到默认配置。
-    """
+    """在锁内整体换入外部更新的覆盖值，读取期间仍保留旧快照。"""
     global _overrides, _loaded
     with _lock:
-        try:
-            _overrides = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            _overrides = {}
+        _overrides = _read_overrides()
         _loaded = True
 
 
@@ -328,33 +341,76 @@ def get(name: str):
     spec = SPECS.get(name)
     if spec is None:
         raise KeyError(f"未知配置项: {name}")
-    if name in _overrides:
+    return _effective(spec, _overrides)
+
+
+def _effective(spec: Spec, overrides: dict):
+    if spec.name in overrides:
         try:
-            return spec.coerce(_overrides[name])
+            return spec.coerce(overrides[spec.name])
         except (TypeError, ValueError):
             pass                      # 覆盖值损坏时回退,不让坏配置拖垮检索
     return spec.initial()
 
 
-def _persist():
-    if _overrides:
+def current_overrides() -> dict:
+    _load()
+    return _overrides.copy()
+
+
+def validate_overrides(values: dict) -> dict:
+    if not isinstance(values, dict):
+        raise ValueError("配置必须是键值对象")
+    result = {}
+    for name, raw in values.items():
+        if name not in SPECS:
+            raise KeyError(f"未知配置项: {name}")
+        spec = SPECS[name]
+        # 新写入必须明确。保留 .env 和旧配置的加载兼容性，避免把拼错的布尔值当成关闭。
+        if spec.kind == "bool" and str(raw).strip().lower() not in (
+                "1", "true", "yes", "on", "0", "false", "no", "off"):
+            raise ValueError(f"「{spec.label}」需要布尔值")
+        if spec.kind in ("int", "float") and isinstance(raw, bool):
+            raise ValueError(f"「{spec.label}」需要数字")
+        if spec.kind == "int" and isinstance(raw, float) and not raw.is_integer():
+            raise ValueError(f"「{spec.label}」需要整数")
+        if spec.kind == "str" and not isinstance(raw, str):
+            raise ValueError(f"「{spec.label}」需要字符串")
+        value = spec.coerce(raw)
+        if spec.kind == "float" and not math.isfinite(value):
+            raise ValueError(f"「{spec.label}」需要有限数值")
+        result[name] = value
+    return result
+
+
+def _commit(values: dict) -> None:
+    """调用方持锁。先落盘再整体发布,校验和写盘失败都不改变当前配置。"""
+    global _overrides
+    if values:
         SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = SETTINGS_FILE.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(_overrides, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(SETTINGS_FILE)
+        try:
+            tmp.write_text(json.dumps(values, ensure_ascii=False, indent=1, allow_nan=False), encoding="utf-8")
+            tmp.replace(SETTINGS_FILE)
+        finally:
+            tmp.unlink(missing_ok=True)
     else:
         SETTINGS_FILE.unlink(missing_ok=True)
+    _overrides = values
+
+
+def replace_overrides(values: dict) -> dict:
+    _load()
+    with _lock:
+        _commit(validate_overrides(values))
+    return snapshot()
 
 
 def set_many(values: dict) -> dict:
     """批量写入覆盖值并持久化,返回生效后的完整快照。"""
     _load()
     with _lock:
-        for name, raw in values.items():
-            if name not in SPECS:
-                raise KeyError(f"未知配置项: {name}")
-            _overrides[name] = SPECS[name].coerce(raw)
-        _persist()
+        _commit({**_overrides, **validate_overrides(values)})
     return snapshot()
 
 
@@ -366,35 +422,48 @@ def override_local(values: dict) -> None:
     结果是线上查询缓存被永久关掉,而这一切没有任何提示)。
     进程退出即失效,所以不需要还原。
     """
+    global _overrides
     _load()
     with _lock:
-        for name, raw in values.items():
-            if name not in SPECS:
-                raise KeyError(f"未知配置项: {name}")
-            _overrides[name] = SPECS[name].coerce(raw)
+        _overrides = {**_overrides, **validate_overrides(values)}
+
+
+@contextmanager
+def local_scope():
+    """供单独运行的评测脚本暂时调用 override_local；退出时恢复原覆盖（含未设置项）。
+
+    这是进程级设置，供同一评测的召回线程共享，不用于在线请求或并发配置写入。
+    """
+    global _overrides
+    previous = current_overrides()
+    try:
+        yield
+    finally:
+        with _lock:
+            _overrides = previous
 
 
 def reset(names: list[str] | None = None) -> dict:
     """清除覆盖值(全部或指定项),回到 .env/默认值。"""
+    if names is not None and (not isinstance(names, list) or not names or any(
+            not isinstance(name, str) or name not in SPECS for name in names)):
+        raise ValueError("names 需为非空的有效配置项名称数组")
     _load()
     with _lock:
-        if names:
-            for n in names:
-                _overrides.pop(n, None)
-        else:
-            _overrides.clear()
-        _persist()
+        _commit({k: v for k, v in _overrides.items() if names is not None and k not in names})
     return snapshot()
 
 
 def snapshot() -> dict:
     """当前全部可调参数 + 元数据,供前端渲染配置面板。"""
+    _load()
+    overrides = _overrides  # 写入总是整体换字典；整份快照使用同一代值和标记。
     return {
         name: {
             "label": spec.label,
-            "value": get(name), "default": spec.default, "kind": spec.kind,
+            "value": _effective(spec, overrides), "default": spec.default, "kind": spec.kind,
             "group": spec.group, "desc": spec.desc, "env_key": spec.env_key or "",
-            "lo": spec.lo, "hi": spec.hi, "overridden": name in _overrides,
+            "lo": spec.lo, "hi": spec.hi, "overridden": name in overrides,
         }
         for name, spec in SPECS.items()
     }

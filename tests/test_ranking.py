@@ -58,6 +58,16 @@ class RerankOrderTest(unittest.TestCase):
                 picked, _ = retrieval._rerank_and_order(cands, rows, "q")
         self.assertEqual(picked[0][0], ("a.pdf", 1))
 
+    def test_cover_penalty_does_not_promote_negative_logits(self):
+        rows = self._rows()
+        rows[("a.pdf", 0)]["text"] = "ABC123 Datasheet"
+        cands = [(("a.pdf", 0), .03), (("a.pdf", 1), .02)]
+        with override_config(penalty_cover=.1), mock.patch.object(
+                retrieval, "_call_reranker", return_value=[-2., -1.]):
+            picked, scores = retrieval._rerank_and_order(cands, rows, "q")
+        self.assertEqual(picked[0][0], ("a.pdf", 1))
+        self.assertEqual(scores[("a.pdf", 0)], -2.)
+
     def test_first_page_parameters_and_strong_model_score_are_not_penalized(self):
         with override_config(penalty_cover=0.1, penalty_toc_rev=0.1):
             self.assertEqual(retrieval._role_penalty({"page": 0, "text": "Supply current 6.0µA static bias"}), 1)

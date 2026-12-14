@@ -2,7 +2,7 @@
 
 背景(2026-11-05 线上故障):服务端默认的有状态会话只存在进程内存里,
 容器一重启,客户端拿着旧的 Mcp-Session-Id 继续请求就会收到
-`-32600 Session not found`。本项目的十三个工具都不接收 Context,不使用
+`-32600 Session not found`。本项目的十六个工具都不接收 Context,不使用
 sampling / elicitation / 进度通知 / 资源订阅,分页游标也是 HMAC 自包含的,
 所以会话不承载任何业务语义；新增的 provider 工具同样不接收 Context。
 
@@ -90,13 +90,14 @@ class StatelessHTTPTest(unittest.TestCase):
         self.assertNotIn("error", messages[0])
 
     def test_tools_list_shape_unchanged(self):
-        """无状态化不应改变工具契约:13 个工具与 schema_version 语义稳定。"""
+        """无状态化后仍需暴露完整的只读工具及可选参数。"""
         request = {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}
         response = self.client.post("/", json=request, headers=ACCEPT)
         tools = _parse_sse(response.text)[0]["result"]["tools"]
-        self.assertEqual(len(tools), 13)
+        self.assertEqual(len(tools), 16)
         by_name = {tool["name"]: tool for tool in tools}
-        for name in ("pdf_rag_provider_search", "pdf_rag_provider_part", "pdf_rag_provider_documents"):
+        self.assertTrue({"pdf_rag_list_providers", "pdf_rag_resolve_part", "pdf_rag_find_evidence"} <= by_name.keys())
+        for name in by_name:
             with self.subTest(tool=name):
                 self.assertIs(by_name[name]["annotations"]["readOnlyHint"], True)
         search = by_name["pdf_rag_search"]

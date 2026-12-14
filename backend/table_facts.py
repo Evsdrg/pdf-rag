@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import re
+from decimal import Decimal
 from typing import Any
 
 MAX_FACTS_CAP = 4
@@ -252,6 +253,12 @@ def _extract_from_table(run: list[dict[str, Any]], row: dict[str, Any]) -> list[
     return facts
 
 
+def ordered_limits(values: dict[str, str]) -> bool:
+    """同一行、同一单位、已确认的带符号十进制数值。缺项不补，逆序不交换。"""
+    limits = [Decimal(values[key]) for key in ("min", "typ", "max") if key in values]
+    return all(a <= b for a, b in zip(limits, limits[1:]))
+
+
 def _row_fact(record: dict[str, Any], header_cells: list[str], plan: dict[str, Any],
               row: dict[str, Any], header_start: int, header_end: int) -> dict[str, Any] | None:
     unit_index = plan["unit"]
@@ -297,6 +304,8 @@ def _row_fact(record: dict[str, Any], header_cells: list[str], plan: dict[str, A
         usable = True
     if not usable:
         return None
+    if not ordered_limits(values):
+        raise _SkipRow("Min/Typ/Max 数值顺序矛盾")
     symbol = cells[symbol_index].strip() if symbol_index is not None else ""
     conditions = cells[condition_index].strip() if condition_index is not None else ""
     source = {

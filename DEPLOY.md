@@ -10,7 +10,7 @@
 | 仓库 + Docker Compose | 单容器部署 Web、REST 和 MCP | `docker compose up -d --build` |
 | 交付包 | 将源码、索引和可选手册一起迁移到另一台机器 | 解压后按包内布局启动 |
 
-三种方式共用 `.env` 和 `data/settings.json` 的配置语义。默认监听 `127.0.0.1:8100`；容器或局域网部署需按实际环境设置 `BACKEND_HOST=0.0.0.0`。
+三种方式共用 `.env` 和 `data/settings.json` 的配置语义。裸机默认监听 `127.0.0.1:8100`，Compose 已设容器内监听 `0.0.0.0:8100`。`ADMIN_TOKEN` 只保护重启、关闭及外部资料导入和同步，不能替代站点访问控制。
 
 ## 2. 仓库部署
 
@@ -35,6 +35,8 @@ Docker Compose 则在准备 `.env` 后运行：
 docker compose up -d --build
 docker compose ps
 ```
+
+Compose 默认把宿主 `MANUALS_HOST_DIR`（未设时为 `../manuals`）只读挂到 `/manuals`，需在 `.env` 中设置 `PDF_ROOT=/manuals`。确认手册已挂载，容器用户能写 `data/` 和 `index.lance/`。外部手册默认写 `data/external/`。恢复到只读手册根时应先在宿主备妥原件，导入时关闭「还原手册」；挂载点内的索引备份见[数据包迁移](docs/OPERATIONS.md#3-数据包迁移)。
 
 更新代码时重建镜像，再 `docker compose up -d --pull never`。不要用代码同步命令覆盖 `.env`、`data/`、`index.lance/`、日志或手册目录。
 
@@ -62,7 +64,9 @@ pdf-rag-<日期>/
 └── index.lance/            主表、全文索引和向量分区
 ```
 
-`MANIFEST.txt` 记录源码提交、数量、体积和当前服务配置；所有向量分区的契约以索引内 `vec_meta` 为准。`parsed/` 是审阅材料，不是服务启动的额外索引。
+`MANIFEST.txt` 记录源码提交、数量、体积和当前服务配置；各向量分区的契约以索引内 `vec_meta` 为准。`parsed/` 供审阅，不是启动所需的额外索引。
+
+交付包与 Web 数据包不同。构建前先停止入库及恢复任务。交付包会跳过索引根下的备份、暂存目录，遇到 `.ingest-rebuild` 则拒绝打包；保留活动索引及待补清单。`pdf/` 只复制已核验的普通原件，不复制外部原件或商品绑定；**索引和解析文本仍包含所有已索引的来源**。需要按来源选择原件、携带商品绑定时，另用[数据包迁移](docs/OPERATIONS.md#3-数据包迁移)。
 
 ### 3.1 解压
 
@@ -81,11 +85,15 @@ python -c "import tarfile,zstandard as z; f=open('pdf-rag-<日期>.tar.zst','rb'
 
 `.zip` 用常见解压工具即可。随后进入解压目录，复制 `.env.example` 为 `.env`，按 `MANIFEST.txt` 与 `vec_meta` 核对服务配置，执行 `uv sync` 和 `uv run run_backend.py`。`PDF_ROOT`、`DB_PATH` 留空时分别使用包内 `pdf/` 和 `index.lance/`。
 
-包内已有索引时通常不需要重新提取或嵌入。只有文件、提取策略或目标向量分区需要变化时，才按[运维手册](docs/OPERATIONS.md)选择对应命令。
+包内已有索引时通常不需要重新提取或嵌入。若未随包携带手册，可先查索引；读页、页图和证据核验仍需对应版本的原件。先核对来源目录和 `/api/v2/status`，不要对未挂载好或空的手册目录运行增量同步。
 
 ## 4. 接入 MCP
 
-系统提供 13 个 `pdf_rag_*` 工具。除本地手册查询外，还包括 3 个只读的元器件数据源工具；MCP 与后端默认同进程、同端口挂载在 `/mcp`；也可独立以 stdio 运行。两种接入方式按需选择，不要求同时配置。
+系统提供 16 个 `pdf_rag_*` 工具，全部只读。默认与后端同进程、同端口挂载在 `/mcp`；也可独立以 stdio 运行，按需选择一种。
+
+接入后可用 `pdf_rag_status` 看本地覆盖，再用 `pdf_rag_resolve_part` 查型号，把确认的 `files` 交给 `pdf_rag_find_evidence`。这条路径默认不访问商城或模型。普通 `pdf_rag_search` 默认混合检索并重排，只查本地需同时传 `mode="fts"`、`rerank=false`。读页和补上下文可能触发 OCR。
+
+可选数据源用 `pdf_rag_list_providers` 查看能力和启用状态，不发起探测。立创默认关闭；按需设置 `LCSC_ENABLED=1` 后重启。即使在线查询关闭，仍可在 Web「元器件数据源」按完整商品号仅查本地，或给 `pdf_rag_provider_documents` 传 `local_only=true`。从「仅查本地」转到「检索关联手册」时，首次检索限定到关联文件，使用全文检索且关闭重排；可在检索页手动更改。下载入库和同步只走管理端，需配置 `ADMIN_TOKEN`。
 
 ### 4.1 Streamable HTTP
 

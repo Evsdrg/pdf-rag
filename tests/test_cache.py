@@ -2,7 +2,7 @@
 import unittest
 from unittest import mock
 
-from backend import config, retrieval
+from backend import config, retrieval, search_cache
 from tests.support import override_config
 
 
@@ -102,12 +102,36 @@ class EmbedQueryCacheTest(unittest.TestCase):
                 retrieval.embed_query("A")
         self.assertEqual(calls[0][0], config.get("embed_dimensions"))
 
+    def test_mutating_a_returned_vector_cannot_change_a_later_hit(self):
+        calls = []
+        with override_config(embed_cache_size=8), \
+                mock.patch.object(retrieval, "_post_retry", side_effect=self._fake_post(calls)):
+            retrieval.embed_query("same")[0] = 99.
+            self.assertEqual(retrieval.embed_query("same")[0], .5)
+            retrieval.embed_query("same")[0] = 88.
+            self.assertEqual(retrieval.embed_query("same")[0], .5)
+        self.assertEqual(len(calls), 1)
+
+    def test_mutating_a_cached_reference_does_not_poison_other_searches(self):
+        class Table:
+            version = 1
+
+        hits = [{"snippet_ref": {"index_md5": "a" * 32}, "evidence_refs": [{"page": 1}]}]
+        with override_config(query_cache_ttl=60, query_cache_size=8), \
+                mock.patch.object(retrieval, "_search_uncached", return_value=(hits, True)) as search:
+            retrieval.search(Table, "test", mode="fts")
+            warm = retrieval.search(Table, "test", mode="fts")
+            warm[0]["snippet_ref"]["index_md5"] = "b" * 32
+            warm[0]["evidence_refs"].clear()
+            self.assertEqual(retrieval.search(Table, "test", mode="fts"), hits)
+        search.assert_called_once()
+
     def test_reset_cache_clears_both(self):
-        retrieval._EMBED_CACHE["x"] = [0.0]
-        retrieval._RESULT_CACHE[("y",)] = (0.0, [], {})
+        search_cache.embeddings.entries["x"] = (0.0, [0.0])
+        search_cache.results.entries[("y",)] = (0.0, ([], {}))
         retrieval.reset_cache()
-        self.assertEqual(len(retrieval._EMBED_CACHE), 0)
-        self.assertEqual(len(retrieval._RESULT_CACHE), 0)
+        self.assertEqual(len(search_cache.embeddings.entries), 0)
+        self.assertEqual(len(search_cache.results.entries), 0)
 
 
 class EmbedQueryModelOverrideTest(unittest.TestCase):

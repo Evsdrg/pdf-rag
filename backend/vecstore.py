@@ -19,7 +19,7 @@ import time
 
 import pyarrow as pa
 
-from . import config
+from . import config, library
 
 log = logging.getLogger("pdfrag.vecstore")
 
@@ -133,7 +133,6 @@ def table_names(db) -> list[str]:
     不是 list —— 直接 `in` 判断会永远为假(踩过:迁移脚本误判"主表不存在",
     数据包导出在空库上直接抛 ValueError)。实现收敛到 library,避免两处漂移。
     """
-    from . import library
     return library.db_table_names(db)
 
 
@@ -149,10 +148,18 @@ def _meta_table(db, create: bool = False):
 def list_partitions(db) -> list[dict]:
     """全部分区元数据(按创建时间倒序)。vec_meta 不存在时返回空。"""
     t = _meta_table(db)
-    if t is None or t.count_rows() == 0:
+    if t is None:
         return []
-    rows = t.search().select(list(_META_SCHEMA.names)).limit(t.count_rows()).to_arrow().to_pylist()
-    return sorted(rows, key=lambda r: r.get("created_at") or "", reverse=True)
+
+    def read():
+        count = t.count_rows()
+        if not count:
+            return []
+        rows = t.search().select(list(_META_SCHEMA.names)).limit(count).to_arrow().to_pylist()
+        return sorted(rows, key=lambda r: r.get("created_at") or "", reverse=True)
+
+    # 结果缓存命中前也要确认所选分区契约,只在 vec_meta 换代时重读。
+    return [row.copy() for row in library.cached("vec_meta", t, read)]
 
 
 def get_partition_meta(db, slug: str) -> dict | None:
@@ -261,8 +268,8 @@ REFINE_FACTOR = 2
 # 而暴力扫描在几千行内本来就只要 20ms 上下 —— 小库建索引是纯亏。
 MIN_ROWS_FOR_INDEX = 4096
 
-# 按 (表标识, 版本号) 缓存"是否存在向量索引",避免每次查询都调 list_indices() 查盘。
-_INDEX_FLAG_CACHE: dict[tuple[object, int], bool] = {}
+# 每个 URI 只保留最新清单的索引状态;同版本独立替换后必须重查。
+_INDEX_FLAG_CACHE: dict[str, tuple[str, bool]] = {}
 
 
 def reset_index_cache() -> None:
@@ -270,25 +277,19 @@ def reset_index_cache() -> None:
     _INDEX_FLAG_CACHE.clear()
 
 
-def _table_cache_id(table) -> object:
-    return getattr(table, "uri", None) or id(table)
-
-
 def has_vector_index(table) -> bool:
     """分区是否已有向量索引。没有时检索仍正确,只是退化为暴力扫描。"""
-    ver = getattr(table, "version", None)
-    cache_key = (_table_cache_id(table), ver) if isinstance(ver, int) else None
-    if cache_key is not None and cache_key in _INDEX_FLAG_CACHE:
-        return _INDEX_FLAG_CACHE[cache_key]
+    identity = library.table_identity(table)
+    if identity is not None:
+        cached = _INDEX_FLAG_CACHE.get(table.uri)
+        if cached is not None and cached[0] == identity:
+            return cached[1]
     try:
         found = any(i.index_type != "FTS" for i in table.list_indices())
     except Exception:
         return False
-    if cache_key is not None:
-        tid = cache_key[0]
-        for old in [k for k in _INDEX_FLAG_CACHE if k[0] == tid and k != cache_key]:
-            _INDEX_FLAG_CACHE.pop(old, None)
-        _INDEX_FLAG_CACHE[cache_key] = found
+    if identity is not None:
+        _INDEX_FLAG_CACHE[table.uri] = (identity, found)
     return found
 
 
@@ -310,9 +311,7 @@ def ensure_vector_index(table, replace: bool = False) -> bool:
                            config=LI.IvfFlat(distance_type="cosine",
                                              num_partitions=IVF_PARTITIONS),
                            replace=replace)
-        tid = _table_cache_id(table)
-        for old in [k for k in _INDEX_FLAG_CACHE if k[0] == tid]:
-            _INDEX_FLAG_CACHE.pop(old, None)
+        _INDEX_FLAG_CACHE.pop(getattr(table, "uri", None), None)
         return True
     except Exception as e:                      # 索引是可选加速,不能让主流程失败
         log.warning("建向量索引失败(将退化为暴力扫描): %s", e)
@@ -325,31 +324,44 @@ def delete_file(table, file: str) -> None:
 
 # ---------- 覆盖率 ----------
 
-def coverage(db, main_table, slug: str) -> dict:
+def chunk_key(row: dict) -> tuple[str, str]:
+    """uid 只标识位置。旧库仅在两侧都缺失/空 MD5 时退回按 uid 匹配。"""
+    return row["uid"], row.get("md5") or ""
+
+
+def _coverage_projection(table, columns):
+    if "md5" in table.schema.names:
+        columns = [*columns, "md5"]
+    return library.scan_arrow(table, columns)
+
+
+def coverage(db, main_table, slug: str, *, part=None) -> dict:
     """分区对主表的覆盖情况。**按块统计**——向量化的输入单位就是块。
 
     同一文件可能只有部分块有向量(限流中断、按块补算),按文件统计会把这种缺口
     四舍五入掉。降级判定只看 blocks 覆盖率;files 与 partial 仅供展示与调度参考。
     """
-    from . import library
-    main = library.scan_columns(main_table, ["uid", "file"])
-    part = open_partition(db, slug)
+    if part is None:
+        part = open_partition(db, slug)
     if part is None:
         return {"slug": slug, "exists": False, "blocks_covered": 0,
-                "blocks_total": len(main), "files_covered": 0, "files_total": 0,
+                "blocks_total": main_table.count_rows(), "files_covered": 0, "files_total": 0,
                 "files_partial": 0, "ratio": 0.0}
-    uids = {r["uid"] for r in part.search().select(["uid"]).limit(part.count_rows())
-            .to_arrow().to_pylist()} if "uid" in [f.name for f in part.schema] else set()
+    # 多个分区共用主表窄投影,不缓存正文、向量或展开后的 Python 行。
+    main = library.cached("coverage:chunks", main_table,
+                          lambda: _coverage_projection(main_table, ["uid", "file"]))
+    keys = ({chunk_key(r) for r in _coverage_projection(part, ["uid"]).to_pylist()}
+            if "uid" in part.schema.names else set())
     # 单遍扫描主表统计总块数、覆盖块数与逐文件覆盖状态,避免四次全表遍历
     seen_main: set[str] = set()
     blocks_covered = 0
     per_file_total: dict[str, int] = {}
     per_file_cov: dict[str, int] = {}
-    for r in main:
+    for r in main.to_pylist():
         uid = r["uid"]
         file_val = r["file"]
         per_file_total[file_val] = per_file_total.get(file_val, 0) + 1
-        is_cov = uid in uids
+        is_cov = chunk_key(r) in keys
         if uid not in seen_main:
             seen_main.add(uid)
             if is_cov:

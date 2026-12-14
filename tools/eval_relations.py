@@ -34,9 +34,11 @@
 cond 在该页存在、wrong 在该页存在、forbidden 变体文件与字面值真实存在、
 target.model_no 与索引一致、multi_model 类别各 target 型号互不相同。
 v2 还要求参数词、值、条件在绑定 MD5/uid 的块内偏移共存,并明确来源策略与审校状态。
+可选 evidence.chunk_sha256 只加验完整块正文,不代替 uid 或偏移。迁移另用 migrate_relations.py。
 quarantined 题保留待复查但不进入评分。校验不证明语义,坏标注直接报错退出。
 """
 import argparse
+import hashlib
 import json
 import re
 import socket
@@ -47,10 +49,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-
-from backend import config  # noqa: E402
-from backend import library  # noqa: E402
-from backend.retrieval import search  # noqa: E402
 
 DATASET = ROOT / "eval_relations.json"
 
@@ -145,25 +143,41 @@ def target_locations(target: dict, file: str, metadata: dict) -> set[tuple[str, 
     return {(name, target["page"]) for name in files}
 
 
-def _evidence_valid(target: dict, table, file: str) -> bool:
-    reference = target.get("evidence", {})
-    if not isinstance(reference, dict) or reference.get("offset_basis") != "indexed_chunk":
-        return False
-    if reference.get("review_basis") != "indexed_parameter_context":
-        return False
-    rows = table.search().where("file = '" + file.replace("'", "''") + "'").select(
-        ["uid", "page", "text", "md5"]
+def chunk_sha256(text: str) -> str:
+    """散列完整索引块,不做 norm、换行转换或片段截取。"""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def file_chunks(table, file: str) -> list[dict]:
+    return table.search().where("file = '" + file.replace("'", "''") + "'").select(
+        ["uid", "page", "text", "md5", "model_no"]
     ).limit(table.count_rows()).to_list()
-    for row in rows:
-        if row.get("uid") != reference.get("chunk_id") or row.get("md5") != reference.get("index_md5"):
-            continue
-        start, end = reference.get("start_offset"), reference.get("end_offset")
-        if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(row["text"]):
-            return False
-        segment = row["text"][start:end]
-        required = target.get("literals", []) + target.get("cond", []) + target.get("parameter_terms", [])
-        return row["page"] + 1 == target["page"] and has_all(segment, required)
-    return False
+
+
+def bound_chunk(target: dict, rows: list[dict], *, forbidden=False) -> dict | None:
+    """严格绑定旧/新索引中的原块；辅助摘要绝不用于正式校验的回退匹配。"""
+    reference = target.get("evidence", {})
+    if not isinstance(reference, dict) or not reference.get("chunk_id") or not reference.get("index_md5"):
+        return None
+    matches = [r for r in rows if r["uid"] == reference["chunk_id"]]
+    if len(matches) != 1:
+        return None
+    row = matches[0]
+    if (row["md5"] != reference["index_md5"] or row["model_no"] != target.get("model_no")
+            or row["page"] + 1 != target["page"]):
+        return None
+    if "chunk_sha256" in reference and reference["chunk_sha256"] != chunk_sha256(row["text"]):
+        return None
+    if forbidden:
+        return row if "chunk_sha256" in reference and has_all(row["text"], target["literals"]) else None
+    if (reference.get("offset_basis") != "indexed_chunk"
+            or reference.get("review_basis") != "indexed_parameter_context"):
+        return None
+    start, end = reference.get("start_offset"), reference.get("end_offset")
+    if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(row["text"]):
+        return None
+    required = target.get("literals", []) + target.get("cond", []) + target.get("parameter_terms", [])
+    return row if has_all(row["text"][start:end], required) else None
 
 
 # ---------- 校验 ----------
@@ -171,6 +185,8 @@ def _evidence_valid(target: dict, table, file: str) -> bool:
 def validate(dataset: dict, table) -> list:
     """返回问题列表;每个元素是 (error_message, question_id)。"""
     errors = []
+    if "migration_pending_review" in dataset:
+        errors.append(("迁移草稿尚未人工复核,不可评测", "dataset"))
     index_files = index_file_list(table)
     metadata = file_metadata(table) if dataset.get("version") == 2 else {}
     seen_ids = set()
@@ -229,8 +245,8 @@ def validate(dataset: dict, table) -> list:
                 if (not isinstance(terms, list) or not terms
                         or any(not isinstance(x, str) or not x.strip() for x in terms)):
                     errors.append((f"{tag}: parameter_terms 必须为非空字符串列表", qid))
-                elif not _evidence_valid(t, table, file):
-                    errors.append((f"{tag}: 参数/值/条件未被绑定到有效索引证据范围", qid))
+                elif bound_chunk(t, file_chunks(table, file)) is None:
+                    errors.append((f"{tag}: 块标识/摘要不符或参数/值/条件未被绑定到有效索引证据范围", qid))
                 note = t.get("review_note")
                 if (t.get("review_status") not in ("reviewed", "quarantined")
                         or not isinstance(note, str) or not note.strip()):
@@ -257,15 +273,25 @@ def validate(dataset: dict, table) -> list:
         if q.get("category") == "condition" and not any(t.get("cond") and t.get("wrong") for t in targets):
             errors.append((f"{qid}: condition 缺少条件与错值配对", qid))
         for fv in q.get("forbidden_variants", []):
-            file, cand = resolve_file(index_files, fv.get("file", ""))
+            if not isinstance(fv.get("file"), str) or not fv["file"].strip():
+                errors.append((f"{qid}: forbidden 变体文件子串不可为空", qid))
+                continue
+            file, cand = resolve_file(index_files, fv["file"])
             if file is None:
                 errors.append((f"{qid}: forbidden 变体文件 {fv.get('file')!r} 匹配 {len(cand)} 个文件(应为 1)", qid))
                 continue
             pages = page_texts(table, file)
             page = fv.get("page")
-            if page not in pages:
+            if type(page) is not int or page < 1 or page not in pages:
                 errors.append((f"{qid}: forbidden 变体 {file} 没有物理页 {page}", qid))
                 continue
+            if dataset.get("version") == 2:
+                if (not isinstance(fv.get("literals"), list) or not fv["literals"]
+                        or any(not isinstance(x, str) or not x.strip() for x in fv["literals"])):
+                    errors.append((f"{qid}: forbidden 变体缺少有效 literals", qid))
+                    continue
+                if "evidence" in fv and bound_chunk(fv, file_chunks(table, file), forbidden=True) is None:
+                    errors.append((f"{qid}: forbidden 变体块锚点不匹配", qid))
             for lit in fv.get("literals", []):
                 if norm(lit) not in norm(pages[page]):
                     errors.append((f"{qid}: forbidden 变体 {file} 第 {page} 页缺字面值 {lit!r}", qid))
@@ -285,7 +311,15 @@ def files_overlap(a: str, fragments) -> bool:
 
 # ---------- 评测 ----------
 
+def search(*args, **kwargs):
+    # 迁移工具只复用校验逻辑,不导入会读取 .env 的配置与检索服务。
+    from backend.retrieval import search as run_search
+    return run_search(*args, **kwargs)
+
+
 def evaluate(dataset: dict, table, *, mode="fts", no_rerank=True, structured=False, k=5) -> dict:
+    if "migration_pending_review" in dataset:
+        raise ValueError("迁移草稿尚未人工复核,不可评测")
     index_files = index_file_list(table)
     metadata = file_metadata(table) if dataset.get("version") == 2 else {}
     records = []
@@ -470,6 +504,7 @@ def main():
     args = ap.parse_args()
 
     block_network()
+    from backend import config, library
     config.override_local({"query_cache_ttl": 0})
 
     dataset = load_dataset(args.dataset)

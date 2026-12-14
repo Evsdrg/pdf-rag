@@ -50,9 +50,9 @@ function selectCategory(id: string) {
   page.value?.scrollIntoView({ block: 'start' })
 }
 async function saveDraft() {
-  const guarded = ['embed_model', 'embed_dimensions', 'embed_input_type_doc', 'embed_input_type_query']
+  const guarded = ['embed_base_url', 'embed_model', 'embed_dimensions', 'embed_input_type_doc', 'embed_input_type_query', 'vector_models_priority']
   if (dirtyNames.value.some((name) => guarded.includes(name))
-      && !window.confirm('将修改嵌入模型、维度或输入类型，必须与已有向量分区匹配；不会自动重建索引。确认保存吗？')) return
+      && !window.confirm('将修改嵌入服务、模型契约或分区选择。请先确认目标分区已建好且覆盖完整，服务地址和模型与建库时一致。保存不会自动重建索引，确认保存吗？')) return
   await save()
 }
 function resetField(name: string) {

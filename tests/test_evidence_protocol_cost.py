@@ -26,8 +26,12 @@ class ProtocolCostTest(unittest.TestCase):
     def test_real_read_api_continuation_reconstructs_same_indexed_text(self):
         text = ("条件/值/单位\"\\\n" * 2500) + "最后的共同条件"
         rows = [{"file": "a.pdf", "page": 0, "text": text}]
-        with patch.object(agent_documents, "Reader", side_effect=lambda file: evaluator.IndexedReader(file, rows, 1)):
+        reader = evaluator.indexed_reader_factory(rows, 1)
+        with patch.object(agent_documents, "Reader", side_effect=reader):
             events, recovered = evaluator.read_events("a.pdf", 1)
+            with self.assertRaises(library.LibraryError) as error:
+                agent_api.read_page("a.pdf", 1, expected_md5="a" * 32)
+            self.assertEqual(error.exception.code, "SOURCE_UNVERIFIED")
         self.assertEqual(recovered, text)
         self.assertGreater(len(events), 1)
         self.assertTrue(all(event["response"]["schema_version"] == 2 for event in events))

@@ -11,11 +11,99 @@
 read_page_content)只调本模块,不关心后端差异。
 """
 import base64
+import re
 import time
+import unicodedata
+from collections import Counter
 
 import httpx
 
 from . import config
+
+
+# 只有固定错误码能穿过进程队列和读页接口。HTTP 异常可能包含 URL、上游正文等。
+_ERRORS = {
+    "OCR_FAILED": "OCR 调用失败",
+    "OCR_TRUNCATED": "OCR 输出被截断",
+    "OCR_INVALID_RESPONSE": "OCR 响应异常或未正常结束",
+    "OCR_EMPTY": "OCR 未返回可读文本",
+    "OCR_LOW_QUALITY": "OCR 输出疑似乱码、重复或噪声",
+}
+
+
+def warning(error: str) -> dict:
+    code = error if isinstance(error, str) and error in _ERRORS else "OCR_FAILED"
+    return {"code": code, "message": _ERRORS[code] + ",保留可用的原生文本"}
+
+
+class _Rejected(Exception):
+    pass
+
+
+def _scripts(text: str) -> Counter:
+    return Counter(unicodedata.name(c, "").partition(" ")[0] for c in text if c.isalpha())
+
+
+def _table_drift(text: str) -> bool:
+    # 有数值及列分隔的技术表突然变成长段无数字、无列结构的另一种文字，且中间
+    # 混入多种无关文字。仅切换语言、少量外文、常规双语手册都不是拒绝依据。
+    if len(text) < 1000:
+        return False
+    first, last = text[:300], text[-500:]
+    if (first.count("|") < 4 or sum(c.isdigit() for c in first) < 12
+            or "|" in last or sum(c.isdigit() for c in last) > 2):
+        return False
+    start, end = _scripts(first), _scripts(last)
+    if not start or not end:
+        return False
+    script, count = end.most_common(1)[0]
+    return (count >= 150 and count >= .95 * end.total() and not start[script]
+            and len(_scripts(text)) >= 4)
+
+
+def text_issue(text: str) -> str:
+    """识别整页级故障，不按语言白名单过滤，也不尝试修补数字或截断残片。"""
+    if not isinstance(text, str):
+        return "OCR_INVALID_RESPONSE"
+    if not text.strip():
+        return "OCR_EMPTY"
+    if len(text) > 100_000:
+        return "OCR_LOW_QUALITY"
+    visible = re.sub(r"\s+", "", text)
+    size = len(visible)
+    bad = sum(c == "\ufffd" or unicodedata.category(c) in {"Cc", "Cs", "Co", "Cn"} for c in visible)
+    if (bad >= max(3, size * .05) or (size >= 24 and sum(c.isalnum() for c in visible) < size * .08)
+            or re.search(r"[\ud800-\udfff]", text)):
+        return "OCR_LOW_QUALITY"
+    if size >= 48:
+        lines = Counter(s for s in map(str.strip, text.splitlines()) if s)
+        if any(n >= 8 and n * len(s) >= .6 * size for s, n in lines.items()):
+            return "OCR_LOW_QUALITY"
+        # 短周期解码死循环（含无空格的中日韩文本），避免把常规分隔线当成噪声。
+        for match in re.finditer(r"(.{1,48}?)\1{11,}", visible):
+            if len(match[0]) >= min(256, size * .5) and any(c.isalnum() for c in match[1]):
+                return "OCR_LOW_QUALITY"
+        if _table_drift(text):
+            return "OCR_LOW_QUALITY"
+    return ""
+
+
+def _response_text(data: dict) -> str:
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if (not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict)
+            or data.get("error")):
+        raise _Rejected("OCR_INVALID_RESPONSE")
+    choice = choices[0]
+    reason = choice.get("finish_reason")
+    if reason in ("length", "max_tokens", "max_output_tokens", "max_length", "token_limit"):
+        raise _Rejected("OCR_TRUNCATED")
+    message = choice.get("message")
+    if (reason != "stop" or choice.get("error") or not isinstance(message, dict)
+            or message.get("role", "assistant") != "assistant" or message.get("refusal")
+            or message.get("tool_calls") or message.get("function_call")
+            or not isinstance(message.get("content"), str)):
+        raise _Rejected("OCR_INVALID_RESPONSE")
+    return message["content"].strip()
 
 
 def _local_ocr(img_path: str, timeout: float, client=None) -> str:
@@ -25,7 +113,7 @@ def _local_ocr(img_path: str, timeout: float, client=None) -> str:
     return r.json().get("text", "")
 
 
-def _remote_ocr(img_path: str, timeout: float, client=None) -> str:
+def _remote_ocr(img_path: str, timeout: float, client=None, *, table=False) -> str:
     """视觉模型 OCR:整页图 base64 内联到 chat 消息。
 
     提示词由 config.get("ocr_prompt") 给出(默认 "OCR")。实测要点:
@@ -48,38 +136,59 @@ def _remote_ocr(img_path: str, timeout: float, client=None) -> str:
             "content": [
                 {"type": "image_url",
                  "image_url": {"url": f"data:{mime};base64,{b64}"}},
-                {"type": "text", "text": config.get("ocr_prompt")},
+                {"type": "text", "text": "Table Recognition:" if table else config.get("ocr_prompt")},
             ],
         }],
     }
+    from . import model_limits
     post = client.post if client is not None else httpx.post
-    r = post(f"{config.get('ocr_api_base').rstrip('/')}/chat/completions",
-             headers={"Authorization": f"Bearer {config.OCR_API_KEY}"},
-             json=payload, timeout=timeout)
+    key = config.OCR_API_KEY.strip()
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    with model_limits.slot():
+        r = post(f"{config.get('ocr_api_base').rstrip('/')}/chat/completions",
+                 headers=headers, json=payload, timeout=timeout)
     r.raise_for_status()
-    return (r.json()["choices"][0]["message"].get("content") or "").strip()
+    try:
+        return _response_text(r.json())
+    except ValueError:
+        raise _Rejected("OCR_INVALID_RESPONSE") from None
 
 
-def ocr_image(img_path: str, timeout: float | None = None, *, client=None) -> tuple[str, str]:
+def table_ocr_enabled() -> bool:
+    """表格专用提示词仅供显式单区域识别，不在入库进程额外请求模型。"""
+    from . import ocr_queue
+    return (config.get("table_regions") and config.get("ocr_min_chars") > 0
+            and config.get("ocr_backend") == "remote" and ocr_queue.producer() is None)
+
+
+def ocr_image(img_path: str, timeout: float | None = None, *, client=None,
+              table: bool = False) -> tuple[str, str]:
     """识别一张图片,返回 (文本, 错误信息);成功时错误为空。
 
     顺带把本次真实调用的结果记进进程内状态(见 status),供前端展示——
     **不额外发任何探测请求**:状态完全由真实使用推导。
     """
+    if table and not table_ocr_enabled():
+        return "", "TABLE_REGION_DISABLED"
     timeout = timeout or config.get("ocr_timeout")
     backend = str(config.get("ocr_backend")).strip().lower()
     t0 = time.time()
     try:
         if backend == "remote":
-            text = _remote_ocr(img_path, timeout, client)
+            text = _remote_ocr(img_path, timeout, client, table=table)
         else:
             text = _local_ocr(img_path, timeout, client)
+        issue = text_issue(text)
+        if issue:
+            raise _Rejected(issue)
         _record(backend, ok=True, elapsed=time.time() - t0)
         return text, ""
-    except Exception as e:
-        _record(backend, ok=False, elapsed=time.time() - t0,
-                error=f"{type(e).__name__}: {e}")
-        return "", f"{type(e).__name__}: {e}"
+    except _Rejected as exc:
+        error = str(exc)
+    except Exception:
+        error = "OCR_FAILED"
+    _record(backend, ok=False, elapsed=time.time() - t0, error=error)
+    return "", error
 
 
 # 最近一次真实调用结果。进程内、不持久化:重启后回到"尚无调用记录"。

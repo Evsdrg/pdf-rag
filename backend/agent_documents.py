@@ -1,5 +1,6 @@
 """按需文档读取、章节导航与有界续读;不改变索引中的页号或块标识。"""
 import copy
+import hashlib
 import re
 import threading
 import time
@@ -20,7 +21,7 @@ _CACHE_BYTES = 16_000_000
 _CACHE_ENTRIES = 64
 _EXTRACT_PARAMS = ("ocr_smart_filter", "ocr_min_chars", "ocr_backend", "ocr_model",
                    "ocr_prompt", "ocr_api_base", "ocr_url", "ocr_dpi", "ocr_timeout",
-                   "table_min_ratio")
+                   "table_min_ratio", "table_regions")
 
 
 def resolve(file: str) -> str:
@@ -74,46 +75,39 @@ def _cached(key, build):
         return copy.deepcopy(value)
 
 
+class SourceChanged(library.LibraryError):
+    status = 409
+    code = "SOURCE_CHANGED"
+
+
+def verify_source(full: str, expected_md5: str, rev: str) -> str:
+    """只在调用方指定版本时核验原件;同一修订版的分页请求共用摘要。"""
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", expected_md5):
+        raise library.LibraryError("expected_md5 应为索引返回的 32 位 MD5",
+                                   details={"parameter": "expected_md5"})
+
+    def digest():
+        with open(full, "rb") as stream:
+            return hashlib.file_digest(stream, "md5").hexdigest()
+
+    actual = _cached((rev, "md5"), digest)
+    if actual != expected_md5.lower() or revision(full) != rev:
+        raise SourceChanged("原件与检索证据版本不一致，请重新索引后检索",
+                            details={"expected_md5": expected_md5, "source_md5": actual})
+    return actual
+
+
 def page_error(page: int, total: int):
     return library.LibraryError("请求页码超出文档范围", code="PAGE_OUT_OF_RANGE",
                                 details={"page": page, "total_pages": total})
 
 
-_FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
-_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
-
-
-def _md_sections(pages: list[str]) -> list[dict]:
-    """提取 Markdown 伪页中的各级标题,跳过围栏代码块内的伪标题。"""
-    out: list[dict] = []
-    fenced = False
-    marker = ""
-    for page, text in enumerate(pages, 1):
-        offset = 0
-        for line in text.splitlines(keepends=True):
-            line_len = len(line)
-            fence = _FENCE_RE.match(line)
-            if fence:
-                ch = fence.group(1)[0]
-                if not fenced:
-                    fenced, marker = True, ch
-                elif ch == marker:
-                    fenced = False
-                offset += line_len
-                continue
-            match = None if fenced else _HEADING_RE.match(line)
-            if match:
-                out.append({"level": len(match.group(1)), "title": match.group(2),
-                            "page": page, "offset": offset})
-            offset += line_len
-    return out
-
-
 class Reader:
-    def __init__(self, file: str):
+    def __init__(self, file: str, expected_md5: str = ""):
         self.file = file
         self.full = resolve(file)
         self.revision = revision(self.full)
+        self.source_md5 = verify_source(self.full, expected_md5, self.revision) if expected_md5 else None
         self.kind = "md" if doc_utils.is_markdown(self.full) else "pdf"
         self.basis = "h1_section" if self.kind == "md" else "physical"
         self.doc = None
@@ -138,13 +132,29 @@ class Reader:
                 raise
             raise library.LibraryError("文档无法打开", code="DOCUMENT_UNREADABLE") from None
 
-    def __exit__(self, *args):
+    def __exit__(self, exc_type, *_):
         if self.doc is not None:
             self.doc.close()
+        # 证据核验可能只打开文档读取总页数，不调用 page()。
+        if exc_type is None and self.source_md5:
+            self._check_revision()
+
+    def _check_revision(self):
+        try:
+            if revision(self.full) == self.revision:
+                return
+        except OSError:
+            pass  # 原件可能在打开后被移走
+        if self.source_md5:
+            raise SourceChanged("读取期间原件发生变化，请重新检索")
+        raise library.LibraryError("读取期间文档发生变化,请重新读取", code="STALE_CURSOR")
 
     def base(self):
-        return {"schema_version": 2, "file": self.file, "kind": self.kind,
-                "page_basis": self.basis, "total_pages": self.total}
+        result = {"schema_version": 2, "file": self.file, "kind": self.kind,
+                  "page_basis": self.basis, "total_pages": self.total}
+        if self.source_md5:
+            result["source_md5"] = self.source_md5
+        return result
 
     def page(self, number: int):
         if number < 1 or number > self.total:
@@ -162,13 +172,12 @@ class Reader:
                     self.policy = DocumentPolicy(self.doc)
             return doc_utils.read_page_content(self.doc, number, self.policy)
         result = _cached((self.revision, number), extract)
-        if revision(self.full) != self.revision:
-            raise library.LibraryError("读取期间文档发生变化,请重新读取", code="STALE_CURSOR")
+        self._check_revision()
         return result
 
     def sections(self):
         if self.md is not None:
-            out = _md_sections(self.md)
+            out = doc_utils.md_headings(self.md)
         else:
             out = [{"level": level, "title": title, "page": page, "offset": 0}
                    for level, title, page in self.doc.get_toc() if 1 <= page <= self.total]
@@ -196,8 +205,10 @@ def _slice(text: str, offset: int, chars: int, byte_limit: int) -> str:
 
 
 def read(file: str, numbers: list[int], max_chars: int, cursor: str = "",
-         single: bool = False, section_id: str = "") -> dict:
-    with Reader(file) as reader:
+         single: bool = False, section_id: str = "", expected_md5: str = "") -> dict:
+    with Reader(file, expected_md5) as reader:
+        if numbers and not single and not any(1 <= page <= reader.total for page in numbers):
+            raise page_error(numbers[0], reader.total)
         sections = reader.sections() if section_id else []
         title = None
         start_offset = 0
@@ -260,6 +271,7 @@ def read(file: str, numbers: list[int], max_chars: int, cursor: str = "",
             index, offset = index + 1, 0
         more = index < len(numbers)
         payload = {**reader.base(), "truncated": more,
+                   "continuation": {"type": "cursor"} if more else None,
                    "next_cursor": encode_cursor(scope, reader.revision, [index, offset]) if more else None}
         if single:
             payload.update(out[0])

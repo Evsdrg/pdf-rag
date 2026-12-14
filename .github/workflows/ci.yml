@@ -33,7 +33,7 @@ jobs:
       - name: 同步依赖
         run: uv sync --frozen --group test
       - name: 运行单测
-        run: uv run --frozen --group test python -X dev -W error::ResourceWarning -W error::FutureWarning -m unittest discover -s tests
+        run: uv run --frozen --group test python -X dev -W error::ResourceWarning -W error::FutureWarning -m unittest discover -s tests -t .
 
   frontend:
     name: 前端测试与构建

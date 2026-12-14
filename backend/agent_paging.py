@@ -54,17 +54,22 @@ def bounded_items(items: list, key: str, base: dict, scope, revision, limit: int
         raise LibraryError("游标位置无效", code="INVALID_CURSOR")
     selected = []
     end = offset
-    while end < len(items) and len(selected) < limit:
-        selected.append(items[end])
-        candidate = {**base, key: selected, "count": len(selected), "total": len(items),
-                     "truncated": True, "next_cursor": encode_cursor(scope, revision, end + 1)}
-        if json_size(candidate) > MAX_RESPONSE_BYTES:
-            selected.pop()
+    # 元数据按可能的最大 count/游标长度预留一次,不在每次追加时重复序列化前 n 条。
+    total = len(items)
+    reserved = {**base, key: [], "count": limit, "total": total,
+                "truncated": True, "next_cursor": encode_cursor(scope, revision, total),
+                "continuation": {"type": "cursor"}}
+    used = json_size(reserved)
+    while end < total and len(selected) < limit:
+        item = items[end]
+        used += json_size(item) + (2 if selected else 0)
+        if used > MAX_RESPONSE_BYTES:
             break
+        selected.append(item)
         end += 1
     if end == offset and offset < len(items):
         raise LibraryError("单条记录超过返回大小上限,请缩小查询范围", code="ITEM_TOO_LARGE")
     more = end < len(items)
     return {**base, key: selected, "count": len(selected), "total": len(items),
-            "truncated": more,
+            "truncated": more, "continuation": {"type": "cursor"} if more else None,
             "next_cursor": encode_cursor(scope, revision, end) if more else None}

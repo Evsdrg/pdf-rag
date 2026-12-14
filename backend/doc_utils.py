@@ -102,58 +102,82 @@ def split_md_frontmatter(text: str) -> tuple[dict[str, str], str]:
     return meta, "".join(lines[end_idx + 1:])
 
 
-def clean_md(text: str) -> str:
-    """Markdown → 适合嵌入的纯文本。
+_MD_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_MD_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
+_MD_INLINE_CODE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
 
-    先剥离 YAML frontmatter，再去掉图片引用(对文本检索是噪声)、还原 LaTeX 着色标记、
-    把链接/加粗/行内代码降为纯文本;表格(markdown 语法)与标题原样保留 ——
-    表格结构对检索有价值。
-    """
+
+def _md_lines(text: str):
+    """清理、分页和目录共用围栏状态。关闭围栏须同符、至少等长且独占一行。"""
+    fence = ""
+    for line in text.splitlines(keepends=True):
+        match = _MD_FENCE.match(line)
+        code = bool(fence or match)
+        if match:
+            marker, tail = match.groups()
+            if not fence:
+                fence = marker
+            elif marker.startswith(fence) and not tail.strip():
+                fence = ""
+        yield line, code
+
+
+def clean_md(text: str) -> str:
+    """剥离 frontmatter、清理行内标记,但不重写代码块中的正文和围栏。"""
     _, text = split_md_frontmatter(text)
-    text = _MD_IMG_RE.sub("", text)
-    text = _MD_COLOR_RE.sub(r"\1", text)
-    text = _MD_LINK_RE.sub(r"\1", text)
-    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
-    text = re.sub(r"`([^`]+)`", r"\1", text)
-    text = re.sub(r"[ \t]+\n", "\n", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
+    cleaned = []
+    for line, code in _md_lines(text):
+        if not code:
+            line = _MD_IMG_RE.sub("", line)
+            line = _MD_COLOR_RE.sub(r"\1", line)
+            line = _MD_LINK_RE.sub(r"\1", line)
+            line = re.sub(r"\*\*([^*]+)\*\*", r"\1", line)
+            line = _MD_INLINE_CODE.sub(r"\1", line)
+            line = re.sub(r"[ \t]+\n", "\n", line)
+            if line == "\n" and cleaned and cleaned[-1] == "\n":
+                continue
+        cleaned.append(line)
+    return "".join(cleaned).strip()
 
 
 def split_md_pages(text: str) -> list[str]:
-    """按一级标题(`# `)把 Markdown 切成伪页,与 PDF 的页概念对齐。
-
-    第一个一级标题之前的引言归入第 1 页;没有一级标题则整篇算一页。
-    """
-    pages: list[str] = []
-    cur: list[str] = []
-    for ln in text.split("\n"):
-        if ln.startswith("# ") and any(s.strip() for s in cur):
-            pages.append("\n".join(cur).strip())
-            cur = [ln]
-        else:
-            cur.append(ln)
-    if any(s.strip() for s in cur):
-        pages.append("\n".join(cur).strip())
+    """仅围栏外的一级标题开启伪页。"""
+    pages, cur = [], []
+    for line, code in _md_lines(text):
+        if not code and line.startswith("# ") and cur:
+            if body := "".join(cur).strip():
+                pages.append(body)
+            cur = []
+        cur.append(line)
+    if body := "".join(cur).strip():
+        pages.append(body)
     return pages or [text.strip()]
 
 
-def md_pages(path: str) -> list[str]:
-    """读取 Markdown 并切分为伪页(每项为一页文本)。"""
-    raw = Path(path).read_text(encoding="utf-8", errors="ignore")
+def md_pages_from_text(raw: str) -> list[str]:
     return split_md_pages(clean_md(raw))
+
+
+def md_pages(path: str) -> list[str]:
+    return md_pages_from_text(Path(path).read_text(encoding="utf-8", errors="ignore"))
+
+
+def md_headings(pages: list[str]) -> list[dict]:
+    out = []
+    for i, page in enumerate(pages, 1):
+        offset = 0
+        for line, code in _md_lines(page):
+            if not code and (match := _MD_HEADING.match(line)):
+                out.append({"level": len(match[1]), "title": match[2].strip(),
+                            "page": i, "offset": offset})
+            offset += len(line)
+    return out
 
 
 def md_outline(path: str) -> list[dict]:
     """取 Markdown 标题结构(章节 + 页码),对齐 PDF 的 get_toc()。"""
-    out = []
-    for i, page in enumerate(md_pages(path), 1):
-        for ln in page.split("\n"):
-            m = re.match(r"^(#{1,6})\s+(.*)$", ln)
-            if m:
-                out.append({"level": len(m.group(1)), "title": m.group(2).strip(),
-                            "page": i})
-    return out
+    return [{k: v for k, v in heading.items() if k != "offset"}
+            for heading in md_headings(md_pages(path))]
 
 
 # "…系列" 之前的部分即产品/系列名: "Lierda LTE Standard(L) 系列 …" → "Lierda LTE Standard(L)"
@@ -278,15 +302,27 @@ def table_to_md(rows) -> str:
     return "\n".join(out)
 
 
-def page_text_with_tables(page, text: str | None = None, warnings: list | None = None) -> str:
-    """页面文本 + 检测到的表格(markdown 格式)。无表格时只返回文本。"""
+def page_text_with_tables(page, text: str | None = None, warnings: list | None = None,
+                          *, numbered: bool = True) -> str:
+    """读页、串行入库、队列入库共用原生表提取；开关不增加任何 OCR 请求。"""
     text = page.get_text("text").strip() if text is None else text.strip()
     try:
-        tables = page.find_tables().tables
+        # PyMuPDF 2.2 的布局推理在部分手册上会直接终止进程，Python 异常处理无法兜底。
+        # 仅此调用采用原生线框检测；不改变进程全局布局设置，也不跳过后续坐标核验。
+        tables = page.find_tables(use_layout=False).tables
+        verify = config.get("table_regions")
+        if verify and tables:
+            from .table_regions import native_rows
+            words = page.get_text("words")
         for i, table in enumerate(tables, 1):
-            md = table_to_md(table.extract())
+            rows = native_rows(table, words) if verify else table.extract()
+            md = table_to_md(rows)
             if md:
-                text += f"\n\n[表格{i}]\n{md}"
+                label = f"表格{i}" if numbered else "表格"
+                text += f"\n\n[{label}]\n{md}"
+            if verify and (not md or len(rows) < len(table.rows)) and warnings is not None:
+                warnings.append({"code": "TABLE_UNCERTAIN",
+                                 "message": f"表格{i}部分或全部行无法确认列位，未转换为表格"})
     except Exception:
         if warnings is not None:
             warnings.append({"code": "TABLE_EXTRACTION_FAILED", "message": "表格提取失败,保留原生文本"})
@@ -322,13 +358,15 @@ def read_page_content(doc, page_number: int, policy=None) -> dict:
                 page.get_pixmap(dpi=config.get("ocr_dpi")).save(img)
                 recognized, error = ocr_mod.ocr_image(img)
             if error:
-                raise RuntimeError("OCR failed")
-            if recognized and len(recognized) >= len(text):
+                warnings.append(ocr_mod.warning(error))
+            elif recognized and len(recognized.strip()) > len(text):
                 text, used_ocr = recognized, True
-            elif not recognized:
-                warnings.append({"code": "OCR_EMPTY", "message": "OCR 未返回可读文本,保留原生文本"})
+            elif not recognized.strip():
+                warnings.append(ocr_mod.warning("OCR_EMPTY"))
         except Exception:
             warnings.append({"code": "OCR_FAILED", "message": "OCR 调用失败,保留可用的原生文本"})
     if not used_ocr:
         text = page_text_with_tables(page, text=text, warnings=warnings)
+    if not text.strip():
+        warnings.append({"code": "PAGE_TEXT_EMPTY", "message": "未提取到可读文字，请查看 PDF 页图核对原件"})
     return {"text": text, "ocr": used_ocr, "warnings": warnings}

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import unittest
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+from threading import Barrier, Event, Lock
+from unittest.mock import patch
 
 import httpx
 
@@ -365,7 +369,8 @@ class LCSCProviderTest(unittest.TestCase):
 
     def test_detail_and_price_stock_use_separate_ttls(self):
         now = [100.0]
-        cache = ProviderCache(detail_ttl_seconds=20, price_stock_ttl_seconds=5, clock=lambda: now[0])
+        cache = ProviderCache(identity_ttl_seconds=15, detail_ttl_seconds=20,
+                              price_stock_ttl_seconds=5, clock=lambda: now[0])
         calls = []
 
         def handler(request):
@@ -392,13 +397,130 @@ class LCSCProviderTest(unittest.TestCase):
         self.assertEqual(calls, [
             ("so.szlcsc.com", "/phone/p/product/search"),
             ("item.szlcsc.com", "/phone/p/sign-ABC-1"),
-            ("so.szlcsc.com", "/phone/p/product/search"),
             ("list.szlcsc.com", "/phone/p/product/list"),
-            ("so.szlcsc.com", "/phone/p/product/search"),
             ("list.szlcsc.com", "/phone/p/product/list"),
             ("so.szlcsc.com", "/phone/p/product/search"),
             ("item.szlcsc.com", "/phone/p/sign-ABC-1"),
         ])
+
+    def test_concurrent_readers_share_identity_detail_and_price_but_not_annexes(self):
+        calls = Counter()
+        lock = Lock()
+        start = Barrier(6)
+
+        def handler(request):
+            path = request.url.path
+            with lock:
+                calls[path] += 1
+            if path == "/phone/p/product/search":
+                return httpx.Response(200, json=_success({"productList": [_search_product()]}))
+            if path == "/phone/p/sign-ABC-1":
+                return httpx.Response(200, json=_success(_detail()))
+            if path == "/phone/p/product/list":
+                product = {"code": "C123456", "totalStockNumber": 7, "priceList": []}
+                return httpx.Response(200, json=_success({"productList": [product]}))
+            if path == "/101.html":
+                return httpx.Response(404)
+            self.fail(str(request.url))
+
+        def read(method, query):
+            start.wait(timeout=5)
+            return method(query)
+
+        with self.provider(handler) as provider, ThreadPoolExecutor(6) as pool:
+            futures = [pool.submit(read, method, code) for code in (" c123456 ", "C123456")
+                       for method in (provider.get_product_detail, provider.get_price_stock,
+                                      provider.list_attachments)]
+            results = [future.result(timeout=5) for future in futures]
+            self.assertEqual(results[:3], results[3:])
+            self.assertEqual(results[1].stock_quantity, 7)
+        self.assertEqual(calls, {"/phone/p/product/search": 1, "/phone/p/sign-ABC-1": 1,
+                                 "/phone/p/product/list": 1, "/101.html": 2})
+
+    def test_concurrent_failed_resolution_is_shared_then_retried(self):
+        started, joined = Event(), Event()
+        calls = []
+
+        def handler(request):
+            calls.append(request.url.path)
+            if len(calls) == 1:
+                started.set()
+                self.assertTrue(joined.wait(5))
+                return httpx.Response(503)
+            if request.url.path.endswith("search"):
+                return httpx.Response(200, json=_success({"productList": [_search_product()]}))
+            return httpx.Response(200, json=_success(_detail()))
+
+        with self.provider(handler) as provider, ThreadPoolExecutor(2) as pool:
+            first = pool.submit(provider.get_product_detail, "C123456")
+            self.assertTrue(started.wait(5))
+            identities = provider.cache.identities
+            original = identities.get
+
+            def observe(key):
+                joined.set()
+                return original(key)
+
+            with patch.object(identities, "get", side_effect=observe):
+                second = pool.submit(provider.get_price_stock, "c123456")
+                for future in (first, second):
+                    with self.assertRaises(ProviderHTTPError):
+                        future.result(timeout=5)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(provider.get_product_detail("C123456").provider_product_id, "C123456")
+        self.assertEqual(len(calls), 3)
+
+    def test_unique_code_only_and_no_failed_or_signed_detail_reuse(self):
+        calls = Counter()
+
+        def handler(request):
+            path = request.url.path
+            calls[path] += 1
+            if path.endswith("search"):
+                items = [_search_product()]
+                if calls[path] <= 2:
+                    items.append(_search_product(item_id=102, sign="other"))
+                return httpx.Response(200, json=_success({"productList": items}))
+            if path == "/101.html":
+                return httpx.Response(404)
+            if calls[path] == 1:
+                return httpx.Response(200, json=_success(_detail("C999")))
+            return httpx.Response(200, json=_success({**_detail(), "pdfUrl": f"/spec.pdf?sig={calls[path]}"}))
+
+        with self.provider(handler) as provider:
+            self.assertEqual(len(provider.search("C123456").candidates), 2)
+            with self.assertRaises(LCSCProductAmbiguityError):
+                provider.get_product_detail("C123456")
+            with self.assertRaises(ProviderResponseError):
+                provider.list_attachments("C123456")
+            self.assertTrue(provider.get_product_detail("C123456").datasheet_url.endswith("?sig=2"))
+            self.assertTrue(provider.list_attachments("C123456")[0].url.endswith("?sig=3"))
+        self.assertEqual(calls, {"/phone/p/product/search": 3, "/phone/p/sign-ABC-1": 3, "/101.html": 1})
+
+    def test_identity_lru_clear_and_sparse_detail_attachment_compatibility(self):
+        calls = Counter()
+
+        def handler(request):
+            path = request.url.path
+            calls[path] += 1
+            if path.endswith("search"):
+                code = request.url.params["keyword"]
+                item = _search_product(code=code, sign=code)
+                return httpx.Response(200, json=_success({"productList": [item]}))
+            if path == "/101.html":
+                return httpx.Response(404)
+            return httpx.Response(200, json=_success({"code": path.split("/")[-1], "pdfUrl": "/a.pdf"}))
+
+        with self.provider(handler, cache=ProviderCache(max_entries=1)) as provider:
+            for code in ("C1", "C2", "C1"):
+                self.assertTrue(provider.list_attachments(code)[0].url.endswith("/a.pdf"))
+                self.assertEqual(len(provider.cache.identities), 1)
+            self.assertEqual(calls["/phone/p/product/search"], 3)
+            provider.cache.clear()
+            self.assertEqual(len(provider.cache.identities), 0)
+            with self.assertRaises(ProviderResponseError):
+                provider.get_product_detail("C1")
+            self.assertEqual(calls["/phone/p/product/search"], 4)
 
     def test_attachments_follow_html_pdfdesid_and_real_annex_shapes(self):
         seen = []

@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
 
-from backend import agent_api, agent_grep, library, retrieval, vecstore
+from backend import agent_api, agent_grep, agent_paging, config, ingest, library, retrieval, vecstore
 from tests.support import override_config
 
 
@@ -105,6 +105,17 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertNotIn("voltage", repr(first["timings_ms"]))
         self.assertNotIn("voltage", repr(first["upstream"]))
 
+    def test_local_embedding_service_without_key_has_no_empty_authorization_header(self):
+        for key in ('', '  ', 'test'):
+            with self.subTest(key=key), patch.object(config, 'EMBED_API_KEY', key), \
+                    patch.object(retrieval, '_client') as client, ingest._new_client() as writer:
+                client.return_value.post.return_value.status_code = 200
+                retrieval._post_retry('http://localhost/v1/embeddings', {})
+                headers = client.return_value.post.call_args.kwargs['headers']
+                expected = 'Bearer test' if key.strip() else None
+                self.assertEqual(headers.get('Authorization'), expected)
+                self.assertEqual(writer.headers.get('Authorization'), expected)
+
     def test_upstream_metrics_count_actual_calls_and_retries(self):
         class FakeResponse:
             def __init__(self, status_code=200):
@@ -115,7 +126,7 @@ class DiagnosticsTest(unittest.TestCase):
                 return None
 
             def json(self):
-                return {"data": [{"embedding": [0.0] * 768}]}
+                return {"data": [{"embedding": [0.25] * 768}]}
 
         class FakeClient:
             def __init__(self):
@@ -217,6 +228,135 @@ class GrepTest(unittest.TestCase):
         self.assertEqual(len(item["contexts"]), 5)
         self.assertEqual(item["omitted_contexts"], 1)
         self.assertNotIn("seen", item)
+
+
+class GrepScopeAndCacheTest(unittest.TestCase):
+    def setUp(self):
+        agent_grep.clear_cache()
+        self.addCleanup(agent_grep.clear_cache)
+        self.table = SimpleNamespace(version=1)
+        self.identity = self.enterContext(patch.object(library, "table_identity", return_value="db1"))
+        self.scan = self.enterContext(patch.object(library, "scan_arrow"))
+        self.scan.return_value = pa.Table.from_pylist([
+            dict(row(f"VDD {i}", str(i), i), md5="a" * 32) for i in (2, 0, 3, 1)])
+
+    def grep(self, pattern="VDD", *, category="", file="", max_hits=1, context=60,
+             flex_separator=True, cursor="", **kwargs):
+        return agent_grep.grep(self.table, pattern, category, file, max_hits, context,
+                               flex_separator, cursor, **kwargs)
+
+    def assert_error(self, code, **kwargs):
+        with self.assertRaises(library.LibraryError) as caught:
+            self.grep(**kwargs)
+        self.assertEqual(caught.exception.code, code)
+
+    def test_modes_escape_symbols_and_only_regex_respects_flex_switch(self):
+        pattern = r"VDD_A+(1)[x].\d"
+        texts = [pattern, pattern.replace("_", " \t__"), pattern.lower(), "VDD_A1xZ9"]
+        self.scan.return_value = pa.Table.from_pylist([row(text, page=i) for i, text in enumerate(texts)])
+        literal = self.grep(pattern, match_mode="literal")
+        self.assertEqual((literal["match_mode"], literal["flex_separator"], literal["total"]),
+                         ("literal", False, 1))
+        symbol = self.grep(pattern.replace("_", " "), match_mode="symbol", flex_separator=False, max_hits=10)
+        self.assertTrue(symbol["flex_separator"])
+        self.assertEqual([item["contexts"][0]["match"] for item in symbol["results"]], texts[:2])
+        self.assertEqual(self.grep(r"VDD_A\+", flex_separator=False)["total"], 1)
+        self.assertEqual(self.grep(r"VDD_A\+")["total"], 2)
+        self.assertEqual(self.grep("[", match_mode="literal")["total"], 3)
+        self.assert_error("INVALID_ARGUMENT", pattern="[")
+        self.assert_error("INVALID_ARGUMENT", match_mode="other")
+
+    def test_files_scope_pushdown_arrow_intersection_and_digest(self):
+        target = "cat/sub/O'X_1%.pdf"
+        paths = [target, "cat/sub/O'X_1%.pdf.bak", "cat/sub/O'X-1%.pdf", "cat/sub2/O'X_1%.pdf"]
+        self.scan.return_value = pa.Table.from_pylist([
+            dict(row("VDD"), file=path, md5=str(i) * 32) for i, path in enumerate(paths)])
+        self.assertEqual(self.grep(files=[])["total"], 0)
+        self.scan.assert_not_called()
+        result = self.grep(category="cat\\sub/", file="_1%", files=[
+            target.replace("/", "\\"), target, paths[2], paths[3]])
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["results"][0]["file"], target)
+        self.assertEqual(result["results"][0]["index_md5"], "0" * 32)
+        self.assertIn("md5", self.scan.call_args.args[1])
+        where = self.scan.call_args.kwargs["where"]
+        self.assertIn("file LIKE 'cat/sub/%'", where)
+        self.assertIn(r"file LIKE '%\_1\%%'", where)
+        self.assertIn("file IN (", where)
+        self.assertEqual(where.count("'cat/sub/O''X_1%.pdf'"), 1)
+        self.assertEqual(self.grep(files=None)["total"], 4)
+
+    def test_paging_reuses_only_an_equivalent_scope_and_returns_fresh_items(self):
+        files = ["cat/QMC6309.pdf", "cat/other.pdf"]
+        with patch.object(agent_grep, "_windows", wraps=agent_grep._windows) as windows:
+            first = self.grep(files=files)
+            self.assertEqual(windows.call_count, 1)
+        first["results"][0]["contexts"][0]["context"] = "mutated"
+        cursor = first["next_cursor"]
+        self.table = SimpleNamespace(version=1)  # 同清单不同句柄
+        second = self.grep(files=[files[1], "cat\\QMC6309.pdf", files[1]], cursor=cursor, max_hits=2)
+        self.assertEqual([item["page"] for item in second["results"]], [2, 3])
+        self.assertEqual(self.grep(files=files)["results"][0]["contexts"][0]["context"], "VDD 0")
+        self.scan.assert_called_once()
+        for change in ({"files": None}, {"files": []}, {"files": files[:1]},
+                       {"match_mode": "symbol"}, {"context": 3}, {"flex_separator": False}):
+            self.assert_error("INVALID_CURSOR", cursor=cursor, **{"files": files, **change})
+        self.assert_error("INVALID_CURSOR", files=files, cursor="malformed")
+
+    def test_table_replacement_and_version_advance_invalidate_cursor(self):
+        cursor = self.grep()["next_cursor"]
+        self.identity.return_value = "db2"
+        self.assert_error("STALE_CURSOR", cursor=cursor)
+        cursor = self.grep()["next_cursor"]
+        self.table.version += 1
+        self.assert_error("STALE_CURSOR", cursor=cursor)
+        self.assertEqual(self.scan.call_count, 3)
+
+    def test_no_identity_means_rescan_and_hit_counts_still_validate_cursor(self):
+        self.identity.return_value = None
+        cursor = self.grep()["next_cursor"]
+        self.assertEqual(self.grep(cursor=cursor)["results"][0]["page"], 2)
+        self.scan.return_value = pa.Table.from_pylist([row("VDD VDD", page=i) for i in range(4)])
+        self.assert_error("STALE_CURSOR", cursor=cursor)
+        self.assertEqual(self.scan.call_count, 3)
+
+    def test_cache_expiry_eviction_and_oversize_rebuild_without_truncation(self):
+        with patch.object(agent_grep, "_CACHE_ENTRIES", 1), \
+             patch.object(agent_grep.time, "monotonic", return_value=1) as clock:
+            cursor = self.grep()["next_cursor"]
+            clock.return_value += agent_grep._CACHE_TTL + 1
+            self.assertEqual(self.grep(cursor=cursor)["total"], 4)
+            self.grep(pattern="DD")
+            self.grep(cursor=cursor)
+            self.assertEqual(self.scan.call_count, 4)
+        agent_grep.clear_cache()
+        with patch.object(agent_grep, "_CACHE_BYTES", 1):
+            first = self.grep()
+            rest = self.grep(cursor=first["next_cursor"], max_hits=10)
+            self.assertEqual([r["page"] for r in rest["results"]], [2, 3, 4])
+            self.assertEqual(self.scan.call_count, 6)
+
+    def test_byte_budget_keeps_overlarge_later_page_out_of_first_response(self):
+        self.scan.return_value = pa.Table.from_pylist([
+            row("VDD" + "\u0001" * 6000, page=1), row("VDD", page=0)])
+        first = self.grep(pattern="VDD.*", max_hits=10)
+        self.assertEqual((first["count"], first["total"]), (1, 2))
+        self.assertLessEqual(agent_paging.json_size(first), agent_paging.MAX_RESPONSE_BYTES)
+        self.assert_error("ITEM_TOO_LARGE", pattern="VDD.*", cursor=first["next_cursor"])
+        self.scan.assert_called_once()
+
+    def test_interleaved_rows_preserve_chunk_order_and_exact_omissions(self):
+        texts = [f"VDD {i}" for i in range(7)] + ["VDD 6", "VDD 0"]
+        rows = [row(text, str(i)) for i, text in enumerate(texts)]
+        rows.insert(1, row("VDD" * 3000, "later", page=1))
+        self.scan.return_value = pa.Table.from_pylist(rows)
+        first, second = self.grep(context=2, max_hits=10)["results"]
+        with patch.object(agent_grep, "_PAGE_SEEN_BYTES", 1):
+            self.assertEqual(self.grep(context=2, max_hits=10)["results"], [first, second])
+        self.assertEqual([c["chunk_id"] for c in first["contexts"]], [str(i) for i in range(5)])
+        self.assertEqual((first["indexed_matches"], first["omitted_contexts"]), (9, 2))
+        self.assertEqual((second["indexed_matches"], len(second["contexts"])), (3000, 1))
+        self.assertEqual(second["contexts"][0]["end_offset"], 9000)
 
 
 if __name__ == "__main__":

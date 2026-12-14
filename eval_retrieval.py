@@ -15,11 +15,12 @@ import argparse
 import json
 import re
 from pathlib import Path
+from unittest.mock import patch
 
 import lancedb
 
-from backend import config
-from backend.retrieval import search
+from backend import config, retrieval
+from tools import timing_report
 
 ROOT = Path(__file__).resolve().parent
 
@@ -61,29 +62,65 @@ def _snippet_ok(snippet: str, must: list[str]) -> list[str]:
     return [m for m in must if m not in snippet and _norm_sep(m) not in _norm_sep(snippet)]
 
 
-def main():
-    ap = argparse.ArgumentParser()
+def _search_for_scoring(table, query, *, legacy_snippet, **kwargs):
+    """旧片段取自每页得分最高的块，不一定是首个命中块或 snippet_ref 所在块。"""
+    if not legacy_snippet:
+        return retrieval.search(table, query, **kwargs)
+
+    # 只在独立评测进程的这次查询中旁观最终渲染。原检索结果、证据引用和重排输入不变。
+    render = retrieval._build_results
+    prefixes = {}
+
+    def capture(picked, cands, *args, **options):
+        hits = render(picked, cands, *args, **options)
+        for hit in hits:
+            key = (hit["file"], hit["page"] - 1)
+            prefixes[key] = cands.rows[key]["text"][:400]
+        return hits
+
+    with patch.object(retrieval, "_build_results", capture):
+        hits = retrieval.search(table, query, **kwargs)
+    return [{"file": h["file"], "page": h["page"], "model_no": h["model_no"],
+             "snippet": prefixes[h["file"], h["page"] - 1]} for h in hits]
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--k", type=int, default=5)
     ap.add_argument("--mode", default="mixed", choices=["mixed", "fts", "vector"])
     ap.add_argument("--structured", action="store_true",
                     help="启用无模型的实验性实体桥(默认关闭)")
     ap.add_argument("--no-rerank", action="store_true")
+    ap.add_argument("--page-peak-per-channel", action=argparse.BooleanOptionalAction, default=None,
+                    help="本次评测按通道取同页最高分；--no-page-peak-per-channel 强制旧累加方式")
+    ap.add_argument("--substring-bonus-rank", type=int, help="型号子串首条对应的名次，0–60，越小权重越高")
+    ap.add_argument("--display-top-width", type=int, help="本次前两条展示宽度，0 禁用扩窗")
+    ap.add_argument("--rerank-pool-floor", type=int, help="本次重排池下限")
+    ap.add_argument("--rerank-pool-mult", type=int, help="本次重排池倍数")
     ap.add_argument("--legacy-snippet", action="store_true",
                     help="消融对照:片段退回旧行为(代表块的前 400 字符)")
     ap.add_argument("--json", default="", help="把结果写入该 JSON 文件")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    if args.k < 1:
+        ap.error("--k 必须为正整数")
 
-    # 评测必须关掉结果缓存:否则消融对照(如 --legacy-snippet)会命中上一次
-    # 正常运行的缓存,返回与当前设置不符的结果。
-    # 用 override_local 而非 set_many —— 后者会持久化,跑完评测就把用户的
-    # 查询缓存永久关掉了。
-    config.override_local({"query_cache_ttl": 0})
+    # 评测禁用结果缓存。只在当前进程临时覆盖，异常退出也不把实验参数带入下一次评测。
+    tuning = ("page_peak_per_channel", "substring_bonus_rank", "display_top_width",
+              "rerank_pool_floor", "rerank_pool_mult")
+    overrides = {k: getattr(args, k) for k in tuning if getattr(args, k) is not None}
+    with config.local_scope():
+        try:
+            config.override_local({"query_cache_ttl": 0, **overrides})
+        except (TypeError, ValueError) as exc:
+            ap.error(str(exc))
+        effective = {k: config.get(k) for k in (*tuning, "snippet_width")}
+        _evaluate(args, effective)
 
+
+def _evaluate(args, effective):
+    print("本次检索参数:", effective)
     if args.legacy_snippet:
-        # 消融实验:复现改动前的片段行为,用来量化"片段窗口化"的贡献
-        import backend.retrieval as _r
-        _r.page_snippet = lambda chunks, query, width=0: (chunks[0]["text"][:400] if chunks else "")
-        print("[消融] 片段已退回 text[:400]\n")
+        print("[消融] 仅用代表块 text[:400] 评分，不改变重排输入\n")
 
     db = lancedb.connect(config.DB_PATH)
     table = db.open_table("chunks")
@@ -98,13 +135,15 @@ def main():
     n_degraded = 0
     degraded_paths: dict[str, int] = {}
     records = []
+    timings = []
     row_count = table.count_rows()
 
     for q in queries:
         diag: dict = {}
-        hits = search(table, q["query"], top_k=args.k,
-                      mode=args.mode, rerank=not args.no_rerank,
-                      structured=args.structured, diagnostics=diag)
+        hits = _search_for_scoring(table, q["query"], legacy_snippet=args.legacy_snippet,
+                                   top_k=args.k, mode=args.mode, rerank=not args.no_rerank,
+                                   structured=args.structured, diagnostics=diag)
+        timings.append(retrieval._timing_record(diag, args.mode, not args.no_rerank, args.structured))
         # 降级(嵌入/重排接口不可用)会显著影响排序质量,必须计入并上报 ——
         # 否则一次限流就能让分数无声下滑,把环境问题误读成代码退化。
         deg = diag.get("degraded") or []
@@ -149,6 +188,7 @@ def main():
             "snippet_at_1": s1, "snippet_at_k": sk, "degraded": deg,
             "grounded_snippet_at_1": grounded_1, "grounded_snippet_at_k": grounded_k,
             "grounded_page_at_k": page_ok,
+            "search_ms": timings[-1]["total_ms"], "candidates": diag["counts"]["candidates"],
             "structured": diag.get("structured", {"enabled": args.structured, "status": "disabled"}),
             "missing_in_top1": miss1, "top1_file": hits[0]["file"] if hits else None,
             "top1_page": hits[0]["page"] if hits else None,
@@ -183,6 +223,8 @@ def main():
             print(f"{src:<8} {m:>4} {sum(x['recall'] for x in rs)/m:>8.0%} "
                   f"{sum(x['snippet_at_k'] for x in rs)/m:>10.0%} "
                   f"{sum(x['snippet_at_1'] for x in rs)/m:>10.0%}")
+    timing = timing_report.summarize(timings)
+    print(f"检索耗时 (ms，含首查，不含整页核对): {timing['total_ms']}")
     if n_degraded:
         print(f"{'-'*66}")
         print(f"⚠ 降级 {n_degraded}/{n} 条查询({degraded_paths})")
@@ -194,6 +236,7 @@ def main():
             "k": args.k, "mode": args.mode, "structured": args.structured,
             "rerank": not args.no_rerank,
             "legacy_snippet": args.legacy_snippet,
+            "tuning": effective, "timing": timing,
             "recall": tot_recall / n, "snippet_at_k": tot_sk / n, "snippet_at_1": tot_s1 / n,
             "grounded_snippet_at_1": tot_grounded_1 / n, "grounded_snippet_at_k": tot_grounded_k / n,
             "grounded_page_at_k": tot_page_k / n,

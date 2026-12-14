@@ -34,7 +34,16 @@ export interface Stats {
   vectors?: VectorStatus
 }
 
-export interface HistoryEntry {
+export type IngestStatus = 'done' | 'partial' | 'failed'
+
+interface IngestHistoryResult {
+  // 旧历史没有终态和计划数，健康接口会将缺失值返回为 null。
+  status?: IngestStatus | null
+  total_files?: number | null
+  error_count?: number | null
+}
+
+export interface HistoryEntry extends IngestHistoryResult {
   time: string
   added: number
   removed: number
@@ -47,6 +56,7 @@ export interface IndexHealthVectorPartition {
   table: string
   rows: number
   indices: string[]
+  selected?: boolean
 }
 
 export interface IndexHealth {
@@ -60,7 +70,7 @@ export interface IndexHealth {
   disk_files?: number
   data_bytes?: number | null
   fragmentation_ratio?: number
-  last_ingest: {
+  last_ingest: IngestHistoryResult & {
     time: string | null
     added: number | null
     removed: number | null
@@ -89,8 +99,12 @@ export interface LibraryStatus {
 }
 
 export interface IngestState {
-  phase: string
+  phase?: 'extracting' | 'indexing' | IngestStatus
+  /** 已成功写入的文件数，不是提取/向量化已处理数。 */
+  done?: number
   total_files?: number
+  removed?: number
+  error_count?: number
   extract?: { done: number; total: number }
   embed?: { done: number; total: number }
   chunks?: number
@@ -216,6 +230,7 @@ export interface SearchResponse {
 }
 
 export interface PageResponse {
+  source_md5?: string | null
   text: string
   ocr: boolean
   warnings: ApiWarning[]
@@ -282,9 +297,9 @@ export interface OcrHealth {
   } | null
 }
 
-async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const r = await fetch(BASE + path, { signal })
-  if (!r.ok) throw new Error(await errorText(r))
+async function get<T>(path: string, signal?: AbortSignal, cache?: RequestCache): Promise<T> {
+  const r = await fetch(BASE + path, { signal, cache })
+  if (!r.ok) throw await apiError(r)
   return r.json() as Promise<T>
 }
 
@@ -294,19 +309,19 @@ async function post<T>(path: string, body?: unknown): Promise<T> {
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
-  if (!r.ok) throw new Error(await errorText(r))
+  if (!r.ok) throw await apiError(r)
   return r.json() as Promise<T>
 }
 
 async function postWithHeader<T>(path: string, header: string, value: string): Promise<T> {
   const r = await fetch(BASE + path, { method: 'POST', headers: { [header]: value } })
-  if (!r.ok) throw new Error(await errorText(r))
+  if (!r.ok) throw await apiError(r)
   return r.json() as Promise<T>
 }
 
 async function del<T>(path: string): Promise<T> {
   const r = await fetch(BASE + path, { method: 'DELETE' })
-  if (!r.ok) throw new Error(await errorText(r))
+  if (!r.ok) throw await apiError(r)
   return r.json() as Promise<T>
 }
 
@@ -316,14 +331,26 @@ async function put<T>(path: string, body: unknown): Promise<T> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
-  if (!r.ok) throw new Error(await errorText(r))
+  if (!r.ok) throw await apiError(r)
   return r.json() as Promise<T>
 }
 
-/** 后端用 HTTPException 返回可读原因(如取值超范围),尽量透出给用户 */
-async function errorText(r: Response): Promise<string> {
+export class ApiError extends Error {
+  readonly status: number
+  readonly code?: string
+
+  constructor(message: string, status: number, code?: string) {
+    super(message)
+    this.status = status
+    this.code = code
+  }
+}
+
+/** 保留 v2 的稳定错误码，同时兼容普通 HTTPException 的可读原因。 */
+async function apiError(r: Response): Promise<ApiError> {
   const detail = await r.json().catch(() => null)
-  return detail?.error?.message ?? detail?.detail ?? `${r.status} ${r.statusText}`
+  const message = detail?.error?.message ?? detail?.detail ?? `${r.status} ${r.statusText}`
+  return new ApiError(message, r.status, detail?.error?.code)
 }
 
 export const getState = () => get<IngestState>('/state')
@@ -394,6 +421,14 @@ export function parseExactFiles(raw: string | (string | null)[] | null | undefin
   return [...new Set(files)]
 }
 
+/** notice 汇总了降级告警；身份提示等额外告警仍应保留。 */
+export function searchMessages({ notice, warnings }: Pick<SearchResponse, 'notice' | 'warnings'>) {
+  const messages = warnings.map(({ message }) => message)
+  const summary = messages.join('; ')
+  if (notice && summary !== notice && !summary.startsWith(notice + '; ')) messages.unshift(notice)
+  return [...new Set(messages)]
+}
+
 export const searchDocs = (
   q: string, category?: string, topK = 5, mode = 'mixed', rerank = true,
   file?: string, maxPerDoc = 0, signal?: AbortSignal, structured = false, files?: string[],
@@ -409,10 +444,17 @@ export const searchDocs = (
   for (const item of files ?? []) params.append('files', item)
   return get<SearchResponse>('/v2/search?' + params.toString(), signal)
 }
-export const readPage = (file: string, page: number, signal?: AbortSignal, cursor = '') =>
-  get<PageResponse>(
-    '/v2/page?' + new URLSearchParams({ file, page: String(page), ...(cursor ? { cursor } : {}) }), signal,
-  )
+export async function readPage(file: string, page: number, signal?: AbortSignal, cursor = '', expectedMd5?: string | null) {
+  const params = new URLSearchParams({ file, page: String(page) })
+  if (cursor) params.set('cursor', cursor)
+  if (expectedMd5) params.set('expected_md5', expectedMd5)
+  // 同一检索结果再次打开时，原件仍可能已被替换，不能从浏览器缓存跳过校验。
+  const data = await get<PageResponse>('/v2/page?' + params, signal, expectedMd5 ? 'no-store' : undefined)
+  if (expectedMd5 && data.source_md5 && data.source_md5.toLowerCase() !== expectedMd5.toLowerCase()) {
+    throw new ApiError('原件与检索证据版本不一致', 409, 'SOURCE_CHANGED')
+  }
+  return data
+}
 export const runIngest = (rebuild = false) =>
   post<{ ok: boolean; error?: string }>('/ingest' + (rebuild ? '?rebuild=true' : ''))
 /** PDF 深链:#page=N 让浏览器查看器直接定位到命中页;MD 无此语义,忽略 page */
@@ -452,12 +494,27 @@ export const resetConfig = (names?: string[]) =>
 
 // ---------- 导出 / 导入 ----------
 
-/** 数据包清单摘要 */
-export interface BundleManifest {
+interface BundleDiagnostics {
+  missing_documents: string[]
+  warnings: string[]
+}
+
+export interface BundleBuildResult extends BundleDiagnostics {
+  path: string
+  bytes: number
+  documents: number
+  external_documents: number
+  includes_external_documents: boolean
+  elapsed: number
+}
+
+/** 数据包清单摘要；旧包不含缺失原件清单。 */
+export interface BundleManifest extends Partial<BundleDiagnostics> {
   format: string
   version: number
   created_at: string
   includes_documents?: boolean
+  includes_external_documents?: boolean
   counts: { documents: number; chunks: number }
   embedding: { base_url: string; model: string; dim: number | null }
   source?: { pdf_root: string; db_path: string }
@@ -526,7 +583,7 @@ export interface ProviderAttachment {
   external?: boolean
   document_id: string
   provider_index: number
-  already_imported?: boolean
+  already_imported?: boolean | null
 }
 
 export interface ProviderDocumentBinding {
@@ -553,25 +610,44 @@ export interface ProviderDocumentsResponse {
   warnings?: ApiWarning[]
 }
 
-export const getProviders = () => get<{ providers: { name: string; enabled: boolean }[] }>('/providers')
+export interface ProviderInfo {
+  name: string
+  enabled: boolean
+  capabilities?: string[]
+}
+
+export const getProviders = () => get<{ providers: ProviderInfo[] }>('/providers')
 export const searchProvider = (provider: string, query: string, limit = 30) =>
   get<{ query: string; candidates: ProviderSummary[] }>(
     `/providers/${encodeURIComponent(provider)}/search?` +
     new URLSearchParams({ query, limit: String(limit) }))
 export const getProviderProduct = (provider: string, productId: string) =>
   get<{ detail: ProviderSummary & { attributes: Record<string, unknown> }; warnings?: ApiWarning[];
-    price_stock: { stock_quantity: number | null; currency: string;
+    price_stock: { provider?: string; provider_product_id?: string; stock_quantity: number | null; currency: string;
       price_tiers: { minimum_quantity: number; unit_price: string; end_number?: number }[] } | null }>(
     `/providers/${encodeURIComponent(provider)}/products/${encodeURIComponent(productId)}`)
-export const getProviderDocuments = (provider: string, productId: string) =>
+export const getProviderDocuments = (provider: string, productId: string, localOnly = false) =>
   get<ProviderDocumentsResponse>(
-    `/providers/${encodeURIComponent(provider)}/products/${encodeURIComponent(productId)}/documents`)
+    `/providers/${encodeURIComponent(provider)}/products/${encodeURIComponent(productId)}/documents`
+    + (localOnly ? '?local_only=true' : ''), undefined, localOnly ? 'no-store' : undefined)
+
+/** 原厂外链仅供用户打开，不经下载接口代取。 */
+export function providerExternalUrl(item: ProviderAttachment): string | undefined {
+  if (!item.external) return
+  try {
+    const url = new URL(item.url)
+    if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url.href
+  } catch {
+    // 无效链接仅显示附件名。
+  }
+}
 export const syncProviderDocuments = (provider: string, adminToken: string) =>
   postWithHeader<{ ok: boolean; started: boolean }>(
     `/providers/${encodeURIComponent(provider)}/sync`, 'X-Admin-Token', adminToken)
 export const importProviderDocument = (provider: string, productId: string,
   documentId: string, adminToken: string) => postWithHeader<{
-    ok: boolean; file: string; indexed: boolean; ingest_started: boolean;
+    ok: boolean; provider?: string; product_id?: string; document_id?: string
+    file: string; indexed: boolean; ingest_started: boolean;
     pending_indexing?: boolean; pages?: number; bytes: number; sha256: string
   }>(`/providers/${encodeURIComponent(provider)}/products/${encodeURIComponent(productId)}/import/${encodeURIComponent(documentId)}`,
     'X-Admin-Token', adminToken)
@@ -584,9 +660,19 @@ export const importConfig = (payload: unknown) =>
 
 export const listBundles = () => get<BundleEntry[]>('/export/bundles')
 export const buildBundle = (includeDocs: boolean, level: number, includeExternal = false) =>
-  post<{ path: string; bytes: number; documents: number; external_documents: number;
-    includes_external_documents: boolean; elapsed: number }>(
+  post<BundleBuildResult>(
     `/export/bundle?include_docs=${includeDocs}&include_external=${includeExternal}&level=${level}`)
+
+export function bundleWarning(result: Partial<BundleDiagnostics>) {
+  const missing = result.missing_documents ?? []
+  const warnings = result.warnings ?? []
+  if (!missing.length && !warnings.length) return null
+  const examples = missing.slice(0, 3).join('、') + (missing.length > 3 ? ' 等' : '')
+  return {
+    title: missing.length ? `缺少 ${missing.length} 份原件` : '数据包有警告',
+    detail: warnings.join('；') || `以下原件未打包：${examples}`,
+  }
+}
 export const deleteBundle = (name: string) =>
   del<{ ok: boolean }>(`/export/bundle?name=${encodeURIComponent(name)}`)
 export const bundleDownloadUrl = (name: string) =>

@@ -1,13 +1,10 @@
-import hashlib
 import hmac
 import json
 import os
-import re
 import subprocess
 import sys
-import tempfile
 import threading
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated
@@ -17,10 +14,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, StrictBool
 
-from . import (agent_routes, bundle, config, doc_utils, ingest_lock, library, log_filters,
-               provider_bindings, provider_routes, provider_service, retrieval, vecstore)
-from .file_guard import file_guard
+from . import (agent_routes, bundle, config, doc_utils, document_import, ingest_lock, library, log_filters,
+               provider_routes, provider_service, retrieval, vecstore)
+from .file_guard import data_guard
 
 ROOT = Path(__file__).resolve().parent
 
@@ -35,7 +33,7 @@ if config.MCP_INPROC:
     try:
         sys.path.insert(0, str(ROOT.parent))
         from server import mcp as _mcp          # noqa: E402
-        # stateless_http:十三个只读工具都不接收 Context,不使用 sampling/elicit/进度/订阅,
+        # stateless_http:十六个只读工具都不接收 Context,不使用 sampling/elicit/进度/订阅,
         # 分页游标本身也是 HMAC 自包含的(见 agent_paging)。有状态会话不承载任何
         # 业务语义,只会让进程重启后客户端拿着旧 Mcp-Session-Id 收到 "Session not found"。
         # 关掉后每个 POST 自包含,重启/重连/多副本都不需要重新 initialize。
@@ -190,9 +188,9 @@ def _vector_status(table) -> dict:
     ver_parts = []
     for m in metas:
         p = vecstore.open_partition(db, m["slug"])
-        ver_parts.append(f"{m['slug']}@{p.version if p is not None else '-'}")
-    key = "vecstatus:" + ",".join(ver_parts)
-    parts = library.cached(key, table, produce)
+        identity = (library.table_identity(p) or p.version) if p is not None else None
+        ver_parts.append((m["slug"], identity, m.get("updated_at")))
+    parts = library.cached("vecstatus", table, produce, revision=tuple(ver_parts))
     selected = [m["slug"] for m in vecstore.select_partitions(db)]
     return {"partitions": parts, "selected": selected,
             "current": vecstore.current_slug()}
@@ -295,7 +293,8 @@ def put_config(payload: dict) -> dict:
     if not isinstance(values, dict) or not values:
         raise HTTPException(400, "请求体需为 {\"values\": {名称: 值}}")
     try:
-        config.set_many(values)
+        with data_guard():
+            config.set_many(values)
     except (KeyError, ValueError, TypeError) as e:
         raise HTTPException(400, str(e))
     retrieval.reset_client()          # 超时/连接数等可能已变,重建连接池
@@ -305,10 +304,14 @@ def put_config(payload: dict) -> dict:
 
 @app.post("/api/config/reset")
 def reset_config(payload: dict | None = None) -> dict:
-    names = (payload or {}).get("names") or None
-    if names is not None and not isinstance(names, list):
-        raise HTTPException(400, "names 需为数组")
-    config.reset(names)
+    payload = payload or {}
+    if payload and (set(payload) != {"names"} or payload.get("names") is None):
+        raise HTTPException(400, "重置全部请传空对象，否则请指定 names 数组")
+    try:
+        with data_guard():
+            config.reset(payload.get("names"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     retrieval.reset_client()
     retrieval.reset_cache()
     return {"ok": True, "specs": config.snapshot()}
@@ -350,7 +353,8 @@ def import_config_file(payload: dict) -> dict:
     if not isinstance(tunables, dict):
         raise HTTPException(400, "配置内容缺少 tunables 字段")
     try:
-        config.set_many({k: v["value"] for k, v in tunables.items()})
+        with data_guard():
+            config.set_many({k: v["value"] for k, v in tunables.items()})
     except (KeyError, ValueError, TypeError) as e:
         raise HTTPException(400, str(e))
     retrieval.reset_client()
@@ -392,11 +396,14 @@ def build_bundle(
     """构建数据包;外部来源手册单独选择,避免意外分发。"""
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     dest = EXPORT_DIR / f"pdf-rag-bundle-{stamp}{_BUNDLE_SUFFIX}"
-    try:
-        return bundle.export_bundle(dest, include_docs=include_docs, level=level,
-                                    include_external=include_external)
-    except Exception as e:
-        raise HTTPException(500, f"构建失败: {type(e).__name__}: {e}")
+    with _bundle_write_guard():
+        try:
+            return bundle.export_bundle(dest, include_docs=include_docs, level=level,
+                                        include_external=include_external)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(500, "构建数据包失败，请检查磁盘空间和权限") from exc
 
 
 @app.get("/api/export/download")
@@ -436,25 +443,46 @@ def inspect_import(payload: dict) -> dict:
     }
 
 
+class BundleImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str
+    restore_docs: StrictBool = True
+    replace_index: StrictBool = True
+    apply_provider: StrictBool = True
+
+
+@contextmanager
+def _bundle_write_guard():
+    """导入导出共用索引任务锁;同时防止配置与文档绑定在批次中途改变。"""
+    try:
+        # 此处是新任务,不能把同 API 进程的另一请求误认成继承预约的子进程。
+        ingest_lock.claim(LOCK_FILE, os.getpid)
+    except ingest_lock.IngestBusy as exc:
+        raise HTTPException(409, str(exc)) from exc
+    try:
+        with data_guard():
+            yield
+    finally:
+        ingest_lock.release(LOCK_FILE)
+
+
 @app.post("/api/import/bundle")
-def apply_import(payload: dict) -> dict:
+def apply_import(payload: BundleImportRequest) -> dict:
     """执行导入。replace_index 时会先备份现有索引。"""
-    body = payload or {}
-    src = _bundle_path(str(body.get("name", "")))
-    if not src.is_file():
-        raise HTTPException(404, f"包不存在: {src.name}")
-    result = bundle.import_bundle(
-        src,
-        restore_docs=bool(body.get("restore_docs", True)),
-        replace_index=bool(body.get("replace_index", True)),
-        apply_provider=bool(body.get("apply_provider", True)),
-    )
-    if not result.get("ok"):
-        raise HTTPException(400, result.get("error", "导入失败"))
-    if body.get("replace_index", True):
-        retrieval.reset_client()
-        retrieval.reset_cache()
-    return result
+    src = _bundle_path(payload.name)
+    with _bundle_write_guard():
+        if not src.is_file():
+            raise HTTPException(404, f"包不存在: {src.name}")
+        result = bundle.import_bundle(src, restore_docs=payload.restore_docs,
+                                      replace_index=payload.replace_index,
+                                      apply_provider=payload.apply_provider)
+        if payload.replace_index:
+            # 即使恢复中途回滚,并发查询也可能持有短暂打开的句柄。
+            retrieval.reset_client()
+            retrieval.reset_cache()
+        if not result.get("ok"):
+            raise HTTPException(400, result.get("error", "导入失败"))
+        return result
 
 
 @app.get("/api/pdf")
@@ -495,61 +523,16 @@ def _require_admin(token: str) -> None:
         raise HTTPException(403, "forbidden")
 
 
-def _safe_external_name(value: str, fallback: str) -> str:
-    cleaned = re.sub(r'[\x00-\x1f\\/:*?"<>|]+', "_", Path(value).name).strip(" ._") or fallback
-    stem = cleaned[:-4] if cleaned.lower().endswith(".pdf") else cleaned
-    # 预留后缀和发生同名冲突时的哈希前缀,多字节字符不能超过文件系统字节上限。
-    stem = stem.encode("utf-8")[:176].decode("utf-8", errors="ignore").rstrip(" ._")
-    return f"{stem or 'manual'}.pdf"
-
-
-def _store_provider_pdf(product_id: str, model: str, data: bytes, sha256: str) -> tuple[str, bool]:
-    model_safe = re.sub(r"[^A-Za-z0-9.+-]+", "_", model).strip("._") or product_id
-    filename = _safe_external_name(
-        f"{product_id}_LCSC_{model_safe}_规格书.pdf", f"{product_id}_规格书.pdf")
-    collision_name = _safe_external_name(
-        f"{sha256[:12]}_{filename}", f"{product_id}_manual.pdf")
-    for name in (filename, collision_name):
-        rel = f"external/LCSC/{product_id}/{name}"
-        target = Path(doc_utils.resolve_source(rel))
-        if target.exists():
-            if target.is_file() and provider_bindings.document_hashes(target)[1] == sha256:
-                return rel, False
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(prefix=".lcsc-", suffix=".tmp", dir=target.parent,
-                                         delete=False) as stream:
-            temp = Path(stream.name)
-            try:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-            except OSError:
-                stream.close()
-                temp.unlink(missing_ok=True)
-                raise
-        try:
-            if provider_bindings.document_hashes(temp)[1] != sha256:
-                raise HTTPException(422, "下载文件校验失败")
-            os.replace(temp, target)
-        finally:
-            temp.unlink(missing_ok=True)
-        return rel, True
-    raise HTTPException(409, "目标文件名冲突,拒绝覆盖")
-
-
 @app.post("/api/providers/{provider}/sync")
 def sync_provider_documents(provider: str,
                             x_admin_token: Annotated[str, Header()] = "") -> dict:
+    """同步外部手册目录（不触碰普通手册），并非在线刷新商品。"""
     _require_admin(x_admin_token)
-    if provider != "lcsc":
-        raise HTTPException(501, "当前只有 LCSC Provider 支持外部资料同步")
-    enabled = any(item["name"] == provider and item["enabled"]
-                  for item in provider_service.list_providers()["providers"])
-    if not enabled:
-        raise HTTPException(404, "数据源未启用")
     try:
+        document_import.require_capability(provider, "sync")
         _spawn_ingest([], module="backend.external_ingest")
+    except library.LibraryError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
     except ingest_lock.IngestBusy as exc:
         raise HTTPException(409, str(exc)) from exc
     return {"ok": True, "provider": provider, "started": True}
@@ -558,96 +541,14 @@ def sync_provider_documents(provider: str,
 @app.post("/api/providers/{provider}/products/{product_id}/import/{document_id}")
 def import_provider_document(provider: str, product_id: str, document_id: str,
                              x_admin_token: Annotated[str, Header()] = "") -> dict:
-    """Import one provider-listed PDF into EXTERNAL_ROOT and index only that file."""
+    """导入已列出的商品附件，仅对目标文档发起索引任务。"""
     _require_admin(x_admin_token)
-    product_id = product_id.strip().upper()
-    if provider != "lcsc" or not re.fullmatch(r"C\d+", product_id) or len(product_id) > 32:
-        raise HTTPException(400, "仅支持有效的 LCSC C 编号")
-    if not re.fullmatch(r"[0-9a-f]{64}", document_id):
-        raise HTTPException(400, "附件标识无效")
     if _ingest_busy():
         raise HTTPException(409, "ingest 已在运行,请稍后重试")
-
     try:
-        doc_utils.source_roots()
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
-
-    def finish(file: str, indexed: bool, sha256: str, size: int, *, stored: bool = False) -> dict:
-        result = {"ok": True, "provider": provider, "product_id": product_id,
-                  "document_id": document_id, "file": file, "stored": stored,
-                  "indexed": indexed, "ingest_started": False, "bytes": size,
-                  "sha256": sha256}
-        if not indexed:
-            try:
-                _spawn_ingest(["--only", file])
-            except ingest_lock.IngestBusy:
-                result["pending_indexing"] = True
-            else:
-                result["ingest_started"] = True
-        return result
-
-    try:
-        prior = provider_bindings.list_bindings(provider=provider, external_id=product_id)
-    except (OSError, ValueError) as exc:
-        raise HTTPException(503, "本地商品关联不可读，请检查 source_bindings.json") from exc
-    for row in prior:
-        if row["document_id"] == document_id:
-            path, indexed = provider_bindings.locate(row, provider_bindings.indexed_pdfs())
-            if path:
-                return finish(path, indexed, row["sha256"], os.path.getsize(doc_utils.resolve_source(path)))
-
-    try:
-        attachment = provider_service.attachment_by_id(provider, product_id, document_id)
-        if attachment.get("external"):
-            raise HTTPException(422, "此附件只提供原厂外链,请打开厂商页面后手动获取")
-        detail = provider_service.product(provider, product_id, include_price=False)["detail"]
-        if detail.get("provider_product_id") != product_id:
-            raise HTTPException(400, "商品编号与详情不一致")
-        data = provider_service.download_attachment(
-            provider, attachment["url"], config.EXTERNAL_MAX_BYTES)
+        return document_import.import_document(provider, product_id, document_id, spawn=_spawn_ingest)
     except library.LibraryError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
-    if not isinstance(data, bytes) or len(data) > config.EXTERNAL_MAX_BYTES:
-        raise HTTPException(413, "手册超过允许的大小上限")
-    if not data.startswith(b"%PDF-"):
-        raise HTTPException(422, "上游响应不是有效 PDF")
-    try:
-        import pymupdf as fitz
-        with fitz.open(stream=data, filetype="pdf") as pdf:
-            if pdf.needs_pass or len(pdf) < 1:
-                raise ValueError("PDF encrypted or empty")
-            page_count = len(pdf)
-    except Exception:
-        raise HTTPException(422, "PDF 文件无法解析") from None
-
-    md5 = hashlib.md5(data).hexdigest()
-    sha256 = hashlib.sha256(data).hexdigest()
-    model = str(detail.get("manufacturer_part_number") or "")
-    try:
-        # 下载不占锁。两个请求即使并行下载了相同内容,也只保存一份文档。
-        with file_guard(Path(config.SETTINGS_FILE).parent / "provider_import.lock"):
-            target_rel, indexed = provider_bindings.locate(
-                {"md5": md5, "sha256": sha256}, provider_bindings.indexed_pdfs())
-            stored = False
-            if not target_rel:
-                target_rel = next((row["file"] for row in provider_bindings.list_bindings(provider=provider)
-                                   if row["sha256"] == sha256 and provider_bindings.matches(row["file"], row)), None)
-            if not target_rel:
-                target_rel, stored = _store_provider_pdf(product_id, model, data, sha256)
-            provider_bindings.bind_document(
-                provider=provider, external_id=product_id, document_id=document_id,
-                file=target_rel, md5=md5, sha256=sha256,
-                name=attachment.get("name") or Path(target_rel).name,
-                kind=attachment.get("kind") or "spec", model_no=model,
-                category=str((detail.get("attributes") or {}).get("catalog_name") or "LCSC"),
-                size=len(data))
-    except (OSError, ValueError) as exc:
-        raise HTTPException(500, "保存手册或商品关联失败") from exc
-
-    result = finish(target_rel, indexed, sha256, len(data), stored=stored)
-    result["pages"] = page_count
-    return result
 
 
 def _spawn_daemon() -> None:

@@ -3,7 +3,7 @@ import { computed, onUnmounted, shallowRef, watch } from 'vue'
 import { NAlert, NButton, NCard, NEmpty, NProgress, NSpace, NSpin, NTag } from 'naive-ui'
 import { getLibraryStatus } from '../api'
 import type { ApiWarning, LibraryStatus } from '../api'
-import { coveragePercentage } from '../indexHealth'
+import { coveragePercentage, ingestSummary, vectorSummary } from '../indexHealth'
 
 const props = defineProps<{ refreshToken?: number }>()
 
@@ -13,6 +13,7 @@ const loading = shallowRef(false)
 let controller: AbortController | undefined
 
 const health = computed(() => status.value?.health)
+const lastResult = computed(() => health.value?.last_ingest ? ingestSummary(health.value.last_ingest) : null)
 const coverage = computed(() => coveragePercentage(status.value))
 const coverageLabel = computed(() => {
   if (coverage.value === null) return '—'
@@ -78,12 +79,7 @@ const coverageWarnings = computed<ApiWarning[]>(() => {
   return warnings
 })
 
-const vectorLabel = computed(() => {
-  const partitions = health.value?.vector_partitions
-  if (!partitions?.length) return '不可用'
-  const ready = partitions.every((part) => part.indices.length > 0)
-  return `${partitions.length} 个分区 · ${ready ? '索引就绪' : '有待建索引'}`
-})
+const vectorLabel = computed(() => vectorSummary(health.value?.vector_partitions))
 const snapshotLabel = computed(() => health.value?.entity_snapshot ? '已生成 · 可按版本复用' : '尚未生成')
 const fragmentLabel = computed(() => health.value?.fragmentation_ratio === undefined
   ? '-'
@@ -219,8 +215,9 @@ onUnmounted(() => controller?.abort())
           </div>
         </div>
 
-        <div v-if="health.last_ingest" class="history">
-          上次索引：新增 {{ health.last_ingest.added ?? '-' }} · 移除 {{ health.last_ingest.removed ?? '-' }}
+        <div v-if="health.last_ingest && lastResult" class="history">
+          上次索引：<n-tag size="tiny" :type="lastResult.type">{{ lastResult.label }}</n-tag>
+          成功 / 计划 {{ lastResult.files }} · 移除 {{ health.last_ingest.removed ?? '-' }} · 错误 {{ lastResult.errors }}
           · 跳过 {{ health.last_ingest.skipped }} · 耗时 {{ health.last_ingest.elapsed ?? '-' }}s
         </div>
         <div class="footnote">检查于 {{ status.checked_at }}</div>

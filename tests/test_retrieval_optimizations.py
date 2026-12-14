@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 import lancedb
 import pyarrow as pa
 
-from backend import agent_api, agent_grep, entity, ingest, library, retrieval, vecstore
+from backend import agent_api, agent_grep, entity, ingest, library, retrieval, search_cache, vecstore
 from tests.support import override_config
 
 
@@ -250,9 +250,12 @@ class IngestBatchingAndCompactTest(unittest.TestCase):
         # 1 次 batch delete + 1 次 batch add → 版本仅前进 2
         self.assertEqual(table.version, 3)
 
-        # 自动整理应保持 FTS 索引与行数完好
+        # 自动整理保持 FTS 和行数完好，近期读者仍可用原版本重开。
         ingest.ensure_fts_index(table)
-        ingest._auto_optimize([("chunks", table)], keep_minutes=0)
+        ingest._auto_optimize([("chunks", table)])
+        reader = self.db.open_table("chunks")
+        reader.checkout(1)
+        self.assertEqual(reader.count_rows(), 18)
         self.assertEqual(table.count_rows(), 17)
         self.assertTrue(table.search("updated", query_type="fts").limit(5).to_list())
 
@@ -520,7 +523,7 @@ class SingleFlightTest(unittest.TestCase):
 
         with patch.object(retrieval, "_post_retry", side_effect=post) as upstream, \
              patch.object(retrieval, "_search_uncached", side_effect=recall) as search, \
-             override_config(embed_base_url=first + "/", query_cache_ttl=60,
+             override_config(embed_base_url=first + "/", embed_dimensions=1, query_cache_ttl=60,
                              query_cache_size=8, embed_cache_size=8), \
              ThreadPoolExecutor(max_workers=2) as pool:
             old = pool.submit(retrieval.search, table, "same")
@@ -551,7 +554,7 @@ class SingleFlightTest(unittest.TestCase):
                 self.assertTrue(release.wait(5))
             return [{"file": table.name}], True
 
-        with patch.object(retrieval, "Future", _tracking_future_type(joined, expected=1)), \
+        with patch.object(search_cache, "Future", _tracking_future_type(joined, expected=1)), \
              patch.object(retrieval, "_search_uncached", side_effect=recall) as search, \
              override_config(query_cache_ttl=60, query_cache_size=8), \
              ThreadPoolExecutor(max_workers=2) as pool:
@@ -569,7 +572,7 @@ class SingleFlightTest(unittest.TestCase):
             self.assertEqual(leader.result(timeout=3), [{"file": "old"}])
             self.assertEqual(retrieval.search(new, "same"), [{"file": "new"}])
         self.assertEqual([call.args[0] for call in search.call_args_list], [old, new])
-        self.assertFalse(retrieval._RESULT_INFLIGHT)
+        self.assertFalse(search_cache.results.inflight)
 
     def test_reset_of_shared_embedding_aborts_mixed_search_instead_of_degrading(self):
         started, joined, release = threading.Event(), threading.Event(), threading.Event()
@@ -586,7 +589,7 @@ class SingleFlightTest(unittest.TestCase):
             return SimpleNamespace(json=lambda: {"data": [{"embedding": [1.0 if first else 2.0] * 4}]})
 
         # 两次搜索 mode 不同,只共享嵌入。走真实 mixed 并行通道和 _search_partition。
-        with patch.object(retrieval, "Future", _tracking_future_type(joined, expected=1)), \
+        with patch.object(search_cache, "Future", _tracking_future_type(joined, expected=1)), \
              patch.object(retrieval, "_post_retry", side_effect=post) as upstream, \
              patch.object(retrieval, "_channel_fts"), patch.object(retrieval, "_channel_substring"), \
              patch.object(library, "get_table", return_value=table), \
@@ -611,8 +614,8 @@ class SingleFlightTest(unittest.TestCase):
             self.assertEqual(leader.result(timeout=3), [])
             self.assertEqual(retrieval.embed_query("same"), [2.0] * 4)
         self.assertEqual(upstream.call_count, 2)
-        self.assertFalse(retrieval._EMBED_INFLIGHT)
-        self.assertFalse(retrieval._RESULT_INFLIGHT)
+        self.assertFalse(search_cache.embeddings.inflight)
+        self.assertFalse(search_cache.results.inflight)
 
     def test_reset_after_publish_still_rejects_delayed_waiter(self):
         joined = threading.Event()
@@ -631,8 +634,9 @@ class SingleFlightTest(unittest.TestCase):
                 raise RuntimeError("old failure")
             return SimpleNamespace(json=lambda: {"data": [{"embedding": [1.0]}]})
 
-        with patch.object(retrieval, "Future", DelayedFuture), \
+        with patch.object(search_cache, "Future", DelayedFuture), \
              patch.object(retrieval, "_post_retry", side_effect=post), \
+             override_config(embed_dimensions=1), \
              ThreadPoolExecutor(max_workers=2) as pool:
             for query, leader_error in (("ok", type(None)), ("error", RuntimeError)):
                 with self.subTest(query=query):
@@ -640,7 +644,7 @@ class SingleFlightTest(unittest.TestCase):
                     calls = [pool.submit(retrieval.embed_query, query) for _ in range(2)]
                     errors = [type(future.exception(timeout=5)) for future in calls]
                     self.assertCountEqual(errors, [leader_error, retrieval.SearchInvalidated])
-                    self.assertFalse(retrieval._EMBED_CACHE)
+                    self.assertFalse(search_cache.embeddings.entries)
 
     def test_eight_cold_embeddings_share_one_upstream_call(self):
         waiters = threading.Event()
@@ -655,7 +659,7 @@ class SingleFlightTest(unittest.TestCase):
             self.assertTrue(waiters.wait(timeout=3), "embedding waiters did not join")
             return FakeResp()
 
-        with patch.object(retrieval, "Future", _tracking_future_type(waiters)), \
+        with patch.object(search_cache, "Future", _tracking_future_type(waiters)), \
              patch.object(retrieval, "_post_retry", side_effect=fake_post), \
              override_config(embed_cache_size=8, embed_dimensions=4):
             vectors = self._launch_eight(lambda: retrieval.embed_query("shared cold query"))
@@ -684,7 +688,7 @@ class SingleFlightTest(unittest.TestCase):
             except RuntimeError as error:
                 return error
 
-        with patch.object(retrieval, "Future", _tracking_future_type(waiters)), \
+        with patch.object(search_cache, "Future", _tracking_future_type(waiters)), \
              patch.object(retrieval, "_post_retry", side_effect=fake_post), \
              override_config(embed_cache_size=8, embed_dimensions=4):
             results = self._launch_eight(capture)
@@ -719,7 +723,7 @@ class SingleFlightTest(unittest.TestCase):
             return retrieval.search(table, "QMC6309 voltage", mode="fts", rerank=False,
                                     diagnostics=diagnostics[index])
 
-        with patch.object(retrieval, "Future", _tracking_future_type(waiters)), \
+        with patch.object(search_cache, "Future", _tracking_future_type(waiters)), \
              patch.object(retrieval, "_channel_fts", side_effect=fake_fts), \
              patch.object(retrieval, "_channel_substring"), \
              override_config(query_cache_ttl=0):
@@ -753,13 +757,13 @@ class SingleFlightTest(unittest.TestCase):
             except RuntimeError as error:
                 return error
 
-        with patch.object(retrieval, "Future", _tracking_future_type(waiters)), \
+        with patch.object(search_cache, "Future", _tracking_future_type(waiters)), \
              patch.object(retrieval, "_recall_channels", side_effect=fake_recall), \
              override_config(query_cache_ttl=60):
             results = self._launch_eight(capture)
             self.assertTrue(all(isinstance(result, RuntimeError) for result in results))
             self.assertTrue(all(str(result) == "retrieval mock failure" for result in results))
-            self.assertFalse(retrieval._RESULT_CACHE)
+            self.assertFalse(search_cache.results.entries)
             recovered = retrieval.search(table, "QMC6309 voltage", mode="fts", rerank=False)
 
         self.assertEqual(len(calls), 2)

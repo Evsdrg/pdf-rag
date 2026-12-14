@@ -32,7 +32,7 @@ import zstandard as zstd
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from backend import bundle, config   # noqa: E402  (需先设置 sys.path)
+from backend import bundle, config, doc_utils, library   # noqa: E402  (需先设置 sys.path)
 
 DOCS_DIRNAME = "pdf"          # 包内手册目录,与 config 的 PDF_ROOT 默认值一致
 INDEX_DIRNAME = "index.lance"  # 包内索引目录,与 config 的 DB_PATH 默认值一致
@@ -67,29 +67,30 @@ def stage_index(dest: Path) -> None:
     src = Path(config.DB_PATH)
     if not src.is_dir():
         raise SystemExit(f"索引不存在: {src}\n先跑 uv run python -m backend.ingest")
-    shutil.copytree(src, dest / INDEX_DIRNAME)
+    bundle._require_stable_index()
+
+    def ignore(directory, names):
+        root = Path(directory)
+        skip = {name for name in names if library.is_index_workspace(name)} if root == src else set()
+        if any((root / name).is_symlink() for name in names if name not in skip):
+            raise ValueError(f"索引目录含有不能交付的符号链接: {root}")
+        return skip
+
+    shutil.copytree(src, dest / INDEX_DIRNAME, ignore=ignore)
+    bundle._require_stable_index()
 
 
 def stage_docs(dest: Path) -> tuple[int, list[str]]:
-    """按索引里记录的相对路径拷 PDF/Markdown —— 保证包内每个被索引引用的文件都在。
-
-    返回 (拷贝份数, 索引引用但磁盘缺失的文件)。
-    """
-    root = Path(config.PDF_ROOT)
-    dest_root = dest / DOCS_DIRNAME
-    copied = 0
-    missing: list[str] = []
-    for doc in bundle._indexed_files():
-        rel = doc["file"]
-        src = root / rel
-        if not src.is_file():
-            missing.append(rel)
-            continue
-        target = dest_root / rel
+    """仅复制普通手册，并按索引摘要核验真正写入交付目录的内容。"""
+    sources, missing = bundle._document_sources(bundle._indexed_files(), internal=True, external=False)
+    for rel, (src, expected) in sources.items():
+        target = dest / DOCS_DIRNAME / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, target)
-        copied += 1
-    return copied, missing
+        if bundle._md5(target) != expected:
+            target.unlink()
+            raise ValueError(f"手册原件与索引 md5 不符，请重新索引后交付: {rel}")
+    return len(sources), missing
 
 
 def stage_parsed(dest: Path) -> None:
@@ -104,8 +105,10 @@ def write_manifest(dest: Path, docs: int) -> None:
     index_mb = sum(f.stat().st_size for f in (dest / INDEX_DIRNAME).rglob("*")
                    if f.is_file()) / 1048576
     parsed = dest / PARSED_DIRNAME
-    n_chunks = sum(1 for _ in open(parsed / "chunks.jsonl", encoding="utf-8")) \
-        if (parsed / "chunks.jsonl").is_file() else 0
+    n_chunks = 0
+    if (parsed / "chunks.jsonl").is_file():
+        with (parsed / "chunks.jsonl").open(encoding="utf-8") as stream:
+            n_chunks = sum(1 for _ in stream)
     lines = [
         "PDF-RAG 交付包",
         "=" * 40,
@@ -132,7 +135,7 @@ def write_manifest(dest: Path, docs: int) -> None:
         "换模型后普通增量只覆盖变化文件;完整迁移先设当前模型,再执行:",
         "  uv run python -m backend.ingest --rebuild-vectors <同名模型>",
         "随后配置 vector_models_priority 并检查覆盖率。",
-        "--rebuild 只重建主表文本,不是模型迁移命令。",
+        "--rebuild 同盘重建主表和当前分区，可能复用未变的向量，并非强制重算命令。",
         "API 密钥不随包提供,需自行在 .env 填写 EMBED_API_KEY。",
         "",
         "部署步骤见 DEPLOY.md。",
@@ -178,7 +181,7 @@ def make_zip(stage: Path, out: Path) -> int:
     return count
 
 
-def verify(stage: Path, missing: list[str]) -> list[str]:
+def verify(stage: Path, missing: list[str], *, include_docs: bool = True) -> list[str]:
     """交付前的自检:该在的都在,且索引引用的手册一份不缺。"""
     problems = []
     if missing:
@@ -188,10 +191,9 @@ def verify(stage: Path, missing: list[str]) -> list[str]:
                 f"{PARSED_DIRNAME}/chunks.jsonl", f"{PARSED_DIRNAME}/README.txt"):
         if not (stage / rel).exists():
             problems.append(f"缺少 {rel}")
-    n_pdf = sum(1 for f in (stage / DOCS_DIRNAME).rglob("*")
-                if f.is_file() and f.suffix.lower() in STORED_SUFFIXES)
-    if n_pdf == 0:
-        problems.append("包内没有任何手册")
+    if include_docs and not any(f.is_file() and (f.suffix.lower() == ".pdf" or doc_utils.is_markdown(f.name))
+                                for f in (stage / DOCS_DIRNAME).rglob("*")):
+        problems.append("包内没有任何普通手册")
     return problems
 
 
@@ -240,7 +242,7 @@ def main() -> None:
     write_manifest(stage, docs)
     print(f"[6/6] 写入 {MANIFEST_NAME}")
 
-    problems = verify(stage, missing)
+    problems = verify(stage, missing, include_docs=not args.no_docs)
     size_mb = sum(f.stat().st_size for f in stage.rglob("*") if f.is_file()) / 1048576
     print(f"\n目录就绪: {stage}  ({size_mb:.0f} MB)")
     if problems:

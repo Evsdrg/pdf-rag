@@ -1,7 +1,7 @@
 """结构化检索共用的有界证据窗口;优先保全主证据,副窗须有查询信息增益。"""
 import re
 
-from . import config, query_lex
+from . import config, query_lex, windows
 
 MAX_WINDOWS = 2
 MAX_HEADER_CHARS = 500
@@ -35,16 +35,15 @@ def _coverage(text: str, query: str, terms=None, query_keys=None) -> set[str]:
 
 def _window(row: dict, query: str, width: int, terms=None, models=None) -> tuple[int, int]:
     """在预算内选完整行;超长单行才保留显式截断,不为第二窗重定位主证据。"""
-    from . import retrieval
     text = row["text"]
     if len(text) <= width:
         return 0, len(text)
     if terms is None or models is None:
-        terms, models = retrieval._query_terms(query)
-    active = retrieval._active_terms(terms, models)
+        terms, models = query_lex.query_terms(query)
+    active = windows.active_terms(terms, models)
     bonus = config.get("num_unit_bonus")
     best, score = (0, min(width, len(text))), -1.0
-    starts = retrieval._window_starts(len(text), width)
+    starts = windows.window_starts(len(text), width)
     for offset in starts:
         before = text.rfind("\n", max(0, offset - 120), offset)
         start = before + 1 if before >= 0 else offset
@@ -55,7 +54,7 @@ def _window(row: dict, query: str, width: int, terms=None, models=None) -> tuple
             boundary = text.rfind("\n", start, end)
             if boundary > start:
                 end = boundary + 1
-        candidate_score = retrieval._score_active(text[start:end], active, bonus)
+        candidate_score = windows.score_active(text[start:end], active, bonus)
         if candidate_score > score:
             best, score = (start, end), candidate_score
     return best
@@ -87,24 +86,66 @@ def _prepare(query: str):
     return terms, models, keys
 
 
+def _contains(row, old, new):
+    header = old["table_header"]
+    return (new["chunk_id"] == old["chunk_id"] and new["index_md5"] == old["index_md5"]
+            and new["start_offset"] <= old["start_offset"] and new["end_offset"] >= old["end_offset"]
+            and (not header or new["table_header"] == header
+                 or header in row["text"][new["start_offset"]:old["start_offset"]]))
+
+
 class Bundles(dict):
     """每请求按需生成并复用证据包;窗口重排会取全池,无重排只取实际展示页。"""
-    def __init__(self, chunks_by_key: dict, query: str):
+    def __init__(self, chunks_by_key: dict, query: str, *, width: int = 0, base=None):
         super().__init__()
         self.chunks_by_key = chunks_by_key
         self.query = query
-        self.prepared = _prepare(query)
+        self.width = width or config.get("snippet_width")
+        self.base = base
+        self.prepared = base.prepared if base is not None else _prepare(query)
 
     def __missing__(self, key):
-        bundle = select(self.chunks_by_key[key], self.query, prepared=self.prepared)
+        bundle = select(self.chunks_by_key[key], self.query, prepared=self.prepared, width=self.width)
+        if self.base is not None:
+            bundle = self._expand(key, bundle)
         self[key] = bundle
         return bundle
 
+    def _expand(self, key, candidate):
+        original, chunks = self.base[key], self.chunks_by_key[key]
+        refs = original["references"]
+        if len(chunks) > 1 and any(not ref["chunk_id"] for ref in refs):
+            return original  # 无法可靠区分同页的匿名块
+        anchors = [(next(row for row in chunks if row.get("uid") == ref["chunk_id"]), ref) for ref in refs]
+        new = candidate["references"]
+        if len(new) >= len(refs) and all(_contains(row, ref, wider)
+                                         for (row, ref), wider in zip(anchors, new)):
+            return candidate
 
-def select(chunks: list[dict], query: str, *, prepared=None) -> dict:
-    from . import retrieval
+        # 先扣除全部旧窗、表头和分隔符，只用余量向后补整行，再向前补。
+        spare = self.width - len(original["text"])
+        selected = []
+        for row, ref in anchors:
+            raw = row["text"]
+            start, end = ref["start_offset"], ref["end_offset"]
+            limit = end + spare
+            hi = len(raw) if limit >= len(raw) else max(end, raw.rfind("\n", end, limit + 1))
+            lo = max(0, start - (limit - hi))
+            if lo:
+                boundary = raw.find("\n", lo - 1, start)
+                lo = boundary + 1 if boundary >= 0 else start
+            lo, hi = _compact(row, lo, hi, self.query)
+            budget = ref["snippet_end"] - ref["snippet_start"] + spare
+            text, wider = _piece(row, lo, hi, budget)
+            if not _contains(row, ref, wider):  # 前移恰好切入表头时保留原起点
+                text, wider = _piece(row, start, hi, budget)
+            selected.append((text, wider))
+            spare = budget - len(text)
+        return _bundle(selected)
 
-    width = int(config.get("snippet_width"))
+
+def select(chunks: list[dict], query: str, *, prepared=None, width: int = 0) -> dict:
+    width = width or config.get("snippet_width")
     terms, models, query_keys = _prepare(query) if prepared is None else prepared
     candidates, seen = [], set()
     for row in chunks:
@@ -114,7 +155,7 @@ def select(chunks: list[dict], query: str, *, prepared=None) -> dict:
         seen.add(identity)
         start, end = _window(row, query, width, terms, models)
         text = row["text"][start:end]
-        candidates.append((retrieval._score_window(text, terms, models), row, start, end))
+        candidates.append((windows.score_window(text, terms, models), row, start, end))
     candidates.sort(key=lambda item: -item[0])
     if not candidates:
         return {"text": "", "references": []}
@@ -140,6 +181,10 @@ def select(chunks: list[dict], query: str, *, prepared=None) -> dict:
                 best_secondary, best_gain = (text, reference), priority
     if best_secondary and MAX_WINDOWS > 1:
         selected.append(best_secondary)
+    return _bundle(selected)
+
+
+def _bundle(selected):
     pieces, references, length = [], [], 0
     for text, reference in selected:
         if pieces:

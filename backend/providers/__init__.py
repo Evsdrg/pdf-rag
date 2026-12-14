@@ -1,6 +1,7 @@
 """Provider abstractions, generic data models, and the opt-in LCSC provider."""
 
 from .base import (
+    DocumentImporter,
     Provider,
     ProviderBusinessError,
     ProviderDisabledError,
@@ -27,6 +28,7 @@ from .registry import DEFAULT_LCSC_ENABLED, ProviderRegistry, create_default_reg
 __all__ = [
     "ALLOWED_HOSTS",
     "DEFAULT_LCSC_ENABLED",
+    "DocumentImporter",
     "LCSCClient",
     "LCSCProvider",
     "PriceTier",

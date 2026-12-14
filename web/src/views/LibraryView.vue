@@ -4,6 +4,7 @@ import { NCard, NEmpty, NDataTable, NAlert, NSpin, NTag, NProgress } from 'naive
 import type { DataTableColumns } from 'naive-ui'
 import { getStats, getSWR } from '../api'
 import type { Stats, HistoryEntry, VectorPartition } from '../api'
+import { ingestSummary } from '../indexHealth'
 import CategoryBar from '../components/CategoryBar.vue'
 
 const stats = ref<Stats | null>(null)
@@ -64,10 +65,18 @@ function isSelected(slug: string) {
 
 const histCols: DataTableColumns<HistoryEntry> = [
   { title: '时间', key: 'time' },
-  { title: '新增', key: 'added', width: 80 },
-  { title: '移除', key: 'removed', width: 80 },
-  { title: '分块', key: 'chunks', width: 80 },
-  { title: '耗时(s)', key: 'elapsed', width: 90 },
+  {
+    title: '状态', key: 'status', width: 94,
+    render: (r) => {
+      const { type, label } = ingestSummary(r)
+      return h(NTag, { size: 'small', type }, () => label)
+    },
+  },
+  { title: '成功 / 计划', key: 'added', width: 105, render: (r) => ingestSummary(r).files },
+  { title: '移除', key: 'removed', width: 60 },
+  { title: '错误', key: 'error_count', width: 60, render: (r) => r.error_count ?? '-' },
+  { title: '分块', key: 'chunks', width: 70 },
+  { title: '耗时(s)', key: 'elapsed', width: 80 },
 ]
 </script>
 
@@ -93,7 +102,7 @@ const histCols: DataTableColumns<HistoryEntry> = [
             <CategoryBar :items="stats.categories" />
           </n-card>
           <n-card title="索引历史" class="col">
-            <n-data-table v-if="stats.history.length" :columns="histCols" :data="stats.history" size="small" :bordered="false" />
+            <n-data-table v-if="stats.history.length" :columns="histCols" :data="stats.history" size="small" :bordered="false" :scroll-x="620" />
             <n-empty v-else description="暂无历史记录" />
           </n-card>
         </div>

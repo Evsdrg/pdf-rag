@@ -24,7 +24,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from backend import config, entity, library, retrieval, vecstore  # noqa: E402
+from backend import config, entity, library, retrieval, search_cache, vecstore  # noqa: E402
 from tools.entity_cache_benchmark import measure_entity_cache  # noqa: E402
 
 EVAL = ROOT / "eval_queries.json"
@@ -112,7 +112,7 @@ def bench_channels(t, db, results: dict):
     # 测到的是命中缓存的 0.1ms,完全失真。
     cold = []
     for _ in range(5):
-        retrieval._PROJ_CACHE = None
+        search_cache.clear_tables()
         t0 = time.perf_counter()
         retrieval._proj_table(t)
         cold.append((time.perf_counter() - t0) * 1000)
@@ -138,7 +138,6 @@ def bench_channels(t, db, results: dict):
     # 这里测"缓存未命中"的成本 —— 即分区刚重建、版本变化后的第一条查询。
     meta = vecstore.list_partitions(db)[0]
     def cov_cold():
-        retrieval._COV_CACHE.clear()
         vecstore.coverage(db, t, meta["slug"])
     r = bench(cov_cold, n=10)
     show("覆盖率计算 (缓存未命中)", r, "扫全分区 uid,每版本一次")
@@ -168,7 +167,7 @@ def bench_structured(t, results: dict):
 
     for enabled in (False, True):
         def pipeline():
-            retrieval._RESULT_CACHE.clear()
+            search_cache.results.clear_entries()
             diag = {}
             retrieval.search(t, q, **{**SEARCH_KW, "structured": enabled}, diagnostics=diag)
             if diag.get("degraded"):
@@ -215,13 +214,13 @@ def bench_pipeline(t, queries: list[str], results: dict):
         show(f"{label} [冷]", r, "含首次缓存构建")
 
         # 热:复用投影表与覆盖率缓存,但必须**绕过结果缓存** —— 否则测到的是
-        # 0.1ms 的缓存命中。直接清结果缓存,不动 _PROJ_CACHE / _COV_CACHE。
+        # 0.1ms 的缓存命中。直接清结果缓存,不动投影表和覆盖率。
         probe = "热态探针查询 XYZ-12345"
         retrieval.search(t, probe, **{**SEARCH_KW, **kw})
 
         def hot_probe(**over):
             def f():
-                retrieval._RESULT_CACHE.clear()
+                search_cache.results.clear_entries()
                 retrieval.search(t, probe, **{**SEARCH_KW, **over})
             return f
         r2 = bench(hot_probe(**kw), n=8, warmup=2)

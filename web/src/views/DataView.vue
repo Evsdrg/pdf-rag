@@ -12,7 +12,7 @@ import {
 } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
 import {
-  applyBundle, buildBundle, bundleDownloadUrl, bundleImportBlocker, configExportUrl, deleteBundle,
+  applyBundle, buildBundle, bundleDownloadUrl, bundleImportBlocker, bundleWarning, configExportUrl, deleteBundle,
   importConfig, inspectBundle, listBundles,
   type BundleEntry, type InspectResult,
 } from '../api'
@@ -39,10 +39,12 @@ const applyProvider = computed({
   set: (value: boolean) => { applyProviderPreference.value = value },
 })
 
+const buildNotice = ref<ReturnType<typeof bundleWarning>>(null)
+const inspectedNotice = computed(() => inspected.value && bundleWarning(inspected.value.manifest))
 const buildHint = computed(() =>
   includeDocs.value
-    ? '包含向量索引与全部对应 PDF,可在另一台机器完整复原'
-    : '只包含向量索引(需目标机已有同样的 PDF 才能检索到正文)',
+    ? '包含向量索引与可读取的 PDF，缺少原件时会列出警告'
+    : '不打包普通 PDF，目标机需已有相应原件才能读取正文',
 )
 
 async function load() {
@@ -58,9 +60,13 @@ async function load() {
 
 async function build() {
   building.value = true
+  buildNotice.value = null
   try {
     const r = await buildBundle(includeDocs.value, level.value, includeExternal.value)
-    message.success(`已构建 ${(r.bytes / 1048576).toFixed(0)} MB,耗时 ${r.elapsed}s`)
+    const summary = `已构建 ${(r.bytes / 1048576).toFixed(0)} MB,耗时 ${r.elapsed}s`
+    buildNotice.value = bundleWarning(r)
+    if (buildNotice.value) message.warning(`${summary}，${buildNotice.value.title}`)
+    else message.success(summary)
     await load()
   } catch (e) {
     message.error(`构建失败:${(e as Error).message}`)
@@ -154,12 +160,15 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
     render: (r) => {
       const m = r.manifest
       if (!m?.counts) return h(NTag, { size: 'small', type: 'error' }, () => '清单不可读')
+      const warning = bundleWarning(m)
       return h(NSpace, { size: 4 }, () => [
         h(NTag, { size: 'small' }, () => `${m.counts.documents} 文档`),
         h(NTag, { size: 'small' }, () => `${m.counts.chunks} 块`),
-        m.includes_documents
-          ? h(NTag, { size: 'small', type: 'success' }, () => '含 PDF')
-          : h(NTag, { size: 'small', type: 'warning' }, () => '仅索引'),
+        warning
+          ? h(NTag, { size: 'small', type: 'warning', title: warning.detail }, () => warning.title)
+          : m.includes_documents || m.includes_external_documents
+            ? h(NTag, { size: 'small', type: 'success' }, () => '含 PDF')
+            : h(NTag, { size: 'small', type: 'warning' }, () => '仅索引'),
       ])
     },
   },
@@ -199,7 +208,7 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
     </n-card>
 
     <n-card title="数据包(向量索引 + 手册)" class="card">
-      <div class="hint">用 zstd 压缩为单个 <code>.tar.zst</code>,可在另一台机器完整复原检索能力。</div>
+      <div class="hint">用 zstd 压缩为单个 <code>.tar.zst</code>，用于迁移索引与所选手册。</div>
       <n-space align="center" style="margin-top: 12px" :size="16">
         <n-space align="center" :size="6">
           <n-switch v-model:value="includeDocs" size="small" />
@@ -216,6 +225,9 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
         <n-button type="primary" :loading="building" @click="build">构建数据包</n-button>
       </n-space>
       <div class="hint small">{{ buildHint }} 外部来源手册默认不打包,只有勾选后才加入数据包。</div>
+      <n-alert v-if="buildNotice" type="warning" :title="buildNotice.title" class="gap">
+        {{ buildNotice.detail }}
+      </n-alert>
     </n-card>
 
     <n-card title="已有数据包" class="card">
@@ -234,7 +246,10 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
 
     <n-card v-if="inspected" title="导入预检" class="card">
       <n-alert v-if="blocking" type="error" style="margin-bottom: 12px">{{ blocking }}</n-alert>
-      <n-alert v-else type="success" style="margin-bottom: 12px">可以导入。</n-alert>
+      <n-alert v-else-if="!inspectedNotice" type="success" style="margin-bottom: 12px">可以导入。</n-alert>
+      <n-alert v-if="inspectedNotice" type="warning" :title="inspectedNotice.title" class="gap">
+        {{ inspectedNotice.detail }}
+      </n-alert>
 
       <div class="grid">
         <div><span class="k">包名</span>{{ inspected.name }}</div>

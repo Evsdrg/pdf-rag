@@ -1,0 +1,498 @@
+"""REST v2 与 provider 的 OpenAPI 响应约定。路由直接返回 Response，不二次序列化。"""
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+
+class _Response(_Model):
+    schema_version: Literal[2]
+
+
+class ApiWarning(_Model):
+    code: str
+    message: str
+
+
+class ErrorDetail(_Model):
+    code: str
+    message: str
+    details: dict[str, Any]
+
+
+class ErrorResponse(_Response):
+    error: ErrorDetail
+
+
+ERROR_RESPONSES = {
+    status: {"model": ErrorResponse, "description": description}
+    for status, description in {
+        400: "请求参数无效或操作不可用",
+        404: "找不到目标文件",
+        409: "原件或索引版本已改变",
+        500: "请求执行失败",
+    }.items()
+}
+
+# /render 使用 response_class=Response；错误仍由 router 的 ERROR_RESPONSES 描述。
+RENDER_RESPONSES = {
+    200: {
+        "description": "PDF 物理页或裁剪区域的 JPEG 图像",
+        "content": {"image/jpeg": {"schema": {"type": "string", "format": "binary"}}},
+        "headers": {
+            "X-PDF-RAG-Metadata": {
+                "description": ("JSON 字符串，包含 schema_version、file、page、page_basis、kind、clip、"
+                                "width、height、mime_type；核验原件时另含 source_md5"),
+                "required": True,
+                "schema": {"type": "string"},
+            },
+        },
+    },
+}
+
+
+class Continuation(_Model):
+    type: Literal["cursor", "refine_query"]
+    reason: str | None = None
+
+
+class _CursorResponse(_Response):
+    next_cursor: str | None
+    continuation: Continuation | None = None
+
+
+class _BatchResponse(_CursorResponse):
+    count: int
+    total: int
+    truncated: bool
+
+
+class ModelIdentity(_Model):
+    token: str
+    status: Literal["matched", "unconfirmed"]
+    files: list[str]
+
+
+class ChunkReference(_Model):
+    chunk_id: str | None
+    index_md5: str | None
+    start_offset: int
+    end_offset: int
+    offset_basis: Literal["indexed_chunk"]
+
+
+class EvidenceReference(ChunkReference):
+    snippet_start: int | None = None
+    snippet_end: int | None = None
+    truncated_before: bool | None = None
+    truncated_after: bool | None = None
+    table_header: str | None = None
+    warnings: list[ApiWarning] = Field(default_factory=list)
+
+
+class FactSource(ChunkReference):
+    file: str
+    page: int
+    header_start_offset: int
+    header_end_offset: int
+
+
+class StructuredFact(_Model):
+    subject: str
+    parameter: str
+    symbol: str | None
+    values: dict[str, str]
+    unit: str
+    conditions: str
+    source: FactSource
+
+
+class SourceAlias(_Model):
+    file: str
+    model_no: str
+    index_md5: str
+    scope: Literal["same_bytes"]
+
+
+class RetrievalTrace(_Model):
+    kind: str
+    chunk_id: str
+    index_md5: str | None = None
+    scope: Literal["retrieval_only"]
+    seed_chunk_id: str | None = None
+    seed_file: str | None = None
+    seed_page: int | None = None
+    seed_index_md5: str | None = None
+    shared_entities: list[str] | None = None
+
+
+class SearchHit(_Model):
+    file: str
+    page: int
+    model_no: str
+    snippet: str
+    snippet_ref: EvidenceReference | None = None
+    evidence_refs: list[EvidenceReference] | None = None
+    category: str | None = None
+    product: str | None = None
+    kind: Literal["pdf", "md"] | None = None
+    c_id: str | None = None
+    version: str | None = None
+    score: float | None = None
+    rerank_score: float | None = None
+    structured_facts: list[StructuredFact] | None = None
+    retrieval_trace: RetrievalTrace | None = None
+    source_aliases: list[SourceAlias] | None = None
+    source_aliases_omitted: int | None = None
+
+
+class StructuredDiagnostics(_Model):
+    enabled: bool
+    status: str
+
+
+class SearchDebug(_Model):
+    mode: Literal["mixed", "fts", "vector"]
+    rerank: bool
+    structured: bool
+    file_count: int | None
+    vector_stale_hits: int
+
+
+class SearchResponse(_Response):
+    """compact 保留证据与降级提示，完整检索另带诊断信息。"""
+
+    query: str
+    count: int
+    results: list[SearchHit]
+    warnings: list[ApiWarning]
+    degraded: list[str]
+    truncated: bool
+    omitted_results: int
+    continuation_hint: str
+    continuation: Continuation | None
+    identity: list[ModelIdentity]
+    vector_partitions: list[str] | None = None
+    structured: StructuredDiagnostics | None = None
+    timings_ms: dict[str, float] | None = None
+    upstream: dict[str, Any] | None = None
+    notice: str | None = None
+    counts: dict[str, int] | None = None
+    cached: bool | None = None
+    debug: SearchDebug | None = None
+
+
+class GrepContext(_Model):
+    chunk_id: str
+    start_offset: int
+    end_offset: int
+    match: str
+    context: str
+
+
+class GrepPage(_Model):
+    file: str
+    page: int
+    model_no: str
+    index_md5: str | None = None
+    contexts: list[GrepContext]
+    indexed_matches: int
+    omitted_contexts: int
+    contexts_truncated: bool
+
+
+class GrepResponse(_BatchResponse):
+    pattern: str
+    match_mode: Literal["regex", "literal", "symbol"] | None = None
+    flex_separator: bool
+    count_basis: Literal["matched_pages"]
+    matches_basis: Literal["indexed_text_including_duplicates"]
+    results: list[GrepPage]
+
+
+class _Document(_Model):
+    file: str
+    kind: Literal["pdf", "md"]
+    page_basis: Literal["physical", "h1_section"]
+    total_pages: int
+
+
+class _ReadResponse(_CursorResponse, _Document):
+    source_md5: str | None = None
+
+
+class PageContent(_Model):
+    page: int
+    text: str
+    start_offset: int
+    end_offset: int
+    truncated: bool
+    ocr: bool
+    warnings: list[ApiWarning]
+
+
+class PageError(_Model):
+    page: int
+    error: ErrorDetail
+
+
+class PageResponse(_ReadResponse, PageContent):
+    """单页的文本、偏移和警告直接位于顶层。"""
+
+
+class PagesResponse(_ReadResponse):
+    truncated: bool
+    pages: list[PageContent | PageError]
+
+
+class SectionResponse(PagesResponse):
+    section_id: str
+    title: str
+    section_basis: Literal["heading", "bookmark_pages"]
+
+
+class OutlineEntry(_Model):
+    section_id: str
+    level: int
+    title: str
+    page: int
+
+
+class OutlineResponse(_BatchResponse, _Document):
+    outline: list[OutlineEntry]
+    note: str
+
+
+class IndexedFile(_Model):
+    file: str
+    category: str
+    model_no: str
+    c_id: str
+    version: str
+    product: str
+    kind: Literal["pdf", "md"]
+    pages: int
+    pages_basis: Literal["indexed_max_page"]
+    chunks: int
+
+
+class FilesResponse(_BatchResponse):
+    files: list[IndexedFile]
+
+
+class CategoriesResponse(_Response):
+    count: int
+    categories: list[str]
+    subcategories: dict[str, list[str]]
+
+
+class HealthPartition(_Model):
+    table: str
+    rows: int
+    indices: list[str]
+    selected: bool
+
+
+class IndexHealth(_Model):
+    status: Literal["ok", "degraded", "missing", "unknown"]
+    warnings: list[ApiWarning]
+    rows: int | None = None
+    table_version: int | None = None
+    fts_index: list[str] | None = None
+    vector_partitions: list[HealthPartition] | None = None
+    last_ingest: dict[str, Any] | None = None
+
+
+class OcrStatus(_Model):
+    backend: str
+    url: str
+    model: str | None = None
+    last_call: dict[str, Any] | None
+
+
+class StatusResponse(_Response):
+    indexed: bool
+    files: int
+    chunks: int
+    categories: int
+    last_ingest: str | None
+    last_ingest_status: str
+    source_status: str
+    source_files: int | None
+    source_by_kind: dict[str, int] | None
+    indexed_files: int
+    indexed_by_kind: dict[str, int]
+    unindexed_files: int | None
+    unindexed_by_kind: dict[str, int] | None
+    missing_source_files: int | None
+    unindexed_examples: list[str]
+    missing_source_examples: list[str]
+    warnings: list[ApiWarning]
+    health: IndexHealth
+    ocr: OcrStatus
+    checked_at: str
+
+
+class ProviderInfo(_Model):
+    name: str
+    enabled: bool
+    capabilities: list[str] = Field(default_factory=list)
+
+
+class ProvidersResponse(_Response):
+    providers: list[ProviderInfo]
+
+
+class ProductSummary(_Model):
+    provider: str
+    provider_product_id: str
+    manufacturer_part_number: str | None = None
+    manufacturer: str | None = None
+    description: str | None = None
+    package: str | None = None
+    product_url: str | None = None
+    datasheet_url: str | None = None
+
+
+class ProductSearchResponse(_Response):
+    query: str
+    candidates: list[ProductSummary]
+
+
+class ProductDetail(ProductSummary):
+    attributes: dict[str, Any]
+
+
+class PriceTier(_Model):
+    minimum_quantity: int
+    unit_price: str  # provider_service 的 Decimal 在 JSON 中为字符串。
+
+
+class PriceStock(_Model):
+    provider: str
+    provider_product_id: str
+    currency: str
+    stock_quantity: int | None
+    price_tiers: list[PriceTier]
+
+
+class ProductResponse(_Response):
+    detail: ProductDetail
+    price_stock: PriceStock | None
+    warnings: list[ApiWarning] = Field(default_factory=list)
+
+
+class Attachment(_Model):
+    document_id: str
+    provider_index: int
+    url: str
+    name: str | None = None
+    kind: str | None = None
+    size_bytes: int | None = None
+    already_imported: bool | None = None
+
+
+class LocalDocument(_Model):
+    provider: str
+    external_id: str
+    document_id: str
+    file: str
+    md5: str
+    sha256: str
+    name: str
+    kind: str
+    model_no: str
+    category: str
+    size: int
+    exists: bool
+    indexed: bool
+
+
+class DocumentsResponse(_Response):
+    provider: str
+    product_id: str
+    attachments: list[Attachment]
+    local_documents: list[LocalDocument]
+    warnings: list[ApiWarning] = Field(default_factory=list)
+
+
+ManualResolution = Literal["unique", "ambiguous", "not_found"]
+
+
+class PartCandidate(_Model):
+    provider: str
+    provider_product_id: str
+    model: str
+    manufacturer: str | None
+    package: str | None
+    files: list[str]
+    file_versions: list[str] = Field(description="与 files 同序的索引版本提示；空字符串表示未知")
+    exact: bool = Field(description="型号或商品号精确匹配，不表示手册唯一")
+    files_omitted: int
+    manual_resolution: ManualResolution
+    manual_count: int = Field(description="该候选截断前的不同手册路径数")
+
+
+class PartResolution(_Response):
+    query: str
+    resolution: Literal["exact", "ambiguous", "partial", "not_found"]
+    manual_resolution: ManualResolution = Field(description="按全部候选的不同索引路径判断，不确认厂商或版本")
+    manual_count: int
+    candidates: list[PartCandidate]
+    total: int
+    warnings: list[ApiWarning]
+    truncated: bool
+    continuation: Continuation | None
+
+
+class ManualChoice(_Model):
+    file: str
+    model_no: str
+    version: str
+    c_id: str
+
+
+class PageExcerpt(_Model):
+    page: int
+    basis: Literal["snippet", "anchor", "start", "end"]
+    text: str
+    truncated: bool
+    ocr: bool
+    warnings: list[ApiWarning]
+
+
+class EvidenceItem(_Model):
+    file: str
+    page: int
+    page_basis: Literal["physical", "h1_section"]
+    model_no: str
+    version: str
+    c_id: str
+    model_match: bool | None
+    source_verified: bool = Field(description="仅核对了原件摘要、可读性和页号，不代表参数正确")
+    snippet_match: Literal["not_checked", "exact", "anchor_only", "not_matched", "no_text"] = Field(
+        description="索引片段与命中页回读文本的对应关系。只定位到行或未匹配时需复核原文。")
+    text: str
+    snippet_ref: EvidenceReference
+    evidence_refs: list[EvidenceReference] | None = None
+    structured_facts: list[StructuredFact] | None = None
+    context: list[PageExcerpt] | None = None
+
+
+class EvidenceResponse(_Response):
+    query: str
+    evidence: list[EvidenceItem]
+    manual_resolution: ManualResolution | None = Field(default=None,
+        description="指定型号或遇到手册歧义时返回。ambiguous 时无证据，请用 files 选择确切手册")
+    manual_count: int | None = None
+    manuals: list[ManualChoice] | None = None
+    count: int
+    warnings: list[ApiWarning]
+    identity: list[ModelIdentity]
+    degraded: list[str]
+    omitted_results: int
+    truncated: bool
+    continuation: Continuation | None

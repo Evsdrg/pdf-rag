@@ -8,8 +8,8 @@
 
 ```text
 浏览器       → Web UI（Vue 3，由后端托管）
-MCP 客户端   → /mcp（13 个 pdf_rag_* 工具，含可选元器件数据源查询）
-Web / pi     → /api/v2/*（统一查询与读取协议）
+MCP 客户端   → /mcp/（16 个只读 pdf_rag_* 工具）
+Web / pi     → /api/v2/*（手册查询与读取）及 /api/providers（可选元器件数据源）
 管理接口     → /api/*（索引、配置、数据包和统计）
                     │
                     └→ LanceDB：主表文本/FTS + 按模型划分的向量分区
@@ -27,9 +27,9 @@ uv run run_backend.py       # http://127.0.0.1:8100
 
 1. 将 PDF/Markdown 手册放入 `pdf/`，或在 `.env` 中设置 `PDF_ROOT`。立创等外部来源手册使用默认 `data/external/`，不要写入只读的 `PDF_ROOT`。
 2. 打开 Web「索引状态」，手动触发**增量索引**；外部手册可在「元器件数据源」页按商品选择并导入。
-3. 在「检索测试」查询，或使用 MCP / REST 读页与检索。
+3. 在「检索测试」查询，或通过 MCP / REST [从型号查到可引用的原文](docs/MCP-PROTOCOL.md#1-从型号查到原文)。
 
-没有嵌入凭据时仍可使用全文和精确检索，但向量通道会明确降级。密钥只放在环境层，不进入索引、数据包、配置页面或公开文档。配置详见 [配置说明](docs/CONFIGURATION.md)。
+已有索引时，`pdf_rag_resolve_part` 默认只查本地。确认候选后把 `files` 传给 `pdf_rag_find_evidence`，默认走全文和型号子串、不重排，并核验原件。普通 `pdf_rag_search` 默认混合检索并重排，只查本地要同时指定 `mode="fts"` 和 `rerank=false`。新建索引仍需可用的嵌入服务；密钥只放在环境层，详见[配置说明](docs/CONFIGURATION.md)。
 
 ## 按任务查文档
 
@@ -49,12 +49,12 @@ uv run run_backend.py       # http://127.0.0.1:8100
 
 ## 主要能力
 
-- **三路召回与重排**：FTS、型号子串和向量候选经 RRF 融合、同文档去重和可选重排；降级原因显式返回。搜索还可显式启用默认关闭的无模型实体桥实验，最终仍引用原始 chunk。
-- **可追溯结果**：命中带文件、物理页/伪页、块标识和偏移；表格和曲线可继续回读原文或页图。
-- **有界 Agent 输出**：文件和目录分页，长页、跨页与章节支持游标续读，错误使用稳定错误码。
+- **三路召回与重排**：混合模式下向量检索与本地全文、型号子串检索并行，按固定顺序融合、去重和可选重排。可显式开启无模型实体桥实验，最终仍引用原始块。
+- **可追溯结果**：命中带文件、物理页/伪页、块标识和偏移。回读原文或页图时传 `expected_md5`，避免把旧片段与新版原件混用。
+- **有界 Agent 输出**：列表、grep、长页与章节支持游标续读；搜索、型号和证据结果过长时提示缩小范围重查。
 - **保守 OCR**：根据整份文档画像、页面内容、图片和矢量特征决定是否请求 OCR；证据不足时保留 OCR。
 - **独立并发**：本地解析进程与整轮 OCR 通路分别配置，不层层相乘；运行中的任务不动态扩容。
-- **多模型向量分区**：主表文本与向量解耦，每个分区记录模型、维度和输入类型契约，旧分区可保留。
+- **多模型向量分区**：主表文本与向量解耦，每个分区记录模型、维度和输入类型契约，旧分区可保留。已有库可[预建讯飞独立分区](docs/CONFIGURATION.md#讯飞-maas先建分区再切换)，核验覆盖后再切换服务。
 
 设计理由与不能破坏的不变量见 [架构设计](docs/ARCHITECTURE.md)。
 
@@ -62,20 +62,34 @@ uv run run_backend.py       # http://127.0.0.1:8100
 
 ```text
 backend/
-  main.py              管理、统计、原文件和应用装配
-  agent_routes.py      /api/v2 传输层
-  agent_api.py         统一响应、错误、诊断与参数边界
+  main.py              应用装配、管理、统计与原文件
+  agent_routes.py      手册查询与读取路由（/api/v2）
+  provider_routes.py   元器件数据源只读路由（/api/providers）
+  api_models.py        REST 查询响应、错误与页图的 OpenAPI 声明
+  agent_api.py         共享响应、错误、诊断与参数边界
+  agent_tasks.py       型号/商品号解析与原件核验
   agent_documents.py   按需读页、目录、章节和续读缓存
-  agent_grep.py        精确匹配与上下文聚合
+  agent_grep.py        索引匹配与上下文聚合
   agent_images.py      本地 PDF 页图
   agent_paging.py      输出预算和版本绑定游标
-  retrieval.py         三路召回、可选实体桥、融合、去重、重排和片段
-  query_lex.py         召回/片段/身份提示共用的完整料号、符号和单位边界
+  providers/           数据源能力、注册表、缓存与来源适配器
+  provider_service.py  数据源调用与本地绑定查询
+  document_import.py   外部附件校验、存储与入库衔接
+  provider_bindings.py 商品与本地手册的关联
+  scope.py             分类、路径子串与精确文件集合的共同过滤规则
+  retrieval.py         三路召回、可选实体桥、融合、去重与重排
+  query_lex.py         完整料号、符号和单位边界
   entity.py            查询期确定性实体索引与有界扩展（默认关闭）
-  evidence.py          结构化重排与片段共用的有界证据窗口
+  windows.py           共用窗口评分与片段定位
+  evidence.py          重排证据窗口与可选的前两条展示扩窗
+  model_limits.py      跨进程的模型请求并发预算（可选）
+  model_outputs.py     重排位置、向量维度与数值校验
+  table_regions.py     原生表格坐标校验、显式区域识别与 OTSL 解析
   table_facts.py       明确表头/同行条件的保守 Markdown 表格投影
+  vector_profile.py    讯飞独立分区预建与只读覆盖核验
   ingest.py            提取、嵌入与索引写入
-  library.py           表句柄、元数据、源文件覆盖和参数解析
+  ingest_recovery.py   跨表待补清单、同盘重建与切换恢复
+  library.py           表句柄、清单身份、元数据和源文件覆盖
   vecstore.py          uid、向量分区、契约与覆盖率
   doc_utils.py         PDF/Markdown 提取和表格处理
   ocr*.py              OCR 策略、后端与索引期请求队列
@@ -91,8 +105,8 @@ docs/                  设计、接口、配置、运维和实验文档
 ## 索引与数据包
 
 ```bash
-uv run python -m backend.ingest            # 增量：处理新增/变化/删除的文件
-uv run python -m backend.ingest --rebuild  # 重建主表文本；不是换模型的专用命令
+uv run python -m backend.ingest            # 普通手册增量，重试当前分区待补文件
+uv run python -m backend.ingest --rebuild  # 同盘重建主表和当前分区，须先确认两处手册根齐全
 ```
 
 `--rebuild-vectors`、碎片整理、指定文件重跑及数据包迁移属于运维操作，见[运维手册](docs/OPERATIONS.md)。系统不会仅因文档或配置改变而自动重建索引。
@@ -100,9 +114,9 @@ uv run python -m backend.ingest --rebuild  # 重建主表文本；不是换模�
 ## 开发与验证
 
 ```bash
-uv sync --group test
-uv run --group test python -X dev -W error::ResourceWarning -W error::FutureWarning -m unittest discover -s tests
-cd web && pnpm install && pnpm test && pnpm build
+uv sync --frozen --group test
+uv run --frozen --group test python -X dev -W error::ResourceWarning -W error::FutureWarning -m unittest discover -s tests -t .
+pnpm --dir web install --frozen-lockfile && pnpm --dir web test && pnpm --dir web run build
 node --experimental-strip-types --test clients/pi/pdf-rag-pi/tests/adapter.test.mjs
 python tools/check_docs.py
 ```

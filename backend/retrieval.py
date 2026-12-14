@@ -8,8 +8,8 @@
 以下设计点均经实测,勿凭直觉回退:
 
 * **型号子串召回**:FTS 对型号前缀有盲区(W25Q32 找不到 W25Q32JW)。
-* **页级累加计分**:同页多块累加是有效的相关性信号;改成块级独立计分会让正确页
-  被邻近页顶掉(实测回归)。
+* **按页计分**:默认累加同页多块；可选每个通道只取同页最高分，避免长表格重复加分。
+  两种方式都保留跨通道证据，均非按块独立排名。
 * **代表块取"自身得分最高"者**,而非最先入队的页首块 —— 页首块几乎不含答案。
 * **片段取查询感知窗口**,而非块首:块中位数约 1400 字符(p90 2821),
   页首数百字符恒为文档页眉 + 章节标题,表格参数值在更深处。
@@ -21,22 +21,27 @@
   当前索引没有可靠版本继承关系,不同字节的来源保留,不猜测合并版本。
 """
 import collections
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 import contextvars
-import copy
 import json
 import logging
 import os
 import re
-import threading
 import time
-from typing import NamedTuple
 
 import httpx
 import pyarrow as pa
 
-from . import config, library, query_lex
+from . import config, library, model_limits, model_outputs, query_lex, search_cache
+from .search_cache import SearchInvalidated, SearchSnapshot, search_snapshot
 from .doc_utils import product_label as _product_label
+from .windows import (active_terms as _active_terms, best_window as _best_window,
+                      make_snippet, page_snippet, score_active as _score_active,
+                      score_window as _score_window, snippet_reference,
+                      window_starts as _window_starts)
+from .scope import (accepts as _accepts, apply_filter as _apply_filter,
+                    like_literal as _like_literal, normalize_files as _normalize_files,
+                    where_clause as _where_clause)
 
 log = logging.getLogger("pdfrag.retrieval")
 
@@ -155,17 +160,18 @@ def _post_retry(url: str, payload: dict):
     try:
         for i in range(attempts):
             try:
-                tried += 1
-                r = _client().post(url, headers={"Authorization": f"Bearer {config.EMBED_API_KEY}"},
-                                   json=payload)
+                with model_limits.slot():
+                    tried += 1
+                    r = _client().post(url, headers=config.embedding_headers(), json=payload)
                 if r.status_code not in _RETRYABLE_STATUS:
-                    r.raise_for_status()
+                    if not 200 <= r.status_code < 300:
+                        raise RuntimeError(f"{operation} HTTP {r.status_code}")
                     return r
                 if _deterministic_failure(r):
-                    raise RuntimeError(f"HTTP {r.status_code} 模型无可用渠道: {r.text[:160]}")
+                    raise RuntimeError(f"HTTP {r.status_code} 模型无可用渠道")
                 last = f"HTTP {r.status_code}"
-            except httpx.HTTPError as e:
-                last = f"{type(e).__name__}: {e}"
+            except httpx.TransportError as e:
+                last = type(e).__name__
             if i < attempts - 1:
                 time.sleep(base * (2 ** i))
         raise RuntimeError(f"重试 {attempts} 次仍失败: {last}")
@@ -174,68 +180,6 @@ def _post_retry(url: str, payload: dict):
             _record_upstream(operation, (time.perf_counter() - started) * 1000, tried)
 
 
-# 结果和嵌入必须一起换代,否则新检索可能在重置间隙加入旧嵌入队列。
-# 只在查表/发布时持锁,不在锁内等待 Future、访问上游或扫描索引。
-_CACHE_LOCK = threading.RLock()
-_CACHE_EPOCH = 0
-
-
-class SearchInvalidated(library.LibraryError):
-    status = 409
-    code = "SEARCH_INVALIDATED"
-
-    def __init__(self):
-        super().__init__("检索期间索引或配置已更新,请重新检索")
-
-
-class SearchSnapshot(NamedTuple):
-    epoch: int
-    base_url: str
-
-
-_REQUEST_SNAPSHOT: contextvars.ContextVar[SearchSnapshot | None] = contextvars.ContextVar(
-    "pdfrag_retrieval_snapshot", default=None)
-
-
-def search_snapshot() -> SearchSnapshot:
-    """取表前固定代次;并行召回与重排复用缓存键所用的同一个服务地址。"""
-    snapshot = _REQUEST_SNAPSHOT.get()
-    if snapshot is not None:
-        return snapshot
-    with _CACHE_LOCK:
-        return SearchSnapshot(_CACHE_EPOCH, str(config.get("embed_base_url")).rstrip("/"))
-
-
-def _check_epoch_locked(epoch: int) -> None:
-    if epoch != _CACHE_EPOCH:
-        # 不在此处重试:导入数据包后,调用方持有的旧表与新表可能版本相同。
-        raise SearchInvalidated() from None
-
-
-def _wait_for_flight(future: Future, epoch: int):
-    try:
-        return future.result()
-    finally:
-        # 已发布的 Future 不再在队列中。恢复时仍需核对代次,否则旧异常也可能
-        # 被向量通道当作普通上游失败,从而返回旧表上的降级结果。
-        with _CACHE_LOCK:
-            _check_epoch_locked(epoch)
-
-
-def _publish_locked(inflight: dict, key, future: Future, value=None, error=None) -> None:
-    # 重置会接管旧 Future;迟到的成功和失败都不能影响新一轮同 key 的请求。
-    if inflight.get(key) is not future:
-        return
-    del inflight[key]
-    if error is None:
-        future.set_result(value)
-    else:
-        future.set_exception(error)
-
-
-# 查询向量 LRU。同名模型在不同服务上也可能属于不同向量空间。
-_EMBED_CACHE: "collections.OrderedDict[tuple, list[float]]" = collections.OrderedDict()
-_EMBED_INFLIGHT: dict[tuple, Future] = {}
 # 混合检索时用于把向量通道(含上游 HTTP 等待)与本地 FTS/子串扫描并行化。
 _RECALL_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pdfrag-recall")
 
@@ -261,20 +205,8 @@ def embed_query(text: str, input_type_override: str | None = None,
     model = model_override if model_override is not None else config.get("embed_model")
     norm_text = " ".join(text.split()) or text
     key = (base_url, model, input_type, dim, norm_text)
-    leader = False
-    with _CACHE_LOCK:
-        _check_epoch_locked(epoch)
-        cached = _EMBED_CACHE.get(key)
-        if cached is not None:
-            _EMBED_CACHE.move_to_end(key)
-            future = None
-        else:
-            future = _EMBED_INFLIGHT.get(key)
-            if future is None:
-                future = Future()
-                _EMBED_INFLIGHT[key] = future
-                leader = True
-
+    cache = search_cache.embeddings
+    cached, future, leader = cache.acquire(key, epoch)
     metrics = _REQUEST_METRICS.get()
     if cached is not None:
         if metrics is not None:
@@ -285,7 +217,7 @@ def embed_query(text: str, input_type_override: str | None = None,
         # 但只由 leader 记录实际上游 HTTP 调用。
         metrics["embedding_cache_misses"] += 1
     if not leader:
-        return _wait_for_flight(future, epoch)
+        return cache.wait(future, epoch)
 
     payload = {"model": model, "input": [norm_text]}
     if input_type:                 # Cohere 系需要;留空则不发送(OpenAI 兼容模型)
@@ -294,20 +226,11 @@ def embed_query(text: str, input_type_override: str | None = None,
         payload["dimensions"] = dim
     try:
         r = _post_retry(f"{base_url}/embeddings", payload)
-        vec = r.json()["data"][0]["embedding"]
-        size = config.get("embed_cache_size")
+        vec = model_outputs.embeddings(r.json(), 1, dim)[0]
+        cache.publish(key, future, vec, capacity=config.get("embed_cache_size"))
     except BaseException as error:
-        with _CACHE_LOCK:
-            _publish_locked(_EMBED_INFLIGHT, key, future, error=error)
+        cache.fail(key, future, error)
         raise
-
-    with _CACHE_LOCK:
-        if size > 0 and epoch == _CACHE_EPOCH:
-            _EMBED_CACHE[key] = vec
-            _EMBED_CACHE.move_to_end(key)
-            while len(_EMBED_CACHE) > size:
-                _EMBED_CACHE.popitem(last=False)
-        _publish_locked(_EMBED_INFLIGHT, key, future, vec)
     return vec
 
 
@@ -321,8 +244,7 @@ def _call_reranker(query: str, docs: list[str]) -> list[float]:
     r = _post_retry(f"{search_snapshot().base_url}/rerank",
                     {"model": config.get("reranker_model"), "query": query,
                      "documents": docs, "top_n": len(docs)})
-    results = sorted(r.json()["results"], key=lambda x: x["index"])
-    return [float(x["relevance_score"]) for x in results]
+    return model_outputs.rerank_scores(r.json(), len(docs))
 
 
 # ==================== 查询词解析 ====================
@@ -334,148 +256,6 @@ def _model_tokens(query: str) -> list[str]:
 def _query_terms(query: str) -> tuple[list[str], set[str]]:
     """型号保持完整且不参与页内定位;中文按原有 2-gram 切分。"""
     return query_lex.query_terms(query)
-
-
-# ==================== 片段窗口 ====================
-
-def _active_terms(terms: list[str], models: set[str]) -> tuple[str, ...]:
-    """预过滤并小写化参与窗口打分的查询词(排除型号 token)。"""
-    return tuple(t.lower() for t in terms if t.lower() not in models)
-
-
-def _score_active(seg: str, active: tuple[str, ...], bonus: float) -> float:
-    low = seg.lower()
-    sc = sum(1.0 for t in active if t in low)
-    if bonus and query_lex.VALUE_RE.search(seg):
-        sc += bonus
-    return sc
-
-
-def _score_window(seg: str, terms: list[str], models: set[str]) -> float:
-    """窗口打分。
-
-    型号 token **不参与**:它每页页眉都出现,对"定位页内哪一段"没有区分度,
-    反而让含页眉的窗口压过含参数值的窗口(实测直接漏掉表格末尾的答案)。
-    型号的职责是文档级筛选,不是页内定位。
-
-    含「数字+单位」给固定加分。不要改成按数值个数加权 —— 实测会让密集表格
-    (修订史、多列表)反超真正的取值处。
-    """
-    return _score_active(seg, _active_terms(terms, models), config.get("num_unit_bonus"))
-
-
-def _window_starts(length: int, width: int) -> list[int]:
-    """窗口起点序列。
-
-    刻意**不补末尾窗口**(start = length-width):实测会拉低答案命中率 ——
-    末尾常是表格转储区,靠加分抢走本该属于正文取值处的窗口。
-    """
-    step = max(1, width // max(1, config.get("window_stride_div")))
-    return list(range(0, max(1, length - width + 1), step))
-
-
-def _best_window(text: str, query: str, width: int, *,
-                 active: tuple[str, ...] | None = None,
-                 bonus: float | None = None) -> tuple[int, float]:
-    """返回 (最佳窗口起点, 得分)。全部窗口无命中时得分为 0。"""
-    if active is None:
-        terms, models = _query_terms(query)
-        if not terms:
-            return 0, 0.0
-        active = _active_terms(terms, models)
-    if bonus is None:
-        bonus = config.get("num_unit_bonus")
-    best_st, best_sc = 0, 0.0
-    for st in _window_starts(len(text), width):
-        sc = _score_active(text[st:st + width], active, bonus)
-        if sc > best_sc:
-            best_st, best_sc = st, sc
-    return best_st, best_sc
-
-
-def _render_window(text: str, st: int, width: int) -> str:
-    seg = text[st:st + width]
-    return ("…" if st else "") + seg + ("…" if st + width < len(text) else "")
-
-
-def make_snippet(text: str, query: str, width: int = 0) -> str:
-    """在块内定位与查询最相关的窗口,而不是取块首。"""
-    width = width or config.get("snippet_width")
-    if len(text) <= width:
-        return text
-    st, sc = _best_window(text, query, width)
-    return text[:width] if sc <= 0 else _render_window(text, st, width)
-
-
-def page_snippet(chunks: list[dict], query: str, width: int = 0) -> str:
-    """在一页的**所有命中块**上挑最佳窗口,而不是只看代表块。
-
-    提取时表格 markdown 被追加在页文本之后,会被分块切到与正文不同的块里;
-    只对代表块取窗口会恰好漏掉参数值所在的那一块。
-    """
-    width = width or config.get("snippet_width")
-    terms, models = _query_terms(query)
-    active = _active_terms(terms, models)
-    bonus = config.get("num_unit_bonus")
-    best_text, best_sc = "", -1.0
-    for row in chunks:
-        text = row["text"]
-        if len(text) <= width:
-            st, sc = 0, _score_active(text, active, bonus)
-        elif not terms:
-            st, sc = 0, 0.0
-        else:
-            st, sc = _best_window(text, query, width, active=active, bonus=bonus)
-        if sc > best_sc:
-            best_sc, best_text = sc, _render_window(text, st, width)
-    if best_sc <= 0 and chunks:
-        return chunks[0]["text"][:width]
-    return best_text
-
-
-def snippet_reference(chunks: list[dict], query: str, width: int = 0) -> dict:
-    """保留现有窗口选择,只给返回展示增加可核对的块引用。"""
-    width = width or config.get("snippet_width")
-    best_row, best_start, best_score = None, 0, -1.0
-    terms, models = _query_terms(query)
-    for row in chunks:
-        text = row["text"]
-        if len(text) <= width:
-            start, score = 0, _score_window(text, terms, models)
-        else:
-            start, score = _best_window(text, query, width)
-        if score > best_score:
-            best_row, best_start, best_score = row, start, score
-    if best_row is None:
-        return {}
-    if best_score <= 0:
-        best_row, best_start = chunks[0], 0
-    text = best_row["text"]
-    end = min(len(text), best_start + width)
-    # 仅有限扩展到邻近行边界,不挪动检索窗口、不改送重排的文本。
-    before = text.rfind("\n", max(0, best_start - 120), best_start)
-    if before >= 0:
-        best_start = before + 1
-    after = text.find("\n", end, min(len(text), end + 120))
-    if after >= 0:
-        end = after + 1
-    segment = text[best_start:end]
-    controls = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-    cleaned = controls.sub("", segment)
-    header = ""
-    if "|" in segment:
-        for match in re.finditer(r"(?m)^\|[^\n]*\n\|\s*:?-", text[:best_start]):
-            header_end = text.find("\n", match.end())
-            candidate = text[match.start():header_end if header_end >= 0 else match.end()]
-            if len(candidate) <= 500:
-                header = candidate
-    return {"chunk_id": best_row.get("uid"), "start_offset": best_start, "end_offset": end,
-            "index_md5": best_row.get("md5"),
-            "offset_basis": "indexed_chunk", "truncated_before": best_start > 0,
-            "truncated_after": end < len(text), "text": cleaned,
-            "table_header": header or None,
-            "warnings": ([{"code": "TEXT_CONTROLS_REMOVED", "message": "展示已移除无意义控制字符,未推测修复字符"}]
-                         if cleaned != segment else [])}
 
 
 # ==================== 页面角色 ====================
@@ -515,38 +295,10 @@ def _meta_line(row: dict) -> str:
 
 # ==================== 投影表与子串召回 ====================
 
-_PROJ_CACHE: tuple[object, int, pa.Table] | None = None
-
-
 def _proj_table(table) -> pa.Table:
-    """按表版本缓存宽范围的投影表。
-
-    _substring_recall 原先每次 table.to_arrow() 全量物化(含向量列,+78MB),
-    而它对查询里每个型号 token 都要调一次,代价被放大数倍。精确文件范围由
-    _substring_recall 直接下推读取,不会先物化或缓存整表投影。
-    """
-    global _PROJ_CACHE
-    epoch = search_snapshot().epoch
-    ver = table.version
-    with _CACHE_LOCK:
-        cached = _PROJ_CACHE
-        if cached is not None and cached[0] is table and cached[1] == ver:
-            return cached[2]
-    full = table.to_arrow()
-    try:
-        projected = full.select(_PROJ_COLS)
-    finally:
-        del full
-    result = (table, ver, projected)
-    with _CACHE_LOCK:
-        if epoch != _CACHE_EPOCH:
-            return projected
-        cached = _PROJ_CACHE
-        if cached is None or cached[0] is not table or cached[1] != ver:
-            _PROJ_CACHE = result
-        else:
-            result = cached
-    return result[2]
+    """宽范围型号召回复用同一张只读投影；精确文件范围另走过滤下推。"""
+    return search_cache.table_value("substring", _table_key(table),
+                                    lambda: table.to_arrow().select(_PROJ_COLS))
 
 
 def _substring_recall(table, term: str, limit: int, *, query: str = "", category=None,
@@ -585,12 +337,12 @@ def _substring_recall(table, term: str, limit: int, *, query: str = "", category
 class _Candidates:
     """候选收集器:页级累加计分,并记录该页的代表块与全部命中块。
 
-    * 页级累加是刻意的(见模块文档):同页多块累加是有效相关性信号。
+    * 实验模式下仅对本通道贡献取最大值；同一型号查询拆出的多个词仍属同一通道。
     * 代表块取"自身得分最高"者 —— 页首块几乎不含答案。
     * 全部命中块供片段跨块取窗口,因为表格常被切到与正文不同的块。
     """
 
-    __slots__ = ("scores", "rows", "chunks", "traces", "_best", "_rrf_k", "_bonus_rank")
+    __slots__ = ("scores", "rows", "chunks", "traces", "_best", "_peaks", "_rrf_k", "_bonus_rank")
 
     def __init__(self, rrf_k: int, bonus_rank: int):
         self.scores: dict[tuple, float] = {}
@@ -598,13 +350,19 @@ class _Candidates:
         self.chunks: dict[tuple, list[dict]] = {}
         self.traces: dict[tuple, dict] = {}
         self._best: dict[tuple, tuple[float, dict]] = {}
+        self._peaks = {} if config.get("page_peak_per_channel") else None
         self._rrf_k = rrf_k
         self._bonus_rank = bonus_rank
 
-    def add(self, row: dict, rank: int, bonus: bool = False):
+    def add(self, row: dict, rank: int, bonus: bool = False, *, channel: str = "fts"):
         pk = (row["file"], int(row["page"]))
         s = 1.0 / (self._rrf_k + (self._bonus_rank if bonus else rank))
-        self.scores[pk] = self.scores.get(pk, 0.0) + s
+        if self._peaks is None:
+            self.scores[pk] = self.scores.get(pk, 0.0) + s
+        else:
+            peaks = self._peaks.setdefault(pk, {})
+            peaks[channel] = max(peaks.get(channel, 0.0), s)
+            self.scores[pk] = sum(peaks.values())
         self.chunks.setdefault(pk, []).append(row)
         cur = self._best.get(pk)
         if cur is None or s > cur[0]:
@@ -616,77 +374,6 @@ class _Candidates:
 
     def top(self, limit: int) -> list[tuple[tuple, float]]:
         return sorted(self.scores.items(), key=lambda x: -x[1])[:limit]
-
-
-def _normalize_files(files: list[str] | tuple[str, ...] | None) -> tuple[str, ...] | None:
-    """规范化精确文件集合,缓存键与行比较使用同一组逻辑路径。"""
-    if files is None:
-        return None
-    return tuple(sorted({path.replace("\\", "/") for path in files}))
-
-
-def _sql_quote(value: str) -> str:
-    return value.replace("'", "''")
-
-
-def _like_literal(file: str) -> str:
-    """把 file 过滤参数转成 LIKE 字面量。
-
-    实测 DataFusion 的 LIKE 里 `_`/`%` 是通配符(BH1750FVI_TR 能命中
-    BH1750FVI-TR),而本参数的语义与 Python 侧兜底判定 _accepts 都是
-    **字面子串**——不转义的话,SQL 下推生效与否会给出不同结果。反斜杠分隔符
-    归一为正斜杠:索引存的是正斜杠路径,Windows 风格的输入才能命中。
-    """
-    s = file.replace("\\", "/")
-    return s.replace("%", "\\%").replace("_", "\\_")
-
-
-def _filter_conditions(category: str | None, file: str | None,
-                       files: list[str] | tuple[str, ...] | None = None) -> list[str]:
-    conds = []
-    cat = library.normalize_category(category)
-    if cat:
-        if "/" in cat:
-            conds.append(f"file LIKE '{_sql_quote(_like_literal(cat))}/%'")
-        else:
-            conds.append(f"category = '{_sql_quote(cat)}'")
-    if file:
-        conds.append(f"file LIKE '%{_sql_quote(_like_literal(file))}%'")
-    normalized_files = _normalize_files(files)
-    if normalized_files is not None:
-        if not normalized_files:
-            conds.append("false")
-        else:
-            quoted = ", ".join(f"'{_sql_quote(path)}'" for path in normalized_files)
-            conds.append(f"file IN ({quoted})")
-    return conds
-
-
-def _where_clause(category: str | None, file: str | None,
-                  files: list[str] | tuple[str, ...] | None = None) -> str | None:
-    conds = _filter_conditions(category, file, files)
-    return " AND ".join(conds) if conds else None
-
-
-def _apply_filter(query, category: str | None, file: str | None,
-                  files: list[str] | tuple[str, ...] | None = None):
-    """把过滤条件下推到 LanceDB,保证候选池规模不被过滤后截断。"""
-    where = _where_clause(category, file, files)
-    return query.where(where) if where else query
-
-
-def _accepts(row: dict, category: str | None, file: str | None,
-             files: list[str] | tuple[str, ...] | None = None) -> bool:
-    """Python 侧兜底校验,保证 LanceDB 下推条件未生效时仍符合全部约束。"""
-    if not library.category_matches(row.get("category", ""), row.get("file", ""), category):
-        return False
-    row_file = row.get("file", "")
-    if file and file.replace("\\", "/") not in row_file:
-        return False
-    normalized_files = files if isinstance(files, tuple) else _normalize_files(files)
-    if normalized_files is not None and row_file.replace("\\", "/") not in normalized_files:
-        return False
-    return True
 
 
 def _channel_fts(table, query: str, limit: int, category, file, cands, degraded,
@@ -713,10 +400,10 @@ class _HitBuffer:
     __slots__ = ("entries",)
 
     def __init__(self):
-        self.entries: list[tuple[dict, int, bool]] = []
+        self.entries: list[tuple[dict, int, bool, str]] = []
 
-    def add(self, row: dict, rank: int, bonus: bool = False):
-        self.entries.append((row, rank, bonus))
+    def add(self, row: dict, rank: int, bonus: bool = False, *, channel: str = "vector"):
+        self.entries.append((row, rank, bonus, channel))
 
 
 def _channel_substring(table, query: str, limit: int, category, file, cands, degraded,
@@ -737,7 +424,7 @@ def _channel_substring(table, query: str, limit: int, category, file, cands, deg
             if _accepts(row, category, file, normalized_files):
                 # 第 0 名维持原有 bonus_rank 权重,其余按参数相关性排序名次平滑递减,
                 # 避免大手册命中 80 块全部同分、靠同页多块累加挤掉真正含参数页。
-                cands.add(row, bonus_rank + rank)
+                cands.add(row, bonus_rank + rank, channel="substring")
 
 
 def _entity_trace(result, uid: str, row: dict, seeds: dict[str, dict]) -> dict:
@@ -790,7 +477,7 @@ def _channel_structured(table, query: str, limit: int, category, file, cands, de
                     continue
             seen.add(page_key)
             if page_key not in cands.scores:
-                cands.add(row, limit + rank)
+                cands.add(row, limit + rank, channel="structured")
             elif not any(chunk.get("uid") == uid for chunk in cands.chunks[page_key]):
                 # 已有页只补缺失块供证据定位,不重复奖励同一身份或改变代表块。
                 cands.chunks[page_key].append(row)
@@ -818,35 +505,50 @@ def _hydrate(main_table, uids: list[str]) -> dict[str, dict]:
     return {r["uid"]: r for r in rows}
 
 
-_COV_CACHE: dict[tuple, float] = {}
+class _LocalTable:
+    """没有稳定清单身份时仅复用同一进程内的同一对象,包括不可哈希的替身。"""
+    def __init__(self, table):
+        self.table = table
+        self.version = getattr(table, "version", None)
+
+    def __hash__(self):
+        return hash((id(self.table), self.version))
+
+    def __eq__(self, other):
+        return (isinstance(other, _LocalTable) and self.table is other.table
+                and self.version == other.version)
 
 
-def _partition_coverage_ratio(db, table, slug: str) -> float | None:
-    """分区对主表的块覆盖比例,按 (slug, 主表版本, 分区版本) 缓存。
+def _table_key(table):
+    return library.table_identity(table) or _LocalTable(table)
 
-    统计要扫全分区 uid,实测 12421 块 13ms;每个检索请求都算一遍太浪费,
-    而它与 ingest 同步变化 —— 用两个 version 做失效信号即可。
-    """
+
+_REQUEST_PARTITIONS = contextvars.ContextVar("pdfrag_vector_partitions", default=None)
+
+
+def _vector_partitions():
+    """结果键、向量召回和覆盖率共用同一批句柄;FTS 查询不打开分区。"""
     from . import vecstore
-    epoch = search_snapshot().epoch
-    part = vecstore.open_partition(db, slug)
+    current = _REQUEST_PARTITIONS.get()
+    if current is None:
+        db = library.get_db()
+        metas = vecstore.select_partitions(db) if db is not None else []
+        current = db, [(m, vecstore.open_partition(db, m["slug"])) for m in metas]
+        if search_cache.request_snapshot.get() is not None:
+            _REQUEST_PARTITIONS.set(current)
+    return current
+
+
+def _partition_coverage_ratio(db, table, slug: str, part=None) -> float | None:
+    """每个分区仅保留一条覆盖率;主表或分区清单变化才重新扫描。"""
+    from . import vecstore
+    if part is None:
+        part = vecstore.open_partition(db, slug)
     if part is None:
         return None
-    key = (slug, table.version, part.version)
-    with _CACHE_LOCK:
-        cached = _COV_CACHE.get(key) if epoch == _CACHE_EPOCH else None
-    if cached is not None:
-        return cached
-    cov = vecstore.coverage(db, table, slug)
-    ratio = cov["ratio"]
-    with _CACHE_LOCK:
-        if epoch != _CACHE_EPOCH:
-            return ratio
-        _COV_CACHE[key] = ratio
-        # 只保留最新一条,避免长期累积
-        for old_key in [old_key for old_key in _COV_CACHE if old_key[0] == slug and old_key != key]:
-            _COV_CACHE.pop(old_key, None)
-    return ratio
+    key = (_table_key(table), _table_key(part))
+    return search_cache.table_value(f"coverage:{slug}", key,
+                                    lambda: vecstore.coverage(db, table, slug, part=part)["ratio"])
 
 
 def _search_partition(part, meta: dict, query: str, limit: int, category, file,
@@ -878,19 +580,24 @@ def _search_partition(part, meta: dict, query: str, limit: int, category, file,
     except SearchInvalidated:
         # 这次检索整体已过期,不能作为单分区嵌入失败降级为旧表上的其他结果。
         raise
+    except model_outputs.DimensionMismatch:
+        log.warning("查询向量维度与分区 %s 不符", slug)
+        return None, "vector:dimension_failed"
     except Exception as e:
         log.warning("向量检索失败(%s): %s", slug, e)
         return None, f"vector:{stage}_failed"
 
 
-def _check_partition_coverage(db, table, parts: list[dict], degraded: list[str]) -> None:
+def _check_partition_coverage(db, table, parts: list[tuple], degraded: list[str]) -> None:
     """检查所选分区对主表的静态块覆盖率,低于下限时显式标记降级。"""
     min_ratio = float(config.get("vector_coverage_min"))
     if min_ratio <= 0:
         return
     low = []
-    for meta in parts:
-        ratio = _partition_coverage_ratio(db, table, meta["slug"])
+    for meta, part in parts:
+        if part is None:
+            continue
+        ratio = _partition_coverage_ratio(db, table, meta["slug"], part)
         if ratio is not None and ratio < min_ratio:
             low.append(f"{meta['slug']}={ratio:.0%}")
     if low:
@@ -904,15 +611,14 @@ def _channel_vector(table, query: str, limit: int, category, file, cands, degrad
                     diag: dict | None = None,
                     files: list[str] | tuple[str, ...] | None = None):
     """向量通道:在分区表上检索,命中 uid 回主表取元数据(每块只用优先级最高分区)。"""
-    from . import library, vecstore
+    from . import vecstore
     normalized_files = _normalize_files(files)
     if normalized_files == ():
         return
-    db = library.get_db()
+    db, parts = _vector_partitions()
     if db is None:
         degraded.append("vector:index_unavailable")
         return
-    parts = vecstore.select_partitions(db)
     if not parts:
         degraded.append("vector:no_partition")
         log.warning("没有可用的向量分区;检查向量模型优先级/排除配置,或跑一次索引")
@@ -920,9 +626,9 @@ def _channel_vector(table, query: str, limit: int, category, file, cands, degrad
 
     seen_uid: set[str] = set()
     used: list[str] = []
-    for meta in parts:
+    stale = 0
+    for meta, part in parts:
         slug = meta["slug"]
-        part = vecstore.open_partition(db, slug)
         if part is None:
             degraded.append("vector:partition_unavailable")
             continue
@@ -934,14 +640,21 @@ def _channel_vector(table, query: str, limit: int, category, file, cands, degrad
         hits = [r for r in found if _accepts(r, category, file, normalized_files)]
         rows = _hydrate(table, [r["uid"] for r in hits])
         for rank, r in enumerate(hits):
-            if r["uid"] in seen_uid:
-                continue
             row = rows.get(r["uid"])
             if row is None:          # 主表已无(孤儿),丢弃
                 continue
+            if vecstore.chunk_key(r) != vecstore.chunk_key(row):
+                stale += 1           # 不能抢占后续分区中同位置的新向量
+                continue
+            if r["uid"] in seen_uid or not _accepts(row, category, file, normalized_files):
+                continue
             seen_uid.add(r["uid"])
-            cands.add(row, rank)
+            cands.add(row, rank, channel="vector")
 
+    if stale:
+        degraded.append("vector:stale_md5")
+        if diag is not None:
+            diag["vector_stale_hits"] = stale
     if used and diag is not None:
         diag["vector_partitions"] = used
     if used:
@@ -985,7 +698,7 @@ def _pick_latest(cands, rows_by_key: dict, scores: dict, query: str = "", aliase
 # ==================== 重排 ====================
 
 def _rerank_docs(cands, rows_by_key: dict, query: str, evidence_by_key: dict | None = None) -> list[str]:
-    """结构化模式重用最终证据包;默认仍使用代表块窗口。"""
+    """优先使用同页证据窗口，展示扩窗发生在排名确定后，不改变这里的输入。"""
     docs = [rows_by_key[k]["text"] for k, _ in cands]
     if config.get("rerank_on_window"):
         docs = [evidence_by_key[k]["text"] if evidence_by_key is not None else make_snippet(d, query)
@@ -1015,9 +728,12 @@ def _rerank_and_order(cands, rows_by_key: dict, query: str, evidence_by_key: dic
     docs = _rerank_docs(cands, rows_by_key, query, evidence_by_key)
     rel = _call_reranker(query, docs)
     scores = {cands[i][0]: float(rel[i]) for i in range(len(cands))}
-    adjusted = [rel[i] * _role_penalty(rows_by_key[key], query, rel[i],
-                    evidence_by_key[key]["text"] if evidence_by_key is not None else "")
-                for i, (key, _) in enumerate(cands)]
+    # 负 logits 乘小于 1 的系数会反而升名次，惩罚时须朝低分方向移动。
+    adjusted = []
+    for i, (key, _) in enumerate(cands):
+        text = evidence_by_key[key]["text"] if evidence_by_key is not None else ""
+        penalty = _role_penalty(rows_by_key[key], query, rel[i], text)
+        adjusted.append(rel[i] * penalty if rel[i] >= 0 else rel[i] / penalty)
     order = sorted(range(len(cands)), key=lambda i: -adjusted[i])
     tol = float(config.get("rerank_tie_tolerance"))
     if tol > 0 and len(order) > 1:
@@ -1136,13 +852,11 @@ def _cover_evidence(picked, cands: _Candidates, query: str, coverage: _EvidenceC
 
 # ==================== 结果缓存 ====================
 
-_RESULT_CACHE: "collections.OrderedDict[tuple, tuple[float, list, dict]]" = collections.OrderedDict()
-_RESULT_INFLIGHT: dict[tuple, Future] = {}
-
 # 影响检索结果的可调项。这些值进入缓存键:否则在设置页调参后,最长 query_cache_ttl
 # 秒内仍返回旧参数算出的结果(实测:改 snippet_width 后片段长度不变、改 rrf_k 后
 # 分数不变),用户会以为设置没生效。改动配置时另需 reset_cache(),双保险。
 _CACHE_PARAM_KEYS = (
+    "page_peak_per_channel", "display_top_width",
     "rrf_k", "substring_bonus_rank", "cand_mult", "cand_mult_category", "cand_floor",
     "rerank_pool_mult", "rerank_pool_floor", "rerank_rank_weight", "rerank_tie_tolerance",
     "snippet_width", "window_stride_div",
@@ -1150,7 +864,7 @@ _CACHE_PARAM_KEYS = (
     "block_sim_threshold", "rerank_on_window", "rerank_meta",
     "reranker_model", "embed_base_url", "embed_model", "embed_input_type_query", "embed_dimensions",
     # 向量分区选择同样改变结果:换优先级/排除后必须重算,否则会返回旧分区的排序
-    "vector_models_priority", "vector_models_exclude",
+    "vector_models_priority", "vector_models_exclude", "vector_coverage_min",
 )
 
 # `structured` is a request-scoped opt-in rather than a persisted setting, so
@@ -1163,26 +877,8 @@ def _params_fingerprint() -> tuple:
 
 
 def reset_cache() -> None:
-    """清空全部进程内缓存:结果、查询向量、覆盖率、投影表、向量索引标志和实体桥。
-
-    配置变更、索引替换后必须调用。投影表也在这里清 —— 它虽按 table.version
-    失效,但**导入数据包**时新索引的 version 可能恰好等于旧的(两个独立 lance
-    目录各自从 0 起算),那样会继续用旧包的文本做子串召回。`library.reset_table()`
-    解决的是表句柄,不涉及本模块的缓存,两者要成对。
-    """
-    global _PROJ_CACHE, _CACHE_EPOCH
-    with _CACHE_LOCK:
-        _CACHE_EPOCH += 1
-        pending = (*_RESULT_INFLIGHT.values(), *_EMBED_INFLIGHT.values())
-        _RESULT_INFLIGHT.clear()
-        _EMBED_INFLIGHT.clear()
-        _RESULT_CACHE.clear()
-        _EMBED_CACHE.clear()
-        _COV_CACHE.clear()
-        _PROJ_CACHE = None
-    # 这些 Future 仅用于通知等待者,cancel 会立即唤醒它们,不会中断旧 leader。
-    for future in pending:
-        future.cancel()
+    """配置或整库切换后统一失效，并通知正在等候旧查询的请求。"""
+    search_cache.reset()
     from . import entity, vecstore
     vecstore.reset_index_cache()
     entity.reset_cache()
@@ -1190,69 +886,21 @@ def reset_cache() -> None:
 
 def _cache_key(table, query, category, top_k, mode, rerank, file, max_per_doc,
                structured=False, files=None):
-    return (table.version, query, category or "", top_k, mode, bool(rerank),
+    partitions = ()
+    if mode in ("mixed", "vector"):
+        _, parts = _vector_partitions()
+        partitions = tuple((meta["slug"], meta.get("model"), meta.get("dim"),
+                            meta.get("input_type_query"), _table_key(part)) for meta, part in parts)
+    return (_table_key(table), partitions, query, category or "", top_k, mode, bool(rerank),
             file or "", _normalize_files(files), max_per_doc or 0, bool(structured),
             _params_fingerprint())
 
 
-def _cache_get_locked(key):
-    hit = _RESULT_CACHE.get(key)
-    if hit is None:
-        return None
-    ts, out, diag = hit
-    if time.time() - ts > config.get("query_cache_ttl"):
-        _RESULT_CACHE.pop(key, None)
-        return None
-    _RESULT_CACHE.move_to_end(key)
-    return out, diag
-
-
-def _cache_get(key):
-    with _CACHE_LOCK:
-        return _cache_get_locked(key)
-
-
-def _result_acquire(key, epoch):
-    """原子检查结果 LRU 并加入同 key 的冷检索队列。"""
-    with _CACHE_LOCK:
-        _check_epoch_locked(epoch)
-        cached = _cache_get_locked(key)
-        if cached is not None:
-            return cached, None, False
-        future = _RESULT_INFLIGHT.get(key)
-        if future is not None:
-            return None, future, False
-        future = Future()
-        _RESULT_INFLIGHT[key] = future
-        return None, future, True
-
-
-def _cache_put(key, out, diag, *, epoch):
-    if config.get("query_cache_ttl") <= 0 or config.get("query_cache_size") <= 0:
-        return
-    entry = (time.time(), copy.deepcopy(out), copy.deepcopy(diag))
-    with _CACHE_LOCK:
-        if epoch != _CACHE_EPOCH:
-            return
-        _RESULT_CACHE[key] = entry
-        _RESULT_CACHE.move_to_end(key)
-        while len(_RESULT_CACHE) > config.get("query_cache_size"):
-            _RESULT_CACHE.popitem(last=False)
-
-
 def _diagnostics_snapshot(diag: dict) -> dict:
-    return {key: copy.deepcopy(value) for key, value in diag.items()
+    # 仅共享本次检索实际产出的诊断，不共享请求自身的计时与上游调用数。
+    return {key: value for key, value in diag.items()
             if key not in ("cached", "timings_ms", "upstream")}
 
-
-def _result_publish(key, future: Future, out, diag, error: BaseException | None = None) -> None:
-    """通知所有同 key 等待者,并确保异常后可立刻重试。"""
-    published = None if error is not None else (copy.deepcopy(out), copy.deepcopy(diag))
-    with _CACHE_LOCK:
-        _publish_locked(_RESULT_INFLIGHT, key, future, published, error)
-
-
-# ==================== 主流程 ====================
 
 def _finish_diagnostics(diag: dict, candidates: int, returned: int):
     messages = {
@@ -1264,6 +912,7 @@ def _finish_diagnostics(diag: dict, candidates: int, returned: int):
         "vector:embedding_failed": "本次查询嵌入失败,请检查模型配置及真实调用日志",
         "vector:dimension_failed": "查询向量维度与分区契约不匹配",
         "vector:search_failed": "向量检索失败,请检查本地分区",
+        "vector:stale_md5": "已跳过与主表 MD5 不匹配的向量,请重新索引对应分区",
         "vector:low_coverage": "向量分区覆盖率低于配置下限",
         "structured": "结构化实体检索失败,已使用其他检索通道",
         "rerank": "本次重排失败,已使用融合排序",
@@ -1320,8 +969,8 @@ def _recall_channels(table, query: str, limit: int, category, file, mode: str,
             degraded.extend(vec_degraded)
             diag.update(vec_diag)
             if vec_buf is not None:
-                for row, rank, bonus in vec_buf.entries:
-                    cands.add(row, rank, bonus=bonus)
+                for row, rank, bonus, channel in vec_buf.entries:
+                    cands.add(row, rank, bonus=bonus, channel=channel)
     if mode == "vector":
         t0 = time.perf_counter()
         if files is None:
@@ -1364,7 +1013,9 @@ def _search_uncached(table, query: str, category: str | None, top_k: int,
     if structured:
         ranked = _cover_evidence(ranked, cands, query, coverage)
     source_aliases: dict = {}
-    picked = _pick_latest(ranked, cands.rows, cands.scores, query, source_aliases)[:pool]
+    picked = _pick_latest(ranked, cands.rows, cands.scores, query, source_aliases)
+    if rerank:
+        picked = picked[:pool]
 
     from . import evidence
     evidence_by_key = evidence.Bundles(cands.chunks, query)
@@ -1383,8 +1034,11 @@ def _search_uncached(table, query: str, category: str | None, top_k: int,
     if structured:
         picked = _cover_evidence(picked, cands, query, coverage)
     t0 = time.perf_counter()
+    width = config.get("display_top_width")
+    expanded = (evidence.Bundles(cands.chunks, query, width=width, base=evidence_by_key)
+                if width > evidence_by_key.width else None)
     out = _build_results(picked, cands, rerank_scores, query, top_k, max_per_doc,
-                         evidence_by_key, source_aliases, structured=structured)
+                         evidence_by_key, source_aliases, structured=structured, expanded=expanded)
     timings["result_render"] = _ms(t0)
     _finish_diagnostics(diag, len(picked), len(out))
     return out, True
@@ -1411,41 +1065,36 @@ def _search(table, query: str, category: str | None = None, top_k: int = 5,
 
     epoch = search_snapshot().epoch
     # 已替换的句柄可能连 version 都读不了;构造键之后还须在入队锁内再次校验。
-    with _CACHE_LOCK:
-        _check_epoch_locked(epoch)
+    search_cache.check_epoch(epoch)
+    t0 = time.perf_counter()
     ckey = _cache_key(table, query, category, top_k, mode, rerank, file, max_per_doc,
                       structured, normalized_files)
-    t0 = time.perf_counter()
-    cached, future, leader = _result_acquire(ckey, epoch)
+    cache = search_cache.results
+    ttl = config.get("query_cache_ttl")
+    cached, future, leader = cache.acquire(ckey, epoch, ttl=ttl)
     timings["result_cache_lookup"] = _ms(t0)
-    if cached is not None:
-        out, cdiag = cached
-        diag.update(copy.deepcopy(cdiag))
-        diag["timings_ms"] = timings
-        diag["cached"] = True
-        return [dict(x) for x in out]
     if not leader:
-        t0 = time.perf_counter()
-        try:
-            out, cdiag = _wait_for_flight(future, epoch)
-        finally:
-            timings["result_cache_wait"] = _ms(t0)
-        diag.update(copy.deepcopy(cdiag))
-        diag["timings_ms"] = timings
-        diag["cached"] = False
-        return [dict(x) for x in out]
+        if cached is None:
+            t0 = time.perf_counter()
+            try:
+                out, cdiag = cache.wait(future, epoch)
+            finally:
+                timings["result_cache_wait"] = _ms(t0)
+        else:
+            out, cdiag = cached
+            diag["cached"] = True
+        diag.update(cdiag)
+        return out
 
     try:
         out, cacheable = _search_uncached(
             table, query, category, top_k, mode, rerank, file, max_per_doc, diag,
             structured, normalized_files)
-        cdiag = _diagnostics_snapshot(diag)
-        if cacheable and not diag.get("degraded"):
-            _cache_put(ckey, out, cdiag, epoch=epoch)
-        _result_publish(ckey, future, out, cdiag)
+        capacity = config.get("query_cache_size") if ttl > 0 and cacheable and not diag["degraded"] else 0
+        cache.publish(ckey, future, (out, _diagnostics_snapshot(diag)), capacity=capacity)
         return out
     except BaseException as error:
-        _result_publish(ckey, future, None, None, error=error)
+        cache.fail(ckey, future, error)
         raise
 
 
@@ -1483,14 +1132,16 @@ def search(table, query: str, category: str | None = None, top_k: int = 5,
     diag = diagnostics if diagnostics is not None else {}
     metrics = {"upstream": {}, "embedding_cache_hits": 0, "embedding_cache_misses": 0}
     started = time.perf_counter()
-    snapshot_token = _REQUEST_SNAPSHOT.set(snapshot or search_snapshot())
+    snapshot_token = search_cache.request_snapshot.set(snapshot or search_snapshot())
+    parts_token = _REQUEST_PARTITIONS.set(None)
     token = _REQUEST_METRICS.set(metrics)
     try:
         return _search(table, query, category, top_k, mode, rerank, file,
                        max_per_doc, diag, structured, files)
     finally:
         _REQUEST_METRICS.reset(token)
-        _REQUEST_SNAPSHOT.reset(snapshot_token)
+        _REQUEST_PARTITIONS.reset(parts_token)
+        search_cache.request_snapshot.reset(snapshot_token)
         diag.setdefault("timings_ms", {})["total"] = round(
             (time.perf_counter() - started) * 1000, 3)
         for item in metrics["upstream"].values():
@@ -1529,7 +1180,7 @@ def _structured_facts(chunks: list[dict], query: str) -> list[dict]:
 def _build_results(picked, cands: _Candidates, rerank_scores: dict, query: str,
                    top_k: int, max_per_doc: int, evidence_by_key: dict | None = None,
                    source_aliases: dict | None = None, *,
-                   structured: bool | None = None) -> list[dict]:
+                   structured: bool | None = None, expanded: dict | None = None) -> list[dict]:
     """按页去重、限制同文件条数,并组装返回结构。"""
     include_structured = (evidence_by_key is not None) if structured is None else bool(structured)
     per_doc: dict[str, int] = {}
@@ -1553,7 +1204,8 @@ def _build_results(picked, cands: _Candidates, rerank_scores: dict, query: str,
             "snippet_ref": {} if evidence_by_key is not None else snippet_reference(cands.chunks.get(k, [row]), query),
         }
         if evidence_by_key is not None:
-            bundle = evidence_by_key[k]
+            # 按实际返回位置计算；被 max_per_doc 跳过的页不应消耗扩窗名额。
+            bundle = expanded[k] if expanded is not None and len(out) < 2 else evidence_by_key[k]
             item["snippet"] = bundle["text"]
             if include_structured:
                 item["evidence_refs"] = bundle["references"]
