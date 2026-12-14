@@ -1,30 +1,42 @@
 ---
 name: pdf-rag
-description: 检索本地元器件手册库(已索引的 PDF/Markdown 数据手册)以回答引脚、电气参数、寄存器、封装、订购型号等问题。当需要查阅芯片/模组/器件手册,或用户提到某个元件型号并想知道其规格时使用。
+description: 查阅已索引的元器件 PDF/Markdown 手册，核对引脚、参数、寄存器、封装和订购型号；按需查商城商品、库存、价格或按参数选型。
 ---
 
 # 元器件手册库检索
 
-这里的手册检索针对**已索引的 PDF/Markdown 语料库**，不是工作区文件系统。查工作区代码或文档请用内置 `grep`/`read`。16 个 `pdf_rag_*` 工具均为只读；只读不代表一定离线。
+这里的 18 个 `pdf_rag_*` 工具只读手册和商品信息，不下载或入库。**只读不等于离线**。以下“本地”指 PDF-RAG 服务不再访问外部模型或商城。查工作区代码或文档请用宿主自带的 `grep`/`read`。
 
 ## 先选工具
 
 | 需要 | 使用方式 |
 |---|---|
-| 确认型号、商品编号或候选手册 | `pdf_rag_resolve_part(query="W25Q32JW")`，可选 `limit`（1–30）。省略 `provider` 只查本地，只有明确传 `provider="lcsc"` 才在线查询。多个候选时核对厂商、后缀和封装，不自动认定第一项。 |
-| 在指定型号或手册中找少量证据 | `pdf_rag_find_evidence(query="供电电压", model_no="W25Q32JW", top_k=3, include_context=true)`。必填 `query`，可选 `model_no`、`category`、`files`、`top_k`（1–5）和布尔值 `include_context`。默认 `mode="fts"`、`rerank=false`、`structured=false`。 |
-| 探索自然语言问题或扩大召回 | `pdf_rag_search(query="W25Q32JW 供电电压")`。默认 `mode="mixed"`、`rerank=true`、`structured=false`，`detail` 可选 `standard`（默认）、`compact`、`debug`。 |
-| 查已知符号、引脚名或精确表述 | `pdf_rag_grep(pattern="VDD_APC", match_mode="symbol")`，不走向量或重排。 |
+| 查引脚名、寄存器或原文 | 本地用 `pdf_rag_grep(pattern="VDD_APC", match_mode="symbol")`，查 `AT+MODE` 用 `literal`。命中后回读原页。 |
+| 确认型号、商品号或手册 | `pdf_rag_resolve_part(query="W25Q32JW")` 默认只查本地；指定 `provider="lcsc"` 才联网。 |
+| 已知型号或文件，找少量证据 | `pdf_rag_find_evidence(query="供电电压", model_no="W25Q32JW", top_k=3)`。默认本地 `fts`，不重排。`include_context=true` 才回读并比对上下文，可能联网 OCR。 |
+| 探索问题、扩大召回 | `pdf_rag_search(query="W25Q32JW 供电电压", mode="auto", detail="compact")`。省略 `mode` 仍是混合召回并重排。 |
+| 已知原件和页码 | 直接 `pdf_rag_read_page`，无需再检索；PDF 曲线和图纸用本地 `pdf_rag_render_page`。 |
 
 **型号精确不代表手册唯一。** `resolve_part` 的 `resolution=exact` 仍可能伴随 `manual_resolution=ambiguous`。核对 `files` 与同序的 `file_versions`；`find_evidence` 提示 `MANUAL_AMBIGUOUS` 时查看 `manuals`，向用户确认厂商或版本，再传 `files=[确认的完整路径]`。不选首项、不用 `top_k=1` 代替消歧。比较版本时分开查询，分别引用单位、条件和参数，不能跨手册拼接。
 
-`find_evidence` 和 `search` 都可选 `mode="fts"`（全文）、`"mixed"`（混合）或 `"vector"`（向量），并独立设置 `rerank` 和 `structured`。只需本地全文检索时用 `mode="fts", rerank=false`。
+## 控制检索成本和联网
 
-`pdf_rag_list_providers()` 无参数，可查看数据源启用状态和能力，不探测上游。已知明确商品编号时，`pdf_rag_provider_documents(provider="lcsc", product_id="C123", local_only=true)` 只查本地绑定，不取在线附件。需要在线数据且数据源已启用时，才使用 `pdf_rag_provider_search` 查商品、`pdf_rag_provider_part` 读详情或 `pdf_rag_provider_documents` 查附件。商品信息不能替代手册原文，工具不会自动下载或入库。
+- 只查本地索引：`mode="fts", rerank=false`，不要回读上下文。仅指定 `fts` 不会关闭 `search` 的重排。`mixed`、`vector` 和 `auto` 可能请求查询向量；重排和读页、读节的 OCR 也可能联网。
+- `search` 的 `auto` 按意图选择召回，省略 `rerank` 时动态决定是否重排，显式 `true`/`false` 优先；`find_evidence` 的 `auto` 仍默认 `rerank=false`。查看 `strategy.intent`、`strategy.mode`、`strategy.rerank`，不要把 `auto` 当作离线保证。
+- 只需候选位置时用 `search(detail="compact")`；默认 `standard` 还含计时和分数，排查降级或路由时用 `debug`。`find_evidence` 不接收 `detail`。两个工具的 `structured` 默认均关闭。
+
+## 需要商品信息时
+
+1. `pdf_rag_list_providers()` 只查启用状态和能力。已知商品号且只找本地手册时，用 `pdf_rag_provider_documents(provider="lcsc", product_id="C123", local_only=true)`。其余商城查询需要联网。
+2. 按型号找商品用 `pdf_rag_provider_search`，`stock=true` 限现货。按参数选型先用 `pdf_rag_provider_catalogs(provider="lcsc", match="电阻", leaf=true)` 获取商城分类，不要把本地手册类别当 `catalog_id`。
+3. 调 `pdf_rag_provider_filter`，至少给 `catalog_id` 或 `query` 之一，先传 `facets=true` 找选项。用返回的品牌 ID `brands`、封装 `packages`、包装 `arrange` 和 `params` 表达式筛选，如 `params=["阻值=10kΩ", "功率>=100mW"]`，以实际分面名称、单位和值为准。数组各最多 30 项，不拆开封装名内的逗号。`facets_truncated=true` 时先缩小范围。筛选默认仅现货；`preorder=true` 包含预订。价格用字符串，如 `max_price="0.10"`。
+4. 搜索和筛选用 `page`（1–150）翻页；`sort` 为 0 综合、1/2 价格升/降、6 销量、8/9 库存降/升。确认商品号后用 `pdf_rag_provider_part` 查详情，不需要价格和库存就传 `include_price=false`。`pdf_rag_provider_documents` 的 `kind` 可选 `all`、`spec`、`cert`。商品页不能替代规格书；只对确认过的已索引路径继续查证据。
+
+列附件只查商城列表和本地绑定，不访问原厂、不下载。`external=true` 只标明链接来源，不能据此判断能否下载。需要取件时，可向管理员提供 `product_id` 和 `document_id`，由其在 Web / REST 选择「仅下载」或「下载并索引」。不要承诺能从网页中提取 PDF。
 
 ## 从候选页到可引用的原文
 
-1. **定位**：`snippet` 是候选片段，不保证含答案，也可能缺表头、单位、条件或脚注。核实具体型号后，原样使用命中的库内相对路径 `file` 和页码 `page`，不要拼接前缀。
+1. **定位**：`snippet` 是候选片段，不保证含答案，也可能缺表头、单位、条件或脚注。核实具体型号后，原样使用命中的逻辑路径 `file` 和页码 `page`，保留 `external/` 或 `external/@roots/<根名>/` 前缀，不拼接磁盘路径。
 2. **校验版本**：取同一文件的 `snippet_ref.index_md5`，或 `grep` 命中页的 `index_md5`。若有值，后续 `read_page`、`read_pages`、`read_section`、`render_page` 都传入该值作为 `expected_md5`，续读也保留。若收到 **HTTP 409 `SOURCE_CHANGED`**，停止引用，请用户重索引后重新检索；不能去掉校验重试，也不能混引旧片段和新原件。
 3. **核对上下文**：用 `pdf_rag_read_page` 读单页；表格跨页时用 `pdf_rag_read_pages`（如 `pages="58-60"`）。大手册可先用 `pdf_rag_get_outline` 找目录，再把返回的 `section_id` 传给 `pdf_rag_read_section`，不凭标题猜标识。
 4. **处理截断**：`truncated=true` 只说明内容不完整。仅在有非空 `next_cursor` 时，将其作为 `cursor` 传回，其余参数不变。游标失效时从首批重新读。`search` 如返回 `continuation.type="refine_query"`，应细化查询、缩小文件范围或降低 `top_k` 后重查，不要构造游标。
@@ -54,7 +66,9 @@ description: 检索本地元器件手册库(已索引的 PDF/Markdown 数据手�
 
 ## 类别与文件范围
 
-用 `pdf_rag_list_categories` 取实时类别，用 `pdf_rag_list_files` 按类别、文件或型号筛选。文件列表只含**已索引**文件，源目录和索引的差异见 `pdf_rag_status` 的 `source_files`、`unindexed_files`。
+用 `pdf_rag_list_categories` 取实时类别，用 `pdf_rag_list_files` 按类别、文件、型号或厂家筛选。文件列表只含**已索引**文件，源目录和索引的差异见 `pdf_rag_status` 的 `source_files`、`unindexed_files`。
+
+确认厂家时，给 `list_files`、`search`、`grep` 或 `find_evidence` 传 `manufacturer="TI"`，与其他条件取交集。按本地原厂、别名或现厂家全名精确匹配，不查商城，不传品牌编号。若 A 被 B 收购，查 B 可含 A 的手册，反向不成立。`resolve_part` 只在候选缺厂家且原厂唯一时回填 `manufacturer`，不接收该筛选；未知时不要根据目录猜原厂。
 
 `find_evidence`、`search`、`grep` 都可用 `category` 和 `files` 缩小范围。`files` 最多接收 50 个精确的库内相对路径。省略表示不限定文件；显式传 `files: []`（REST `files=`）表示**零命中**，不要把空集合改成全库查询。`search` 和 `grep` 还支持 `file` 按路径字面子串筛选。
 

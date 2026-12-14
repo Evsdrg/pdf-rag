@@ -219,12 +219,19 @@ def _cached(key, build):
 
 
 def grep(table, pattern: str, category: str, file: str, max_hits: int, context: int,
-         flex_separator: bool, cursor: str, *, files=None, match_mode="regex"):
+         flex_separator: bool, cursor: str, *, files=None, match_mode="regex", manufacturer: str = ""):
     regex, flex_separator = _compile(pattern, match_mode, flex_separator)
     category = library.normalize_category(category)
     paths = scope.normalize_files(files)
     query = ("grep", pattern, category, file, context, flex_separator, paths, match_mode)
+    manufacturer = manufacturer.strip()
     version, identity = table.version, library.table_identity(table)
+    if manufacturer:
+        # 原始条件决定游标归属；厂家规则或绑定变化属于数据修订，不能复用旧扫描。
+        query += (manufacturer,)
+        rows = scope.indexed_rows(table, category, file, paths, manufacturer)
+        paths = tuple(row["file"] for row in rows)
+        version = (version, fingerprint(rows))
     if paths == ():
         pages, revision = [], fingerprint((version, identity))
     else:

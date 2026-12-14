@@ -17,7 +17,7 @@ _HEX32 = re.compile(r"^[0-9a-f]{32}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _path() -> Path:
+def bindings_path() -> Path:
     # Keep provider state beside settings so tests and data-volume backups isolate it.
     return Path(config.SETTINGS_FILE).parent / "source_bindings.json"
 
@@ -27,7 +27,7 @@ def _empty() -> dict:
 
 
 def _read() -> dict:
-    path = _path()
+    path = bindings_path()
     if not path.is_file():
         return _empty()
     if path.stat().st_size > _MAX_BYTES:
@@ -46,9 +46,12 @@ def _read() -> dict:
 
 
 def _write(value: dict) -> None:
-    path = _path()
+    path = bindings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    # v1 旧记录无需为每条不存在的元数据付出额外的存储预算。读取时由 _binding 补齐。
+    optional = {'manufacturer', 'original_manufacturer', 'release_date', 'catalog_id', 'catalog_name', 'archive_category'}
+    compact = [{k: v for k, v in row.items() if v or k not in optional} for row in value['bindings']]
+    data = json.dumps({**value, 'bindings': compact}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(data) > _MAX_BYTES:
         raise ValueError("商品关联数据超过大小上限")
     fd, name = tempfile.mkstemp(prefix="source_bindings_", suffix=".tmp", dir=path.parent)
@@ -75,12 +78,25 @@ def list_bindings(*, provider: str = "", external_id: str = "") -> list[dict]:
 
 def _binding(*, provider: str, external_id: str, document_id: str, file: str,
              md5: str, sha256: str, name: str = "", kind: str = "spec",
-             model_no: str = "", category: str = "", size: int = 0) -> dict:
+             model_no: str = "", category: str = "", size: int = 0, manufacturer: str = "",
+             original_manufacturer: str = "", release_date: str = "", catalog_name: str = "",
+             catalog_id: int = 0, archive_category: str = "") -> dict:
     if not all(isinstance(s, str) and s for s in (provider, external_id, document_id, file)):
         raise ValueError("商品关联标识和路径必须是非空字符串")
-    if not all(isinstance(s, str) for s in (name, kind, model_no, category)):
+    if not all(isinstance(s, str) for s in (name, kind, model_no, category, catalog_name, manufacturer,
+                                           original_manufacturer, archive_category, release_date)):
         raise ValueError("商品关联元数据必须是字符串")
-    normalized = file.replace("\\", "/")
+    if type(catalog_id) is not int or catalog_id < 0:
+        raise ValueError("分类 ID 无效")
+    normalized = file.replace('\\', '/')
+    if archive_category:
+        offset = 3 if normalized.startswith(doc_utils.NAMED_ROOT_PREFIX) else 1
+        if not normalized.startswith(doc_utils.EXTERNAL_FILE_PREFIX) or archive_category not in normalized.split('/')[offset:-1]:
+            raise ValueError("归档一级分类须在手册目录中")
+    if release_date:
+        from datetime import date
+        if date.fromisoformat(release_date).isoformat() != release_date:
+            raise ValueError("芯片首次发布日期无效")
     if (not normalized.lower().endswith(".pdf") or len(normalized) > 1024
             or ":" in normalized or "\x00" in normalized
             or any(part in ("", ".", "..") for part in normalized.split("/"))):
@@ -89,10 +105,13 @@ def _binding(*, provider: str, external_id: str, document_id: str, file: str,
         raise ValueError("文档 MD5 或 SHA-256 格式无效")
     if not isinstance(size, int) or isinstance(size, bool) or size < 0:
         raise ValueError("size 必须是非负整数")
+    metadata = {"manufacturer": manufacturer, "original_manufacturer": original_manufacturer,
+                "release_date": release_date, "catalog_id": catalog_id, "catalog_name": catalog_name,
+                "archive_category": archive_category}
     return {"provider": provider, "external_id": external_id,
             "document_id": document_id, "file": normalized, "md5": md5,
             "sha256": sha256, "name": name, "kind": kind,
-            "model_no": model_no, "category": category, "size": size}
+            "model_no": model_no, "category": category, "size": size, **metadata}
 
 
 def _key(row: dict) -> tuple[str, str, str, str]:
@@ -101,7 +120,7 @@ def _key(row: dict) -> tuple[str, str, str, str]:
 
 def _upsert(items: list[dict]) -> None:
     # replace 只保证读者看见完整 JSON;跨进程读改写还需要锁住独立、不被替换的文件。
-    with _LOCK, file_guard(_path().with_suffix(".lock")):
+    with _LOCK, file_guard(bindings_path().with_suffix(".lock")):
         value = _read()
         edges = {_key(row): row for row in value["bindings"]}
         edges.update((_key(row), row) for row in items)
@@ -151,9 +170,87 @@ def merge_bindings(items: list[dict]) -> int:
     return len(rows)
 
 
-def indexed_pdfs() -> dict[str, tuple[str, ...]]:
-    """Cache a projection by content, without adding hash fields to the public file list."""
+def external_bindings(files: dict[str, str]) -> dict[str, list[dict]]:
+    """每轮入库只读一次关联清单。只按本轮选中的精确逻辑路径分组，不查找同内容副本。"""
+    if not any(rel.startswith(doc_utils.EXTERNAL_FILE_PREFIX) and rel.lower().endswith(".pdf") for rel in files):
+        return {}
+    grouped = {}
+    for row in list_bindings():
+        path = row["file"]
+        if path in files and path.startswith(doc_utils.EXTERNAL_FILE_PREFIX):
+            grouped.setdefault(path, []).append(row)
+    return grouped
+
+
+def external_identity(file: str, rows: list[dict], md5: str, sha256: str) -> dict[str, str] | None:
+    """按原件双摘要核验型号、C 号以及可选的归档分类，不从索引猜 SHA。"""
+    if not file.startswith(doc_utils.EXTERNAL_FILE_PREFIX):
+        return None
+    candidates = [row for row in rows if row["file"] == file]
+    if not candidates:
+        return None
+    valid = [row for row in candidates if (row["md5"], row["sha256"]) == (md5, sha256)]
+    # 同一文件可绑定多个附件和 SKU；各列仅保留一致的值，绝不按行顺序挑一个。
+    # 路径仍在但内容已变时也清空身份，避免从旧文件名恢复已失效的关联。
+    models = {row["model_no"].strip() for row in valid}
+    products = {(row["provider"], row["external_id"]) for row in valid}
+    model = models.pop() if len(models) == 1 else ""
+    provider, product = products.pop() if len(products) == 1 else ("", "")
+    code = product if provider == "lcsc" and re.fullmatch(r"C[0-9]{1,31}", product) else ""
+    identity = {"model_no": model, "c_id": code}
+    # 只有实际归档的文件才有独立于存储前缀的一级分类。复用的普通手册不改变原分类。
+    categories = {row['archive_category'] for row in valid if row.get('archive_category')}
+    if len(categories) == 1:
+        identity['category'] = categories.pop()
+    return identity
+
+
+def indexed_identity_changed(file: str, md5: str, sha256: str) -> bool:
+    """导入已核验且已索引的原件后，仅在绑定改变单值投影时重交该文件。"""
+    if not file.startswith(doc_utils.EXTERNAL_FILE_PREFIX):
+        return False
+    identity = external_identity(file, list_bindings(), md5, sha256)
+    if identity is None:
+        return False
     table = library.get_table()
+    if table is None:
+        return True
+    quoted = file.replace("'", "''")
+    rows = table.search().where(f"file = '{quoted}'").select(list(identity)).limit(1).to_list()
+    return not rows or rows[0] != identity
+
+
+def pending_files() -> set[str]:
+    """主表可见时向量写入仍可能未完成。待补清单独立于表版本，不能缓存。"""
+    from . import ingest_recovery, vecstore
+    db = library.get_db()
+    return ingest_recovery.Pending(db, vecstore.current_slug()).files if db is not None else set()
+
+
+def refresh_moved_bindings(row: dict, path: str, index: dict[str, tuple[str, ...]]) -> None:
+    """仅管理员重新导入时修正唯一的外部改名，保留共用该文件的全部商品。"""
+    original = row["file"]
+    if (path == original or not original.startswith(doc_utils.EXTERNAL_FILE_PREFIX)
+            or not path.startswith(doc_utils.EXTERNAL_FILE_PREFIX)):
+        return
+    with _LOCK, file_guard(bindings_path().with_suffix(".lock")):
+        if os.path.lexists(doc_utils.resolve_source(original)) or not matches(path, row):
+            return
+        if any(other != path and matches(other, row) for other in index.get(row["md5"], ())):
+            return  # 多个副本无法确认搬到了哪一份。
+        value = _read()
+        for item in value["bindings"]:
+            if (item["file"], item["md5"], item["sha256"]) == (original, row["md5"], row["sha256"]):
+                item["file"] = path
+                if item.get('archive_category') not in path.split('/')[:-1]:
+                    item['archive_category'] = ''
+        _write(value)
+
+
+def indexed_pdfs(table=None) -> dict[str, tuple[str, ...]]:
+    """Cache a projection by content, without adding hash fields to the public file list."""
+    if table is None:
+        table = library.get_table()
     if table is None:
         return {}
 

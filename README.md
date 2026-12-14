@@ -8,7 +8,7 @@
 
 ```text
 浏览器       → Web UI（Vue 3，由后端托管）
-MCP 客户端   → /mcp/（16 个只读 pdf_rag_* 工具）
+MCP 客户端   → /mcp/（18 个只读 pdf_rag_* 工具）
 Web / pi     → /api/v2/*（手册查询与读取）及 /api/providers（可选元器件数据源）
 管理接口     → /api/*（索引、配置、数据包和统计）
                     │
@@ -25,8 +25,8 @@ uv sync
 uv run run_backend.py       # http://127.0.0.1:8100
 ```
 
-1. 将 PDF/Markdown 手册放入 `pdf/`，或在 `.env` 中设置 `PDF_ROOT`。立创等外部来源手册使用默认 `data/external/`，不要写入只读的 `PDF_ROOT`。
-2. 打开 Web「索引状态」，手动触发**增量索引**；外部手册可在「元器件数据源」页按商品选择并导入。
+1. 将 PDF/Markdown 手册放入 `pdf/`，或设置 `PDF_ROOT`。打开 Web「索引状态」，手动触发**增量索引**。
+2. 可选：立创附件默认存入 `data/external/`，也可由服务端通过 `EXTERNAL_ROOTS_JSON` 登记[命名存储根](DEPLOY.md#21-准备配置)。管理员在「配置中心 → 手册归档」设置分类和厂家目录，在「元器件数据源」选定附件，预览路径后确认导入并索引。「仅下载」只保存到本机。
 3. 在「检索测试」查询，或通过 MCP / REST [从型号查到可引用的原文](docs/MCP-PROTOCOL.md#1-从型号查到原文)。
 
 已有索引时，`pdf_rag_resolve_part` 默认只查本地。确认候选后把 `files` 传给 `pdf_rag_find_evidence`，默认走全文和型号子串、不重排，并核验原件。普通 `pdf_rag_search` 默认混合检索并重排，只查本地要同时指定 `mode="fts"` 和 `rerank=false`。新建索引仍需可用的嵌入服务；密钥只放在环境层，详见[配置说明](docs/CONFIGURATION.md)。
@@ -50,6 +50,7 @@ uv run run_backend.py       # http://127.0.0.1:8100
 ## 主要能力
 
 - **三路召回与重排**：混合模式下向量检索与本地全文、型号子串检索并行，按固定顺序融合、去重和可选重排。可显式开启无模型实体桥实验，最终仍引用原始块。
+- **手册归档与厂家筛选**：新导入的立创手册按「一级分类 / 可选二级分类 / 可选厂家 / PDF」保存，不搬旧文件。可[补录原厂和首发日期](docs/CONFIGURATION.md#立创手册归档)，用 `manufacturer` 按原厂、别名或收购方精确筛选；筛选本身不查商城。
 - **可追溯结果**：命中带文件、物理页/伪页、块标识和偏移。回读原文或页图时传 `expected_md5`，避免把旧片段与新版原件混用。
 - **有界 Agent 输出**：列表、grep、长页与章节支持游标续读；搜索、型号和证据结果过长时提示缩小范围重查。
 - **保守 OCR**：根据整份文档画像、页面内容、图片和矢量特征决定是否请求 OCR；证据不足时保留 OCR。
@@ -75,7 +76,10 @@ backend/
   providers/           数据源能力、注册表、缓存与来源适配器
   provider_service.py  数据源调用与本地绑定查询
   document_import.py   外部附件校验、存储与入库衔接
+  archive_rules.py     归档位置、分类、厂家关系与补录
+  archive_layout.py    立创附件路径预览与分类目录预建
   provider_bindings.py 商品与本地手册的关联
+  manufacturer_index.py 查询时合并本地厂家信息
   scope.py             分类、路径子串与精确文件集合的共同过滤规则
   retrieval.py         三路召回、可选实体桥、融合、去重与重排
   query_lex.py         完整料号、符号和单位边界
@@ -106,7 +110,7 @@ docs/                  设计、接口、配置、运维和实验文档
 
 ```bash
 uv run python -m backend.ingest            # 普通手册增量，重试当前分区待补文件
-uv run python -m backend.ingest --rebuild  # 同盘重建主表和当前分区，须先确认两处手册根齐全
+uv run python -m backend.ingest --rebuild  # 同盘重建主表和当前分区，先确认普通根和全部外部根齐全
 ```
 
 `--rebuild-vectors`、碎片整理、指定文件重跑及数据包迁移属于运维操作，见[运维手册](docs/OPERATIONS.md)。系统不会仅因文档或配置改变而自动重建索引。

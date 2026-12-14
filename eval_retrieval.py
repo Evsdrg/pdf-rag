@@ -25,9 +25,18 @@ from tools import timing_report
 ROOT = Path(__file__).resolve().parent
 
 
-def load_queries() -> list[dict]:
-    p = ROOT / "eval_queries.json"
-    return json.loads(p.read_text(encoding="utf-8"))
+def load_queries(dataset: Path | None = None) -> list[dict]:
+    p = dataset or ROOT / "eval_queries.json"
+    rows = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("题集必须是非空数组")
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get('query'), str) or not row['query'].strip()
+                or not isinstance(row.get('expect'), list) or not row['expect']
+                or not isinstance(row.get('must_contain', []), list)
+                or not all(isinstance(s, str) and s.strip() for s in row['expect'] + row.get('must_contain', []))):
+            raise ValueError("每题需要 query、非空 expect 文件列表和可选的 must_contain 词表")
+    return rows
 
 
 def _basename(path: str) -> str:
@@ -87,10 +96,12 @@ def _search_for_scoring(table, query, *, legacy_snippet, **kwargs):
 def main(argv=None):
     ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--k", type=int, default=5)
-    ap.add_argument("--mode", default="mixed", choices=["mixed", "fts", "vector"])
+    ap.add_argument("--mode", default="mixed", choices=["mixed", "fts", "vector", "auto"])
+    ap.add_argument("--dataset", type=Path, help="自定义 JSON 题集。线上模式仅使用获准外发的题集与索引")
     ap.add_argument("--structured", action="store_true",
                     help="启用无模型的实验性实体桥(默认关闭)")
-    ap.add_argument("--no-rerank", action="store_true")
+    ap.add_argument("--rerank", action=argparse.BooleanOptionalAction, default=None,
+                    help="强制启用/关闭重排；省略时 auto 按意图，其他模式开启")
     ap.add_argument("--page-peak-per-channel", action=argparse.BooleanOptionalAction, default=None,
                     help="本次评测按通道取同页最高分；--no-page-peak-per-channel 强制旧累加方式")
     ap.add_argument("--substring-bonus-rank", type=int, help="型号子串首条对应的名次，0–60，越小权重越高")
@@ -122,9 +133,9 @@ def _evaluate(args, effective):
     if args.legacy_snippet:
         print("[消融] 仅用代表块 text[:400] 评分，不改变重排输入\n")
 
+    queries = load_queries(args.dataset)
     db = lancedb.connect(config.DB_PATH)
     table = db.open_table("chunks")
-    queries = load_queries()
 
     tot_recall = 0.0
     tot_s1 = 0
@@ -137,13 +148,14 @@ def _evaluate(args, effective):
     records = []
     timings = []
     row_count = table.count_rows()
+    rerank = args.rerank if args.mode == "auto" or args.rerank is not None else True
 
     for q in queries:
         diag: dict = {}
         hits = _search_for_scoring(table, q["query"], legacy_snippet=args.legacy_snippet,
-                                   top_k=args.k, mode=args.mode, rerank=not args.no_rerank,
+                                   top_k=args.k, mode=args.mode, rerank=rerank,
                                    structured=args.structured, diagnostics=diag)
-        timings.append(retrieval._timing_record(diag, args.mode, not args.no_rerank, args.structured))
+        timings.append(retrieval._timing_record(diag, args.mode, rerank, args.structured))
         # 降级(嵌入/重排接口不可用)会显著影响排序质量,必须计入并上报 ——
         # 否则一次限流就能让分数无声下滑,把环境问题误读成代码退化。
         deg = diag.get("degraded") or []
@@ -189,6 +201,9 @@ def _evaluate(args, effective):
             "grounded_snippet_at_1": grounded_1, "grounded_snippet_at_k": grounded_k,
             "grounded_page_at_k": page_ok,
             "search_ms": timings[-1]["total_ms"], "candidates": diag["counts"]["candidates"],
+            "strategy": diag.get("strategy", {"mode": args.mode, "rerank": rerank}),
+            "effective_tuning": diag.get("tuning", effective),
+            "result_bytes": len(json.dumps(hits, ensure_ascii=False).encode()),
             "structured": diag.get("structured", {"enabled": args.structured, "status": "disabled"}),
             "missing_in_top1": miss1, "top1_file": hits[0]["file"] if hits else None,
             "top1_page": hits[0]["page"] if hits else None,
@@ -234,7 +249,7 @@ def _evaluate(args, effective):
     if args.json:
         Path(args.json).write_text(json.dumps({
             "k": args.k, "mode": args.mode, "structured": args.structured,
-            "rerank": not args.no_rerank,
+            "rerank": rerank,
             "legacy_snippet": args.legacy_snippet,
             "tuning": effective, "timing": timing,
             "recall": tot_recall / n, "snippet_at_k": tot_sk / n, "snippet_at_1": tot_s1 / n,

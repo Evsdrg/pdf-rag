@@ -1,207 +1,254 @@
-"""MCP 传输适配:单份 JSON 文本,领域逻辑与统一 REST 查询/读取接口共用。"""
+"""只读 MCP 适配：与 REST 共用领域校验和响应，文本只发送一份 JSON。"""
 import json
 import os
 import sys
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastmcp import FastMCP
 from fastmcp.tools.base import ToolResult
 from fastmcp.utilities.types import Image
+from pydantic import Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from backend import agent_api, agent_images, agent_tasks, library
+from backend import agent_api, agent_images, agent_tasks
 
-mcp = FastMCP("pdf-rag")
+mcp = FastMCP("pdf-rag", instructions="""只读元器件手册库，不查工作区。以下工具均以 pdf_rag_ 开头：
+已知原文或符号用 grep；型号/商品号先 resolve_part，核对 manual_resolution，歧义时确认版本再用 files 限定一份手册。找证据用 find_evidence，探索问题用 search。
+片段和分数只供定位。用 file/page 回读 read_page，图表用 render_page；把 snippet_ref.index_md5 或 grep 的 index_md5 传给 expected_md5。SOURCE_CHANGED 时停止引用，重索引后再查。引用注明文件、页码、条件和单位。
+只读不等于离线：本地检索用 mode=fts、rerank=false、不回读上下文。mixed/vector/auto 可能请求查询向量，重排和 OCR 也可能联网。auto 看 strategy 的 intent、mode、rerank。商城先查 list_providers，仅按需联网，不下载。
+结果为 schema_version=2 JSON；检查 warnings/degraded。仅有 next_cursor 时保持条件用 cursor 续读；refine_query 要缩小范围重查。""")
+
+
+def _tool(title: str, *, online: bool):
+    # openWorldHint 表示可能访问上游，而不是这次请求一定联网。
+    return mcp.tool(title=title, output_schema=None,
+                    annotations={"readOnlyHint": True, "openWorldHint": online})
+
+
+def _arg(description: str, **constraints):
+    # 限制公布给 tools/list；边界仍由领域层校验，避免 Pydantic 把原有
+    # INVALID_ARGUMENT、INVALID_SECTION 等 JSON 错误替换成框架文本。
+    return Field(description=description, json_schema_extra=constraints)
+
+
+Query = Annotated[str, _arg("问题或关键词", minLength=1, maxLength=200)]
+PartQuery = Annotated[str, _arg("型号或商品编号", minLength=1, maxLength=200)]
+Category = Annotated[str, _arg("索引类别或子路径")]
+Manufacturer = Annotated[str, _arg("原厂、别名或现厂家精确匹配")]
+FileFilter = Annotated[str, _arg("路径字面子串")]
+File = Annotated[str, _arg("命中的库内相对路径", minLength=1)]
+PathItem = Annotated[str, Field(json_schema_extra={"minLength": 1, "maxLength": 1024})]
+Paths = Annotated[list[PathItem], Field(json_schema_extra={"maxItems": 50})]
+Files = Annotated[Paths | None, _arg("精确路径；省略不限，[] 零命中")]
+Mode = Annotated[Literal["fts", "mixed", "vector", "auto"],
+                 _arg("全文/混合/向量/自动；auto 返回 strategy")]
+Structured = Annotated[bool, _arg("实验性实体扩展，不代替原文")]
+Cursor = Annotated[str, _arg("上次的 next_cursor", maxLength=4096)]
+Limit = Annotated[int, _arg("每批条数", minimum=1, maximum=100)]
+Budget = Annotated[int, _arg("整次字符预算；0 用服务配置", minimum=0, maximum=12000,
+                             anyOf=[{"const": 0}, {"minimum": 256}])]
+Digest = Annotated[str, _arg("同一原件的 index_md5", pattern="^(?:[0-9a-fA-F]{32})?$")]
+Coord = Annotated[float, Field(json_schema_extra={"minimum": 0, "maximum": 1})]
+Rect = Annotated[list[Coord], Field(json_schema_extra={"minItems": 4, "maxItems": 4})]
+Provider = Annotated[str, _arg("list_providers 返回的名称", minLength=1)]
+ProductID = Annotated[str, _arg("确切商品编号，非型号", minLength=1)]
+PartLimit = Annotated[int, _arg("候选数上限", minimum=1, maximum=30)]
+ProviderPage = Annotated[int, _arg("商城页码", minimum=1, maximum=150)]
+Sort = Annotated[int, _arg("0 综合，1/2 价格升/降，6 销量，8/9 库存降/升", enum=[0, 1, 2, 6, 8, 9])]
+PositiveID = Annotated[int, Field(json_schema_extra={"minimum": 1})]
+CatalogID = Annotated[int, Field(json_schema_extra={"minimum": 1, "maximum": 2**31 - 1})]
+BrandIDs = Annotated[list[PositiveID], Field(json_schema_extra={"maxItems": 30})]
+FilterValue = Annotated[str, Field(json_schema_extra={"minLength": 1, "maxLength": 200})]
+FilterValues = Annotated[list[FilterValue], Field(json_schema_extra={"maxItems": 30})]
+Price = Annotated[str, Field(json_schema_extra={"maxLength": 32, "pattern": r"^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)?$"})]
+
+
+def _json(payload: dict) -> str:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def _call(function, **kwargs) -> ToolResult:
     payload, status = agent_api.invoke(function, **kwargs)
-    return ToolResult(content=json.dumps(payload, ensure_ascii=False), is_error=status >= 400)
+    return ToolResult(content=_json(payload), is_error=status >= 400)
 
 
-@mcp.tool(name="pdf_rag_search", output_schema=None, annotations={"readOnlyHint": True})
-def pdf_rag_search(query: str, category: str = "", top_k: int = 5,
-                   file: str = "", max_per_doc: int = 0,
-                   structured: bool = False, files: list[str] | None = None,
-                   mode: Literal["fts", "mixed", "vector"] = "mixed", rerank: bool = True,
-                   detail: Literal["compact", "standard", "debug"] = "standard") -> ToolResult:
-    """在手册库做 BM25 + 型号子串 + 向量混合检索,不是工作区文件搜索。
-
-    只查本地用 mode="fts",rerank=false。compact 省略计时与打分，debug 额外返回模式与过期向量统计。
-    截断后按 continuation_hint 缩小范围,搜索不接收 cursor。核对原件时将 snippet_ref.index_md5 传给 expected_md5。
-    query 支持中文/英文;category 按类别,file 按文件路径字面子串筛选。
-    返回 schema_version=2 的 JSON:results 含 file/page/snippet/score/rerank_score。
-    degraded/notice 标明降级;重排分是相关性信号,不是答案正确率。
-    file/page 可直接传给读页工具;max_per_doc 限制同一文件条数(0 使用服务配置)。
-    files 可精确限定最多 50 个手册路径,与 file 子串条件可以同时使用。省略时不限,传 [] 则无结果。
-    structured=true 时额外启用无模型的实验性实体桥;它只补充候选,最终证据仍是原始 chunk。
-    """
+@_tool("手册检索", online=True)
+def pdf_rag_search(query: Query, category: Category = "",
+                   top_k: Annotated[int, _arg("返回条数", minimum=1, maximum=20)] = 5,
+                   file: FileFilter = "",
+                   max_per_doc: Annotated[int, _arg("单文件上限；0 用服务配置", minimum=0, maximum=20)] = 0,
+                   structured: Structured = False, files: Files = None, mode: Mode = "mixed",
+                   rerank: Annotated[bool | None, _arg("省略时 auto 动态决定，其他模式开启；显式值优先")] = None,
+                   detail: Annotated[Literal["compact", "standard", "debug"],
+                                     _arg("精简片段/标准含评分和计时/调试含检索诊断")] = "standard",
+                   manufacturer: Manufacturer = "") -> ToolResult:
+    """探索候选页，默认混合检索和重排，可能联网。截断后缩小范围，命中后用 read_page。"""
     return _call(agent_api.search, query=query, category=category, top_k=top_k,
                  file=file, max_per_doc=max_per_doc, structured=structured, files=files,
-                 mode=mode, rerank=rerank, detail=detail)
+                 mode=mode, rerank=rerank, detail=detail, manufacturer=manufacturer)
 
 
-@mcp.tool(name="pdf_rag_grep", output_schema=None, annotations={"readOnlyHint": True})
-def pdf_rag_grep(pattern: str, category: str = "", file: str = "",
-                 max_hits: int = 20, context: int = 60,
-                 flex_separator: bool = True, cursor: str = "", files: list[str] | None = None,
-                 match_mode: Literal["regex", "literal", "symbol"] = "regex") -> ToolResult:
-    """在已索引的手册文本中精确查符号/正则,不经过向量或上游模型。
-
-    查 AT+MODE 等原文用 literal,查 VDD_IO 等符号用 symbol（下划线与空白等价）。
-    默认 regex 需要转义正则特殊字符；flex_separator 只对 regex 生效。files 可限定最多50个精确路径。
-    每页一个results项,contexts保留不同匹配窗口;indexed_matches含索引重复,不等于印刷页次数。
-    max_hits限制页数(最多100),truncated时传next_cursor继续。"""
+@_tool("手册精确查找", online=False)
+def pdf_rag_grep(pattern: Annotated[str, _arg("原文、符号或正则", minLength=1, maxLength=300)],
+                 category: Category = "", file: FileFilter = "",
+                 max_hits: Annotated[int, _arg("命中页数上限", minimum=1, maximum=100)] = 20,
+                 context: Annotated[int, _arg("匹配前后字符数", minimum=0, maximum=500)] = 60,
+                 flex_separator: Annotated[bool, _arg("仅 regex：下划线与空白等价")] = True,
+                 cursor: Cursor = "", files: Files = None,
+                 match_mode: Annotated[Literal["regex", "literal", "symbol"],
+                                       _arg("正则/字面串/符号（下划线与空白等价）")] = "regex",
+                 manufacturer: Manufacturer = "") -> ToolResult:
+    """本地索引按页查找。AT+MODE 用 literal，VDD_IO 用 symbol；用 read_page 核对。"""
     return _call(agent_api.grep, pattern=pattern, category=category, file=file,
                  max_hits=max_hits, context=context, flex_separator=flex_separator, cursor=cursor,
-                 files=files, match_mode=match_mode)
+                 files=files, match_mode=match_mode, manufacturer=manufacturer)
 
 
-@mcp.tool(name="pdf_rag_read_page", output_schema=None, annotations={"readOnlyHint": True})
-def pdf_rag_read_page(file: str, page: int, max_chars: int = 0,
-                      cursor: str = "", expected_md5: str = "") -> ToolResult:
-    """读取库内文档页,返回 JSON file/page/text/ocr/warnings,错误含稳定 code。
-
-    PDF 为从 1 开始的物理页;Markdown 按一级标题分页(page_basis=h1_section)。
-    低文本页按内容策略调用 OCR;OCR 失败保留原生文本并给出警告。
-    max_chars=0使用page_max_chars配置;显式预算为256–12000,truncated时传next_cursor续读。
-    可传检索结果的 expected_md5 核验原件。SOURCE_CHANGED 时请先重建对应索引。
-    """
-    return _call(agent_api.read_page, file=file, page=page, max_chars=max_chars, cursor=cursor, expected_md5=expected_md5)
+@_tool("手册读页", online=True)
+def pdf_rag_read_page(file: File, page: Annotated[int, _arg("从 1 开始", minimum=1, maximum=1_000_000)],
+                      max_chars: Budget = 0, cursor: Cursor = "", expected_md5: Digest = "") -> ToolResult:
+    """回读 PDF 物理页或 Markdown 一级标题页，可能联网 OCR。跨页表格用 read_pages。"""
+    return _call(agent_api.read_page, file=file, page=page, max_chars=max_chars,
+                 cursor=cursor, expected_md5=expected_md5)
 
 
-@mcp.tool(name="pdf_rag_read_pages", output_schema=None, annotations={"readOnlyHint": True})
-def pdf_rag_read_pages(file: str, pages: str, max_chars: int = 0,
-                       cursor: str = "", expected_md5: str = "") -> ToolResult:
-    """一次读多页,如 pages="62,63" 或 "62-65";返回 JSON pages 数组。
-
-    最多请求50页,max_chars是整次文本预算;truncated时传next_cursor续读。
-    部分越界按项返回 error，全部越界则请求失败。PDF 页号不等于页内印刷页码。
-    可传检索结果的 expected_md5 核验原件。SOURCE_CHANGED 时请先重建对应索引。
-    """
-    return _call(agent_api.read_pages, file=file, pages=pages, max_chars=max_chars, cursor=cursor, expected_md5=expected_md5)
+@_tool("手册多页", online=True)
+def pdf_rag_read_pages(file: File, pages: Annotated[str, _arg("如 1,3-5，最多 50 页", minLength=1)],
+                       max_chars: Budget = 0, cursor: Cursor = "", expected_md5: Digest = "") -> ToolResult:
+    """连续或跳页核对上下文，可能联网 OCR。逐页检查 error，图表用 render_page。"""
+    return _call(agent_api.read_pages, file=file, pages=pages, max_chars=max_chars,
+                 cursor=cursor, expected_md5=expected_md5)
 
 
-@mcp.tool(name="pdf_rag_read_section", output_schema=None, annotations={"readOnlyHint": True})
-def pdf_rag_read_section(file: str, section_id: str, max_chars: int = 0,
-                         cursor: str = "", expected_md5: str = "") -> ToolResult:
-    """按 get_outline 返回的 section_id 读取章节,避免整章/整篇超长输出。
-
-    Markdown 精确到标题范围;PDF 按书签物理页范围,共享页可能包含相邻节。
-    truncated=true 时传 next_cursor 继续;文档变化/服务重启后需重新获取目录。
-    可传检索结果的 expected_md5 核验原件。SOURCE_CHANGED 时请先重建对应索引。
-    """
+@_tool("手册章节", online=True)
+def pdf_rag_read_section(file: File, section_id: Annotated[str, _arg("取自 get_outline", minLength=1)],
+                         max_chars: Budget = 0, cursor: Cursor = "", expected_md5: Digest = "") -> ToolResult:
+    """按目录回读章节，可能联网 OCR。PDF 共享页可能含相邻节，标识失效重取目录。"""
     return _call(agent_api.read_section, file=file, section_id=section_id,
                  max_chars=max_chars, cursor=cursor, expected_md5=expected_md5)
 
 
-@mcp.tool(name="pdf_rag_get_outline", output_schema=None, annotations={"readOnlyHint": True})
-def pdf_rag_get_outline(file: str, max_level: int = 2, limit: int = 60,
-                        cursor: str = "") -> ToolResult:
-    """分页取 PDF 书签/Markdown 标题目录,返回 JSON outline 和 section_id。
-
-    默认前两级,可用max_level=6展开;limit最多100。truncated时传next_cursor。
-    section_id可传read_section;没有目录时用grep,不猜测章节。
-    """
+@_tool("手册目录", online=False)
+def pdf_rag_get_outline(file: File, max_level: Annotated[int, _arg("目录深度", minimum=1, maximum=6)] = 2,
+                        limit: Limit = 60, cursor: Cursor = "") -> ToolResult:
+    """取 PDF 书签或 Markdown 标题，将 section_id 传给 read_section；无目录用 grep。"""
     return _call(agent_api.get_outline, file=file, max_level=max_level, limit=limit, cursor=cursor)
 
 
-@mcp.tool(name="pdf_rag_render_page", output_schema=None, annotations={"readOnlyHint": True})
-def pdf_rag_render_page(file: str, page: int, clip: list[float] | None = None,
-                        max_size: int = 1600, expected_md5: str = "") -> ToolResult:
-    """按需本地渲染PDF曲线/封装图/原理图,返回引用元数据和原生图片内容。
+@_tool("手册页图", online=False)
+def pdf_rag_render_page(file: File, page: Annotated[int, _arg("PDF 物理页", minimum=1)],
+                        clip: Annotated[Rect | None, _arg("归一化 [x0,y0,x1,y1]，左上至右下")] = None,
+                        max_size: Annotated[int, _arg("最长边像素", minimum=256, maximum=2400)] = 1600,
+                        expected_md5: Digest = "") -> ToolResult:
+    """本地查看 PDF 曲线、封装或原理图。返回元数据和原生 JPEG，不调用 OCR。"""
+    result, status = agent_api.invoke(agent_images.render, file=file, page=page, clip=clip,
+                                      max_size=max_size, expected_md5=expected_md5)
+    if status >= 400:
+        return ToolResult(content=_json(result), is_error=True)
+    metadata, data = result
+    return ToolResult(content=[_json(metadata), Image(data=data, format="jpeg")])
 
-    clip可选,为页面归一化坐标[x0,y0,x1,y1](0–1);max_size为最长边像素(256–2400)。
-    一次一页,最多2MB。不调用OCR/视觉服务,不会把base64写进JSON文本。
-    """
-    try:
-        metadata, data = agent_images.render(file, page, clip, max_size, expected_md5)
-        return ToolResult(content=[json.dumps(metadata, ensure_ascii=False), Image(data=data, format="jpeg")])
-    except library.LibraryError as error:
-        return ToolResult(content=json.dumps(agent_api.error_payload(error), ensure_ascii=False), is_error=True)
 
-
-@mcp.tool(name="pdf_rag_list_categories", output_schema=None, annotations={"readOnlyHint": True})
+@_tool("手册分类", online=False)
 def pdf_rag_list_categories() -> ToolResult:
-    """列出已索引手册类别,返回 JSON categories 与 count,不访问上游模型。"""
+    """列出已索引类别和子类，用 category 缩小检索范围。"""
     return _call(agent_api.list_categories)
 
 
-@mcp.tool(name="pdf_rag_list_files", output_schema=None, annotations={"readOnlyHint": True})
-def pdf_rag_list_files(category: str = "", file: str = "", model_no: str = "",
-                       kind: str = "", limit: int = 30, cursor: str = "") -> ToolResult:
-    """分页列出已索引文件,返回files/count/total/next_cursor。
-
-    可筛选category、文件路径子串file、型号子串model_no、kind(pdf/md)。
-    默认30份,最多100份;truncated时保持筛选条件并传next_cursor继续。
-    pages_basis=indexed_max_page表示索引内最大页号,不是物理总页数。
-    """
+@_tool("手册文件", online=False)
+def pdf_rag_list_files(category: Category = "", file: FileFilter = "",
+                       model_no: Annotated[str, _arg("型号子串")] = "",
+                       kind: Annotated[str, _arg("文档格式；空为不限", enum=["", "pdf", "md"])] = "",
+                       limit: Limit = 30, cursor: Cursor = "", manufacturer: Manufacturer = "") -> ToolResult:
+    """列出已索引路径供 files 筛选。pages 是索引最大页号，不是原件总页数。"""
     return _call(agent_api.list_files, category=category, file=file, model_no=model_no,
-                 kind=kind, limit=limit, cursor=cursor)
+                 kind=kind, limit=limit, cursor=cursor, manufacturer=manufacturer)
 
 
-@mcp.tool(name="pdf_rag_status", output_schema=None, annotations={"readOnlyHint": True})
+@_tool("手册状态", online=False)
 def pdf_rag_status() -> ToolResult:
-    """只读索引/源文件数量、覆盖差异及OCR最近真实调用,不主动探测上游。
-
-    source_files是磁盘手册数,indexed_files是索引文件数;unindexed/missing_source
-    分别表示未索引和失效引用。last_ingest_status=unknown表示无可用历史时间。
-    """
+    """比较源文件和索引覆盖，查看最近 OCR 状态，不探测上游。"""
     return _call(agent_api.status)
 
 
-@mcp.tool(name="pdf_rag_provider_search", output_schema=None, annotations={"readOnlyHint": True})
-def pdf_rag_provider_search(provider: str, query: str, limit: int = 30) -> ToolResult:
-    """按需查询已启用的元器件数据源,返回所有候选,不自动选定有歧义的型号。"""
-    return _call(agent_api.provider_search, provider=provider, query=query, limit=limit)
-
-
-@mcp.tool(name="pdf_rag_provider_part", output_schema=None, annotations={"readOnlyHint": True})
-def pdf_rag_provider_part(provider: str, product_id: str) -> ToolResult:
-    """读取一个明确商品编号的详情、参数、库存与阶梯价格。"""
-    return _call(agent_api.provider_product, provider=provider, product_id=product_id)
-
-
-@mcp.tool(name="pdf_rag_provider_documents", output_schema=None, annotations={"readOnlyHint": True})
-def pdf_rag_provider_documents(provider: str, product_id: str, local_only: bool = False) -> ToolResult:
-    """查附件和本地绑定，不下载。local_only=true 仅按确切商品号查询本地，在线来源关闭时也可用。"""
-    return _call(agent_api.provider_documents, provider=provider, product_id=product_id, local_only=local_only)
-
-
-@mcp.tool(name="pdf_rag_list_providers", output_schema=None, annotations={"readOnlyHint": True})
+@_tool("元器件数据源", online=False)
 def pdf_rag_list_providers() -> ToolResult:
-    """查询可用的元器件来源、启用状态和能力，不访问上游。"""
+    """列出数据源、启用状态和能力，不探测上游。"""
     return _call(agent_api.provider_list)
 
 
-@mcp.tool(name="pdf_rag_resolve_part", output_schema=None, annotations={"readOnlyHint": True})
-def pdf_rag_resolve_part(query: str, provider: str = "", limit: int = 20) -> ToolResult:
-    """按型号或商品编号查候选和本地文件。默认仅本地，明确传 provider 才查询商城。
+@_tool("元器件搜索", online=True)
+def pdf_rag_provider_search(provider: Provider, query: PartQuery, limit: PartLimit = 30,
+                            page: ProviderPage = 1, sort: Sort = 0,
+                            stock: Annotated[bool, _arg("仅看有库存商品")] = False) -> ToolResult:
+    """联网搜索商品候选，确认商品编号后用 provider_part 查详情。"""
+    return _call(agent_api.provider_search, provider=provider, query=query, limit=limit,
+                 page=page, sort=sort, stock=stock)
 
-    resolution=exact 仅表示型号或商品号精确，另看 manual_resolution。ambiguous 时按厂商、封装、
-    编号和版本确认，files 与 file_versions 同序；只把确认的一份路径传给 find_evidence，不能默认选第一份。
-    """
+
+@_tool("元器件详情", online=True)
+def pdf_rag_provider_part(provider: Provider, product_id: ProductID,
+                          include_price: Annotated[bool, _arg("附查阶梯价和库存")] = True) -> ToolResult:
+    """联网读取指定商品参数；查附件和本地绑定用 provider_documents。"""
+    return _call(agent_api.provider_product, provider=provider, product_id=product_id, include_price=include_price)
+
+
+@_tool("元器件手册", online=True)
+def pdf_rag_provider_documents(provider: Provider, product_id: ProductID,
+                               local_only: Annotated[bool, _arg("仅查本地绑定，不联网")] = False,
+                               kind: Annotated[Literal["all", "spec", "cert"], _arg("全部/规格书/证书")] = "all") -> ToolResult:
+    """默认联网列出商城附件和本地绑定，不访问原厂、不下载。external=true 仅标明链接来源；用已索引路径查证据。"""
+    return _call(agent_api.provider_documents, provider=provider, product_id=product_id,
+                 local_only=local_only, kind=kind)
+
+
+@_tool("商城分类", online=True)
+def pdf_rag_provider_catalogs(provider: Provider, match: Annotated[str, _arg("分类关键词", maxLength=200)] = "",
+                              leaf: Annotated[bool, _arg("只列末级分类")] = False,
+                              limit: Limit = 30, cursor: Cursor = "") -> ToolResult:
+    """联网查商城分类，将 catalog_id 传给 provider_filter；本地手册分类用 list_categories。"""
+    return _call(agent_api.provider_catalogs, provider=provider, match=match, leaf=leaf, limit=limit, cursor=cursor)
+
+
+@_tool("商城筛选", online=True)
+def pdf_rag_provider_filter(provider: Provider,
+                            catalog_id: Annotated[CatalogID | None, _arg("商城分类 ID")] = None,
+                            query: Annotated[str, _arg("商品关键词", maxLength=200)] = "",
+                            limit: PartLimit = 10, page: ProviderPage = 1, sort: Sort = 0,
+                            preorder: Annotated[bool, _arg("包含预订；默认仅现货")] = False,
+                            brands: Annotated[BrandIDs | None, _arg("品牌 ID 列表")] = None,
+                            packages: Annotated[FilterValues | None, _arg("封装列表，保留名称内逗号")] = None,
+                            arrange: Annotated[str, _arg("包装方式", maxLength=200)] = "",
+                            params: Annotated[FilterValues | None, _arg("筛选表达式，如 名称=值、名称>=阈值")] = None,
+                            min_price: Annotated[Price, _arg("最低单价字符串")] = "",
+                            max_price: Annotated[Price, _arg("最高单价字符串")] = "",
+                            facets: Annotated[bool, _arg("返回可用筛选项")] = False) -> ToolResult:
+    """联网筛选商品，catalog_id 和 query 至少给一项。先用 facets=true 查筛选值。"""
+    return _call(agent_api.provider_filter, provider=provider, catalog_id=catalog_id, query=query,
+                 limit=limit, page=page, sort=sort, preorder=preorder, brands=brands, packages=packages,
+                 arrange=arrange, params=params, min_price=min_price, max_price=max_price, facets=facets)
+
+
+@_tool("元器件识别", online=True)
+def pdf_rag_resolve_part(query: PartQuery, provider: Annotated[str, _arg("留空仅本地；指定才联网")] = "",
+                         limit: PartLimit = 20) -> ToolResult:
+    """按型号或商品号找手册。exact 不代表手册唯一；看 manual_resolution，确认后用 find_evidence。"""
     return _call(agent_tasks.resolve_part, query=query, provider=provider, limit=limit)
 
 
-@mcp.tool(name="pdf_rag_find_evidence", output_schema=None, annotations={"readOnlyHint": True})
-def pdf_rag_find_evidence(query: str, model_no: str = "", category: str = "",
-                          files: list[str] | None = None, top_k: int = 3, include_context: bool = False,
-                          mode: Literal["fts", "mixed", "vector"] = "fts", rerank: bool = False,
-                          structured: bool = False) -> ToolResult:
-    """按确切型号或文件集合找可引用的证据，默认仅本地全文检索并核验原件版本。
-
-    model_no 与 category、files 取交集。MANUAL_AMBIGUOUS 时不返回证据，核对 manuals 的厂商和版本后
-    用 files=[确切路径] 重查；不要跨手册组合参数和条件。空列表仅表示零命中。
-    最多5条。source_verified 只核对文件版本和页号。include_context=true 才回读命中页和相邻页，可能触发 OCR。
-    看 snippet_match：exact 是整段文字匹配，anchor_only 只定位到行。无文字或对不齐时请核对 PDF 页图。
-    原件已变的命中不返回，检查 warnings。不会代替调用方生成答案。
-    """
+@_tool("手册证据", online=True)
+def pdf_rag_find_evidence(query: Query, model_no: Annotated[str, _arg("确切型号，与文件和类别取交集")] = "",
+                          category: Category = "", files: Files = None,
+                          top_k: Annotated[int, _arg("证据条数", minimum=1, maximum=5)] = 3,
+                          include_context: Annotated[bool, _arg("回读命中及相邻页，可能联网 OCR；看 snippet_match")] = False,
+                          mode: Mode = "fts", rerank: Annotated[bool, _arg("含 auto 在内默认不重排，仍可能用向量")] = False,
+                          structured: Structured = False, manufacturer: Manufacturer = "") -> ToolResult:
+    """默认本地全文查证据，仅核验版本和页号。MANUAL_AMBIGUOUS 时核对 manuals，指定一份 files 重查。"""
     return _call(agent_tasks.find_evidence, query=query, model_no=model_no, category=category,
                  files=files, top_k=top_k, include_context=include_context, mode=mode,
-                 rerank=rerank, structured=structured)
+                 rerank=rerank, structured=structured, manufacturer=manufacturer)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,14 @@ test('physical vector partitions are not necessarily selected by the current con
     '已选 1 / 2 · 索引就绪')
 })
 
+test('small vector partitions intentionally use exact search; missing acceleration stays visible', () => {
+  const small = { table: 'vec_small', rows: 209, indices: [], index_state: 'exact' as const }
+  assert.equal(vectorSummary([small]), '1 个分区 · 小库精确扫描')
+  assert.equal(vectorSummary([small, { ...small, rows: 4096, index_state: 'missing' }]),
+    '2 个分区 · 小库精确扫描 / 有待建索引')
+  assert.equal(vectorSummary([{ ...small, rows: 0, index_state: 'empty' }]), '1 个分区 · 空分区')
+})
+
 test('ingest results distinguish actual writes from finished extraction and embedding attempts', () => {
   const progress = { extract: { done: 5, total: 5 }, embed: { done: 4, total: 4 }, total_files: 5 }
   const partial = ingestSummary({ ...progress, phase: 'partial', done: 2, removed: 1, error_count: 3, errors: ['example'] })

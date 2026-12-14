@@ -96,31 +96,36 @@ const localUrl = (id: string) => `/api/providers/lcsc/products/${id}/documents?l
 
 function setup(t: TestContext) {
   const requests: string[] = []
+  const options: RequestInit[] = []
   const replies: unknown[] = []
-  t.mock.method(globalThis, 'fetch', async (url: string) => {
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     requests.push(url)
+    options.push(init)
     const reply = await replies.shift()
     if (reply instanceof Error) throw reply
-    return Response.json(reply)
+    return reply instanceof Response ? reply : Response.json(reply)
   })
+  const saved: string[] = []
   const messages: string[] = []
   const notify = (type: string) => (text: string) => messages.push(`${type}:${text}`)
   const scope = effectScope()
   t.after(() => scope.stop())
   const state = scope.run(() => useProviderSearch({
     success: notify('success'), warning: notify('warning'), info: notify('info'), error: notify('error'),
-  }))!
+  }, ({ filename }) => saved.push(filename)))!
   async function find() {
     replies.push(matches)
     await state.search(matches.query)
   }
-  async function select(index: number) {
+  async function select(index: number, externalUrl?: string) {
     const item = state.candidates.value[index]!
-    replies.push(product(item.provider_product_id), documents(item.provider_product_id))
+    const docs = documents(item.provider_product_id)
+    if (externalUrl !== undefined) Object.assign(docs.attachments[0]!, { url: externalUrl, external: true })
+    replies.push(product(item.provider_product_id), docs)
     await state.selectProduct(item)
     return state.selected.value!.documents.attachments[0]!
   }
-  return { ...state, requests, replies, messages, find, select }
+  return { ...state, requests, options, replies, messages, saved, find, select }
 }
 
 test('exact local lookup needs no online search and adopts the provider’s canonical ID', async (t) => {
@@ -254,6 +259,8 @@ test('changing selection invalidates old attachments and prevents a late import 
 for (const [status, expected] of [
   [{ indexed: true, ingest_started: false }, /^success:.*已索引/],
   [{ indexed: false, ingest_started: true }, /^success:.*已启动定向索引/],
+  [{ indexed: true, ingest_started: true }, /^success:.*已启动定向索引/],
+  [{ indexed: true, ingest_started: false, pending_indexing: true }, /^warning:.*待索引/],
   [{ indexed: false, ingest_started: false, pending_indexing: true }, /^warning:.*待索引/],
   [{ indexed: false, ingest_started: false }, /^info:.*尚未确认/],
 ] as const) {
@@ -413,18 +420,110 @@ test('pending bindings can retry indexing and refresh without reloading the prod
   assert.equal(s.requests.length, count)
 })
 
-test('external attachments provide a web link and cannot be sent to the import endpoint', async (t) => {
+const vendorUrl = 'https://vendor.example/spec?v=2#page=1'
+const pdf = () => new Response('%PDF-1.7', { headers: {
+  'Content-Type': 'application/pdf', 'Content-Disposition': 'attachment; filename="manual.pdf"',
+} })
+
+test('external attachments keep their link and use ID-only download and import requests', async (t) => {
   const s = setup(t)
   await s.find()
-  const url = 'https://vendor.example/spec.pdf?v=2#page=1'
-  s.replies.push(product('C1'), { ...documents('C1'), attachments: [{ url, external: true, document_id: 'spec' }] })
-  await s.selectProduct(s.candidates.value[0]!)
-  const link = s.selected.value!.documents.attachments[0]!
-  assert.equal(providerExternalUrl(link), url)
-  for (const invalid of ['javascript:void(0)', '/relative', 'https://user:pass@vendor.example/']) {
-    assert.equal(providerExternalUrl({ ...link, url: invalid }), undefined)
-  }
-  const count = s.requests.length
+  const link = await s.select(0, vendorUrl)
+  assert.equal(providerExternalUrl(link), vendorUrl)
+  await s.downloadDocument(link, '')
+  await s.importDocument(link, '  ')
+  assert.equal(s.requests.length, 3)
+  assert.match(s.messages[0]!, /ADMIN_TOKEN/)
+  assert.match(s.messages[1]!, /ADMIN_TOKEN/)
+
+  s.replies.push(pdf())
+  await s.downloadDocument(link, 'token')
+  assert.deepEqual(s.saved, ['manual.pdf'])
+  assert.deepEqual(s.requests.slice(3), ['/api/providers/lcsc/products/C1/download/manual'])
+  assert.equal(s.selected.value!.documents.attachments[0], link)
+
+  s.replies.push({ ok: true, pending_indexing: true }, local('C1'))
   await s.importDocument(link, 'token')
+  assert.deepEqual(s.requests.slice(4), ['/api/providers/lcsc/products/C1/import/manual', localUrl('C1')])
+  for (const init of s.options.slice(3, 5)) {
+    assert.equal(init.method, 'POST')
+    assert.deepEqual(init.headers, { 'X-Admin-Token': 'token' })
+    assert.equal(init.body, undefined)
+    assert.equal(init.redirect, 'error')
+  }
+  assert.equal(s.options[5]!.headers, undefined)
+  const bound = s.selected.value!.documents.attachments[0]!
+  assert.equal(providerExternalUrl(bound), vendorUrl)
+  assert.equal(bound.already_imported, true)
+  s.replies.push({ ok: true, indexed: true }, local('C1', true))
+  await s.importDocument(s.selected.value!.documents.local_documents[0]!, 'token')
+  await s.importDocument(bound, 'token')
+  assert.deepEqual(s.requests.slice(6), ['/api/providers/lcsc/products/C1/import/manual', localUrl('C1')])
+  assert.equal(s.localQuery.value?.files, '["C1-manual.pdf"]')
+})
+
+test('failed external actions leave the original HTTP link available without saving or refreshing', async (t) => {
+  const s = setup(t)
+  await s.find()
+  const url = 'http://vendor.example/manual.pdf'
+  const link = await s.select(0, url)
+  s.replies.push(new Response('not PDF', { headers: { 'Content-Type': 'application/pdf' } }),
+    Response.json({ detail: '上游拒绝' }, { status: 403 }))
+  await s.downloadDocument(link, 'token')
+  await s.importDocument(link, 'token')
+  assert.match(s.messages[0]!, /^error:下载失败.*PDF/)
+  assert.match(s.messages[1]!, /^error:导入失败.*上游拒绝/)
+  assert.equal(s.downloading.value, '')
+  assert.equal(s.importing.value, '')
+  assert.deepEqual(s.saved, [])
+  assert.equal(s.requests.length, 5)
+  assert.equal(providerExternalUrl(s.selected.value!.documents.attachments[0]!), url)
+})
+
+test('invalid external links cannot be opened, downloaded or imported even from the current list', async (t) => {
+  const s = setup(t)
+  await s.find()
+  for (const url of ['', 'javascript:void(0)', '/relative', '//vendor.example', 'ftp://vendor.example/spec',
+    'https:vendor.example', 'https:///vendor.example', 'https://user:pass@vendor.example/', 'https://vendor.example/\nspec']) {
+    const link = await s.select(0, url)
+    assert.equal(providerExternalUrl(link), undefined, url)
+    const count = s.requests.length
+    await s.downloadDocument(link, 'token')
+    await s.importDocument(link, 'token')
+    assert.equal(s.requests.length, count, url)
+  }
+})
+
+test('stale external downloads cannot affect the next selection; local-only blocks both actions', async (t) => {
+  const s = setup(t)
+  await s.find()
+  const old = await s.select(0, vendorUrl)
+  const first = Promise.withResolvers<Response>()
+  s.replies.push(first.promise)
+  const a = s.downloadDocument(old, 'token')
+  const signal = s.options.at(-1)!.signal
+  const link = await s.select(1, vendorUrl)
+  assert.equal(signal?.aborted, true)
+  const count = s.requests.length
+  await s.downloadDocument(old, 'token')
+  await s.importDocument(old, 'token')
   assert.equal(s.requests.length, count)
+  const second = Promise.withResolvers<Response>()
+  s.replies.push(second.promise)
+  const b = s.downloadDocument(link, 'token')
+  first.resolve(pdf())
+  await a
+  assert.equal(s.downloading.value, 'manual')
+  assert.deepEqual(s.saved, [])
+  assert.deepEqual(s.messages, [])
+  second.resolve(pdf())
+  await b
+  assert.deepEqual(s.saved, ['manual.pdf'])
+
+  s.replies.push(documents('C2'))
+  await s.selectProduct(s.candidates.value[1]!, true)
+  assert.equal(s.selected.value!.documents.attachments[0], link)
+  await s.downloadDocument(link, 'token')
+  await s.importDocument(link, 'token')
+  assert.deepEqual(s.requests.slice(count), ['/api/providers/lcsc/products/C2/download/manual', localUrl('C2')])
 })

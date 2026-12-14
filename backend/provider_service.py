@@ -6,6 +6,7 @@ from collections import Counter
 from dataclasses import asdict, is_dataclass
 from decimal import Decimal
 from hashlib import sha256
+from inspect import signature
 from threading import RLock
 from typing import Any
 from urllib.parse import urlsplit
@@ -75,6 +76,13 @@ def _invoke(provider_name: str, method: str, *args, require_enabled: bool = True
         if not callable(fn):
             raise library.LibraryError("数据源不支持该操作", code="PROVIDER_CAPABILITY_UNAVAILABLE",
                                        details={"provider": provider_name, "capability": method})
+        if method == "search" and "page" in kwargs:
+            # 可选分页协议不能从其他能力（如 filter）的存在推断。
+            try:
+                signature(fn).bind(*args, **kwargs)
+            except TypeError:
+                raise library.LibraryError("该来源不支持分页或排序选项",
+                                           code="PROVIDER_CAPABILITY_UNAVAILABLE") from None
         return fn(*args, **kwargs)
     except ProviderError as exc:
         details = {"provider": provider_name}
@@ -109,13 +117,40 @@ def validate_product_id(provider: str, product_id: str) -> str:
 
 
 def import_paths(provider: str, product_id: str, model: str, sha256: str) -> tuple[str, str]:
-    """Compute the preferred and collision-safe library paths; never fetch or write."""
+    """Local adapter paths; for LCSC these are legacy candidates for content reuse only."""
     return _invoke(provider, "import_paths", product_id, model, sha256, require_enabled=False)
 
 
-def search(provider: str, query: str, limit: int = 20) -> dict:
-    value = _invoke(provider, "search", query, limit=limit)
-    return _json(value)
+def search(provider: str, query: str, limit: int = 20, *, page: int = 1, sort: int = 0,
+           stock: bool = False, resolve: bool = False) -> dict:
+    if resolve:
+        try:
+            # 解析型号时保留无货候选，不能仅凭当前有货的 SKU 断言唯一。
+            return _json(_invoke(provider, "resolve", query, limit=limit, preorder=True))
+        except library.LibraryError as exc:
+            if exc.code != "PROVIDER_CAPABILITY_UNAVAILABLE":
+                raise
+    # 旧适配器仍可只实现最小的 search(query, limit=...) 接口。
+    options = {}
+    if (page, sort, stock) != (1, 0, False):
+        options = {"page": page, "sort": sort, "stock": stock}
+    return _json(_invoke(provider, "search", query, limit=limit, **options))
+
+
+def catalogs(provider: str, match: str, leaf: bool) -> list[dict]:
+    return _json(_invoke(provider, "catalogs", match=match, leaf=leaf))["catalogs"]
+
+
+def catalog_paths(provider: str, catalog_ids: set[int]) -> dict[int, tuple[str, ...]]:
+    return _invoke(provider, 'catalog_paths', catalog_ids)
+
+
+def catalog_levels(provider: str, catalog_id: int) -> tuple[str, ...]:
+    return _invoke(provider, 'catalog_levels', catalog_id)
+
+
+def filter_products(provider: str, **filters) -> dict:
+    return _json(_invoke(provider, "filter_products", **filters))
 
 
 def product(provider: str, product_id: str, *, include_price: bool = True) -> dict:
@@ -149,6 +184,9 @@ def attachments(provider: str, product_id: str) -> dict:
         # Display names and signed query strings change even when the document does not.
         stable = "\0".join((provider, product_id, str(row.get("kind") or ""),
                             url.netloc.lower(), url.path))
+        # A manufacturer's download endpoint may select the document by query alone.
+        if row.get("external") and url.query:
+            stable += "\0" + url.query
         document_id = sha256(stable.encode("utf-8")).hexdigest()
         if document_id in seen:
             continue
@@ -180,11 +218,17 @@ def documents(provider: str, product_id: str, *, local_only: bool = False) -> di
         return result
     # Most products have never been imported: no reason to open the index for those.
     index = provider_bindings.indexed_pdfs() if bound else {}
+    try:
+        pending = provider_bindings.pending_files() if index else set()
+    except (OSError, ValueError):
+        pending = None
+        result.setdefault("warnings", []).append({"code": "PENDING_UNAVAILABLE",
+                                                  "message": "入库待补清单不可读，无法确认入库完成"})
     available = set()
     for row in bound:
         path, indexed = provider_bindings.locate(row, index)
         local.append({**row, "file": path or row["file"], "exists": path is not None,
-                      "indexed": indexed})
+                      "indexed": indexed and pending is not None and path not in pending})
         if path:
             available.add(row["document_id"])
     for row in result["attachments"]:
@@ -200,8 +244,9 @@ def attachment_by_id(provider: str, product_id: str, document_id: str):
     raise library.NotFound("数据源附件已不存在", details={"document_id": document_id})
 
 
-def download_attachment(provider: str, url: str, max_bytes: int) -> bytes:
-    return _invoke(provider, "download_attachment", url, max_bytes=max_bytes)
+def download_attachment(provider: str, url: str, max_bytes: int, *, external: bool = False) -> bytes:
+    method = "download_external_attachment" if external else "download_attachment"
+    return _invoke(provider, method, url, max_bytes=max_bytes)
 
 
 def product_documents(provider: str, product_id: str) -> list[dict]:

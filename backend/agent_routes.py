@@ -6,11 +6,12 @@ from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse, Response
 
 from . import agent_api, agent_images, agent_tasks, api_models as models
+from .query_intent import RequestMode as Mode
 
 router = APIRouter(prefix="/api/v2", tags=["manuals"], responses=models.ERROR_RESPONSES)
 ExactFiles = Annotated[list[str] | None, Query(description="重复传精确路径，最多 50 个；省略不限，files= 表示空范围")]
+Manufacturer = Annotated[str, Query(description="精确匹配本地登记的原厂、别名或现厂家，与其他条件取交集")]
 Digest = Annotated[str, Query(description="传入搜索或 grep 的 index_md5，原件发生变化时返回 409 SOURCE_CHANGED")]
-Mode = Literal["mixed", "fts", "vector"]
 
 
 def _files(paths):
@@ -25,23 +26,24 @@ def _call(function, **kwargs):
 
 @router.get("/search", response_model=models.SearchResponse)
 def search(query: str, category: str = "", top_k: int = 5, file: str = "",
-           max_per_doc: int = 0, mode: Mode = "mixed", rerank: bool = True,
+           max_per_doc: int = 0, mode: Mode = "mixed", rerank: bool | None = None,
            structured: bool = False, files: ExactFiles = None,
-           detail: Literal["compact", "standard", "debug"] = "standard"):
-    """检索索引。仅本地查询用 mode=fts 和 rerank=false；证据回读可携带 snippet_ref.index_md5。"""
+           detail: Literal["compact", "standard", "debug"] = "standard", manufacturer: Manufacturer = ""):
+    """auto 按意图选择召回；省略 rerank 时仅 auto 可自行关闭。纯本地用 fts + rerank=false。"""
     return _call(agent_api.search, query=query, category=category, top_k=top_k,
                  file=file, max_per_doc=max_per_doc, mode=mode, rerank=rerank,
-                 structured=structured, files=_files(files), detail=detail)
+                 structured=structured, files=_files(files), detail=detail, manufacturer=manufacturer)
 
 
 @router.get("/grep", response_model=models.GrepResponse)
 def grep(pattern: str, category: str = "", file: str = "", max_hits: int = 20,
          context: int = 60, flex_separator: bool = True, cursor: str = "",
-         files: ExactFiles = None, match_mode: Literal["regex", "literal", "symbol"] = "regex"):
+         files: ExactFiles = None, match_mode: Literal["regex", "literal", "symbol"] = "regex",
+         manufacturer: Manufacturer = ""):
     """regex 保留正则语义；literal 原样匹配；symbol 仅将下划线与空白视作等价。"""
     return _call(agent_api.grep, pattern=pattern, category=category, file=file, files=_files(files),
                  match_mode=match_mode, max_hits=max_hits, context=context,
-                 flex_separator=flex_separator, cursor=cursor)
+                 flex_separator=flex_separator, cursor=cursor, manufacturer=manufacturer)
 
 
 @router.get("/page", response_model=models.PageResponse)
@@ -72,10 +74,10 @@ def outline(file: str, max_level: int = 2, limit: int = 60, cursor: str = ""):
 
 @router.get("/files", response_model=models.FilesResponse)
 def files(category: str = "", file: str = "", model_no: str = "", kind: str = "",
-          limit: int = 30, cursor: str = ""):
+          limit: int = 30, cursor: str = "", manufacturer: Manufacturer = ""):
     """枚举已索引手册；file 和 model_no 为不区分大小写的子串。"""
     return _call(agent_api.list_files, category=category, file=file, model_no=model_no,
-                 kind=kind, limit=limit, cursor=cursor)
+                 kind=kind, limit=limit, cursor=cursor, manufacturer=manufacturer)
 
 
 @router.get("/render", response_class=Response, responses=models.RENDER_RESPONSES)
@@ -101,11 +103,11 @@ def resolve_part(query: str, provider: str = "", limit: int = 20):
 @router.get("/evidence", response_model=models.EvidenceResponse)
 def find_evidence(query: str, model_no: str = "", category: str = "", files: ExactFiles = None,
                   top_k: int = 3, include_context: bool = False, mode: Mode = "fts",
-                  rerank: bool = False, structured: bool = False):
+                  rerank: bool = False, structured: bool = False, manufacturer: Manufacturer = ""):
     """查找已核验原件版本的证据。可选回读相邻页摘录，可能触发 OCR。"""
     return _call(agent_tasks.find_evidence, query=query, model_no=model_no, category=category,
                  files=_files(files), top_k=top_k, include_context=include_context, mode=mode,
-                 rerank=rerank, structured=structured)
+                 rerank=rerank, structured=structured, manufacturer=manufacturer)
 
 
 @router.get("/categories", response_model=models.CategoriesResponse)

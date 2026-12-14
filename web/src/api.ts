@@ -56,6 +56,7 @@ export interface IndexHealthVectorPartition {
   table: string
   rows: number
   indices: string[]
+  index_state?: 'empty' | 'exact' | 'indexed' | 'missing'
   selected?: boolean
 }
 
@@ -219,6 +220,7 @@ export interface UpstreamDiagnostics {
 
 export interface SearchResponse {
   results: SearchHit[]
+  strategy?: { intent: string; mode: string; rerank: boolean }
   warnings: ApiWarning[]
   notice: string
   structured: StructuredDiagnostics
@@ -243,11 +245,21 @@ export interface FileEntry {
   file: string
   category: string
   model_no: string
+  manufacturer?: string
+  current_manufacturer?: string
+  manufacturer_aliases?: string[]
   product?: string
   kind?: 'pdf' | 'md'
   c_id: string
   pages: number
   chunks: number
+}
+
+export function fileKeywordMatcher(keyword: string) {
+  const term = keyword.trim().toLowerCase()
+  const matches = (value?: string) => value?.toLowerCase().includes(term)
+  return (file: FileEntry) => !term || matches(file.file) || matches(file.model_no) || matches(file.c_id)
+    || matches(file.manufacturer) || matches(file.current_manufacturer) || !!file.manufacturer_aliases?.some(matches)
 }
 
 /** 逐文档提取质量体检项 */
@@ -349,8 +361,10 @@ export class ApiError extends Error {
 /** 保留 v2 的稳定错误码，同时兼容普通 HTTPException 的可读原因。 */
 async function apiError(r: Response): Promise<ApiError> {
   const detail = await r.json().catch(() => null)
-  const message = detail?.error?.message ?? detail?.detail ?? `${r.status} ${r.statusText}`
-  return new ApiError(message, r.status, detail?.error?.code)
+  const message = detail?.error?.message ?? (Array.isArray(detail?.detail)
+    ? detail.detail.map((item: { msg?: string }) => item.msg?.replace(/^Value error, /, '')).filter(Boolean).join('；')
+    : detail?.detail)
+  return new ApiError(message || `${r.status} ${r.statusText}`, r.status, detail?.error?.code)
 }
 
 export const getState = () => get<IngestState>('/state')
@@ -429,15 +443,25 @@ export function searchMessages({ notice, warnings }: Pick<SearchResponse, 'notic
   return [...new Set(messages)]
 }
 
+/** 仅本地是整个检索入口的约束，也适用于历史记录和用户再次搜索。 */
+export function searchOptions(mode: string, rerank: boolean, autoRerank: 'policy' | 'on' | 'off', localOnly: boolean) {
+  if (localOnly) return { mode: 'fts', rerank: false }
+  if (mode !== 'auto') return { mode, rerank }
+  return { mode, rerank: autoRerank === 'policy' ? undefined : autoRerank === 'on' }
+}
+
 export const searchDocs = (
-  q: string, category?: string, topK = 5, mode = 'mixed', rerank = true,
+  q: string, category?: string, topK = 5, mode = 'mixed', rerank?: boolean,
   file?: string, maxPerDoc = 0, signal?: AbortSignal, structured = false, files?: string[],
+  manufacturer?: string,
 ) => {
   const params = new URLSearchParams({
-    query: q, top_k: String(topK), mode, rerank: String(rerank), structured: String(structured),
+    query: q, top_k: String(topK), mode, structured: String(structured),
   })
+  if (mode !== 'auto' || rerank !== undefined) params.set('rerank', String(rerank ?? true))
   if (category) params.set('category', category)
   if (file) params.set('file', file)
+  if (manufacturer?.trim()) params.set('manufacturer', manufacturer.trim())
   if (maxPerDoc > 0) params.set('max_per_doc', String(maxPerDoc))
   // REST 用 files= 表示显式空范围；省略该参数会变成全库检索。
   if (files?.length === 0) params.set('files', '')
@@ -491,6 +515,50 @@ export const saveConfig = (values: Record<string, unknown>) =>
 export const resetConfig = (names?: string[]) =>
   post<{ ok: boolean; specs: Record<string, ConfigSpec> }>('/config/reset',
     names ? { names } : {})
+
+export interface ArchiveRules {
+  classification: 'lcsc' | 'preset'
+  second_level: boolean
+  by_manufacturer: boolean
+  ownership: 'original' | 'historical' | 'current'
+  default_location: string
+  locations: { id: string; root: string; path: string }[]
+  categories: { id: string; primary: string; secondary: string; catalog_ids: number[] }[]
+  manufacturers: { name: string; aliases: string[]; successor: string; acquired_on: string }[]
+  overrides: { product_id: string; model_no: string; file: string; manufacturer: string; release_date: string }[]
+}
+
+export interface ArchiveConfig { roots: string[]; rules: ArchiveRules }
+export interface ArchiveChoice { location?: string; category?: string }
+export interface ArchivePreview { file: string; warnings: string[]; reused: boolean }
+export interface ArchiveDirectories { directories: string[]; created: number }
+export const archiveId = /^[a-zA-Z0-9_-]{1,48}$/
+
+async function archiveRequest<T>(adminToken: string, method: 'GET' | 'PUT' | 'POST', body?: unknown, signal?: AbortSignal) {
+  if (!adminToken.trim()) throw new Error('归档操作需要填写 ADMIN_TOKEN')
+  const headers: Record<string, string> = { 'X-Admin-Token': adminToken }
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  const path = method === 'POST' ? '/admin/archive/directories' : '/admin/archive'
+  const response = await fetch(BASE + path, {
+    method, headers, body: JSON.stringify(body), redirect: 'error', cache: 'no-store', signal,
+  })
+  if (!response.ok) throw await apiError(response)
+  return response.json() as Promise<T>
+}
+
+export const getArchive = (adminToken: string, signal?: AbortSignal) =>
+  archiveRequest<ArchiveConfig>(adminToken, 'GET', undefined, signal)
+export const saveArchive = (adminToken: string, rules: ArchiveRules) =>
+  archiveRequest<ArchiveConfig>(adminToken, 'PUT', rules)
+export async function archiveDirectories(adminToken: string, location: string, category_ids: string[], preview: boolean,
+  catalog_ids: number[] = []) {
+  if (!archiveId.test(location) || !(category_ids.length || catalog_ids.length) || category_ids.some(id => !archiveId.test(id))
+      || catalog_ids.some(id => !Number.isSafeInteger(id) || id < 1)) {
+    throw new Error('请选择存储位置和至少一个分类')
+  }
+  return archiveRequest<ArchiveDirectories>(adminToken, 'POST', { location, category_ids, preview,
+    ...(catalog_ids.length ? { catalog_ids } : {}) })
+}
 
 // ---------- 导出 / 导入 ----------
 
@@ -571,8 +639,13 @@ export interface ProviderSummary {
   datasheet_url: string | null
   id?: number
   product_sign_id?: string
-  catalog_id?: number
-  catalog_name?: string
+  catalog_id?: number | null
+  catalog_name?: string | null
+  brand_id?: number | null
+  stock_quantity?: number | null
+  first_tier_price?: string | null
+  first_tier_minimum_quantity?: number | null
+  currency?: string | null
 }
 
 export interface ProviderAttachment {
@@ -616,27 +689,148 @@ export interface ProviderInfo {
   capabilities?: string[]
 }
 
+export type ProviderSort = 0 | 1 | 2 | 6 | 8 | 9
+export type ProviderDocumentKind = 'all' | 'spec' | 'cert'
+
+export interface ProviderCatalog {
+  catalog_id: number
+  name: string
+  path: string
+  leaf: boolean
+}
+
+export interface ProviderFacets {
+  brands: { id: number; name: string }[]
+  standards: string[]
+  arranges: string[]
+  params: { code: string; name: string; values: string[] }[]
+}
+
+export interface ProviderConditions {
+  catalog_id?: number
+  preorder?: boolean
+  brands?: number[]
+  packages?: string[]
+  arrange?: string
+  params?: string[]
+  min_price?: string
+  max_price?: string
+  facets?: boolean
+}
+
+export interface ProviderProductPage {
+  candidates: ProviderSummary[]
+  total?: number | null
+  capped?: boolean
+  has_more?: boolean
+  facets?: ProviderFacets
+  warnings?: ApiWarning[]
+}
+
 export const getProviders = () => get<{ providers: ProviderInfo[] }>('/providers')
-export const searchProvider = (provider: string, query: string, limit = 30) =>
-  get<{ query: string; candidates: ProviderSummary[] }>(
-    `/providers/${encodeURIComponent(provider)}/search?` +
-    new URLSearchParams({ query, limit: String(limit) }))
-export const getProviderProduct = (provider: string, productId: string) =>
+export function searchProvider(provider: string, query: string, limit = 30, page = 1, sort: ProviderSort = 0, stock = false) {
+  const params = new URLSearchParams({ query, limit: String(limit) })
+  // 默认查询仍可交给只接受 query、limit 的旧数据源。
+  if (page !== 1) params.set('page', String(page))
+  if (sort) params.set('sort', String(sort))
+  if (stock) params.set('stock', 'true')
+  return get<ProviderProductPage & { query: string }>(`/providers/${encodeURIComponent(provider)}/search?` + params)
+}
+
+export function getProviderCatalogs(provider: string, match = '', leaf = false, limit = 30, cursor = '', signal?: AbortSignal) {
+  const params = new URLSearchParams({ match, leaf: String(leaf), limit: String(limit) })
+  if (cursor) params.set('cursor', cursor)
+  return get<{ catalogs: ProviderCatalog[]; count: number; total: number; next_cursor: string | null; truncated: boolean }>(
+    `/providers/${encodeURIComponent(provider)}/catalogs?` + params, signal)
+}
+
+export function filterProvider(provider: string, options: ProviderConditions & {
+  query?: string; limit?: number; page?: number; sort?: ProviderSort
+}) {
+  const { catalog_id, query, limit = 10, page = 1, sort = 0, preorder = false, facets = false } = options
+  const params = new URLSearchParams({
+    limit: String(limit), page: String(page), sort: String(sort), preorder: String(preorder), facets: String(facets),
+  })
+  if (catalog_id != null) params.set('catalog_id', String(catalog_id))
+  if (query) params.set('query', query)
+  for (const key of ['arrange', 'min_price', 'max_price'] as const) {
+    if (options[key]) params.set(key, options[key])
+  }
+  // 封装名和参数表达式本身都可能含逗号，不能拼接为 CSV。
+  for (const key of ['brands', 'packages', 'params'] as const) {
+    for (const item of options[key] ?? []) params.append(key, String(item))
+  }
+  return get<ProviderProductPage>(`/providers/${encodeURIComponent(provider)}/filter?` + params)
+}
+
+export const getProviderProduct = (provider: string, productId: string, includePrice = true) =>
   get<{ detail: ProviderSummary & { attributes: Record<string, unknown> }; warnings?: ApiWarning[];
     price_stock: { provider?: string; provider_product_id?: string; stock_quantity: number | null; currency: string;
       price_tiers: { minimum_quantity: number; unit_price: string; end_number?: number }[] } | null }>(
-    `/providers/${encodeURIComponent(provider)}/products/${encodeURIComponent(productId)}`)
-export const getProviderDocuments = (provider: string, productId: string, localOnly = false) =>
-  get<ProviderDocumentsResponse>(
+    `/providers/${encodeURIComponent(provider)}/products/${encodeURIComponent(productId)}`
+    + (includePrice ? '' : '?include_price=false'))
+export function getProviderDocuments(provider: string, productId: string, localOnly = false, kind: ProviderDocumentKind = 'all') {
+  const params = new URLSearchParams()
+  if (localOnly) params.set('local_only', 'true')
+  if (kind !== 'all') params.set('kind', kind)
+  return get<ProviderDocumentsResponse>(
     `/providers/${encodeURIComponent(provider)}/products/${encodeURIComponent(productId)}/documents`
-    + (localOnly ? '?local_only=true' : ''), undefined, localOnly ? 'no-store' : undefined)
+    + (params.size ? `?${params}` : ''), undefined, localOnly ? 'no-store' : undefined)
+}
 
-/** 原厂外链仅供用户打开，不经下载接口代取。 */
+/** 仅取服务端文件名的末段；优先 RFC 5987 的 UTF-8 名，不能让响应决定保存路径或扩展名。 */
+function attachmentName(disposition: string) {
+  const encoded = /(?:^|;)\s*filename\*\s*=\s*UTF-8'[^']*'([^;]+)/i.exec(disposition)?.[1]
+  const plain = /(?:^|;)\s*filename\s*=\s*(?:"([^"]*)"|([^;]*))/i.exec(disposition)
+  let name = plain?.[1] || plain?.[2] || ''
+  if (encoded) {
+    try { name = decodeURIComponent(encoded.trim()) } catch { /* 损坏的编码回退到普通文件名 */ }
+  }
+  const base = name.normalize('NFKC').split(/[\\/]/).pop() ?? ''
+  const stem = Array.from(base.replace(/\.pdf$/i, '').replace(/[^\p{L}\p{N}\p{M} ._()+-]/gu, '_'))
+    .slice(0, 60).join('').replace(/^[ ._]+|[ ._]+$/g, '')
+  return !stem || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(stem) ? 'document.pdf' : `${stem}.pdf`
+}
+
+/** 只向本站提交附件标识，不携带上游 URL，也不跟随重定向转发令牌。 */
+async function requestProviderDocument(action: 'download' | 'import' | 'archive', provider: string, productId: string,
+  documentId: string, adminToken: string, signal?: AbortSignal, choice?: ArchiveChoice) {
+  if (!adminToken.trim()) throw new Error(`${action === 'download' ? '仅下载' : '导入'}需要填写 ADMIN_TOKEN`)
+  if ([provider, productId, documentId].some((id) => !id.trim() || id === '.' || id === '..')) throw new Error('附件标识无效')
+  const headers: Record<string, string> = { 'X-Admin-Token': adminToken }
+  if (action !== 'download' && choice) {
+    for (const [name, id] of [['X-Archive-Location', choice.location], ['X-Archive-Category', choice.category]] as const) {
+      if (!id) continue
+      if (!archiveId.test(id)) throw new Error('归档位置或分类 ID 无效')
+      headers[name] = id
+    }
+  }
+  const path = `/providers/${encodeURIComponent(provider)}/products/${encodeURIComponent(productId)}/${action}/${encodeURIComponent(documentId)}`
+  const response = await fetch(BASE + path, {
+    method: action === 'archive' ? 'GET' : 'POST', headers, redirect: 'error', cache: 'no-store', signal,
+  })
+  if (!response.ok) throw await apiError(response)
+  return response
+}
+
+export async function downloadProviderDocument(provider: string, productId: string, documentId: string,
+  adminToken: string, signal?: AbortSignal) {
+  const response = await requestProviderDocument('download', provider, productId, documentId, adminToken, signal)
+  if (response.status !== 200 || !/^application\/pdf(?:\s*;|$)/i.test(response.headers.get('Content-Type') ?? '')) {
+    throw new Error('未返回完整的 PDF 文件')
+  }
+  const blob = await response.blob()
+  if (await blob.slice(0, 5).text() !== '%PDF-') throw new Error('下载内容不是有效的 PDF')
+  return { blob, filename: attachmentName(response.headers.get('Content-Disposition') ?? '') }
+}
+
+/** 只校验可打开的原厂链接；能否取得 PDF 由后端按附件 ID 判定。 */
 export function providerExternalUrl(item: ProviderAttachment): string | undefined {
-  if (!item.external) return
+  // URL 构造器还会自动修复缺少斜杠、反斜杠等畸形地址。
+  if (!item.external || !/^https?:\/\/[^/\\\s]/i.test(item.url) || /[\\\u0000-\u001f\u007f]/.test(item.url)) return
   try {
     const url = new URL(item.url)
-    if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url.href
+    if (!url.username && !url.password) return url.href
   } catch {
     // 无效链接仅显示附件名。
   }
@@ -644,13 +838,20 @@ export function providerExternalUrl(item: ProviderAttachment): string | undefine
 export const syncProviderDocuments = (provider: string, adminToken: string) =>
   postWithHeader<{ ok: boolean; started: boolean }>(
     `/providers/${encodeURIComponent(provider)}/sync`, 'X-Admin-Token', adminToken)
-export const importProviderDocument = (provider: string, productId: string,
-  documentId: string, adminToken: string) => postWithHeader<{
+export async function previewProviderDocument(provider: string, productId: string, documentId: string,
+  adminToken: string, choice?: ArchiveChoice, signal?: AbortSignal) {
+  const response = await requestProviderDocument('archive', provider, productId, documentId, adminToken, signal, choice)
+  return response.json() as Promise<ArchivePreview>
+}
+export async function importProviderDocument(provider: string, productId: string, documentId: string,
+  adminToken: string, choice?: ArchiveChoice) {
+  const response = await requestProviderDocument('import', provider, productId, documentId, adminToken, undefined, choice)
+  return response.json() as Promise<{
     ok: boolean; provider?: string; product_id?: string; document_id?: string
     file: string; indexed: boolean; ingest_started: boolean;
-    pending_indexing?: boolean; pages?: number; bytes: number; sha256: string
-  }>(`/providers/${encodeURIComponent(provider)}/products/${encodeURIComponent(productId)}/import/${encodeURIComponent(documentId)}`,
-    'X-Admin-Token', adminToken)
+    pending_indexing?: boolean; pages?: number; bytes: number; sha256: string; warnings?: string[]
+  }>
+}
 
 export const configExportUrl = () => `${BASE}/export/config`
 

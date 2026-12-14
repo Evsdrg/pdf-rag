@@ -221,6 +221,9 @@ def _selected_documents(docs: list[dict], *, include_internal: bool,
             raise ValueError(f"包内文档来源与路径不符: {rel}")
         if not (include_external if origin == "external" else include_internal):
             continue
+        if origin == "external":
+            # 仅逻辑位置随包迁移，解析始终服从本地映射；绝不接受包给出的物理根。
+            doc_utils.external_parts(rel)
         if rel in selected:
             raise ValueError(f"包内文档路径重复: {rel}")
         selected[rel] = doc.get("md5")
@@ -349,8 +352,9 @@ def _document_sources(docs: list[dict], internal: bool, external: bool):
     if internal or external:
         selected = _selected_documents(docs, include_internal=internal, include_external=external)
         for rel, md5 in selected.items():
+            # 位置未配置或未挂载必须中止；只有挂载正常、单份原件缺失才允许跳过。
+            full = Path(doc_utils.resolve_source(rel))
             try:
-                full = Path(doc_utils.resolve_source(rel))
                 if not stat.S_ISREG(full.stat().st_mode):
                     raise ValueError(f"手册原件不是普通文件: {rel}")
             except FileNotFoundError:
@@ -658,6 +662,7 @@ def _preflight_documents(docs_dir: Path, manifest: dict, *,
     targets = set()
     index = Path(config.DB_PATH).resolve()
     settings = config.SETTINGS_FILE.resolve()
+    roots = doc_utils.external_roots()
     bindings = settings.parent / SOURCE_BINDINGS_NAME
     reserved = {settings, settings.with_suffix(".json.tmp"), bindings, bindings.with_suffix(".lock")}
     skipped = 0
@@ -676,6 +681,10 @@ def _preflight_documents(docs_dir: Path, manifest: dict, *,
         if _md5(path) != want:
             raise ValueError(f"包内文档内容与清单 md5 不符: {rel}")
         target = Path(doc_utils.resolve_source(rel))
+        if _origin(rel) == "external":
+            root_id, physical = doc_utils.external_parts(rel)
+            if target != Path(roots[root_id]) / physical:
+                raise ValueError(f"外部手册恢复路径不能经过符号链接: {rel}")
         if target in reserved or target.is_relative_to(index):
             raise FileExistsError(f"手册目标与索引或配置路径冲突: {rel}")
         if target in targets:
@@ -813,7 +822,7 @@ def _stage_index(tx: _Restore, incoming: Path, *, mounted: bool = False) -> Path
         raise ValueError("本地索引路径不是普通目录")
     _require_stable_index()
     if any(Path(p).resolve().is_relative_to(root.resolve())
-           for p in (config.SETTINGS_FILE, config.PDF_ROOT, config.EXTERNAL_ROOT)):
+           for p in (config.SETTINGS_FILE, config.PDF_ROOT, *doc_utils.external_roots().values())):
         raise ValueError("索引目录不能包含配置或手册目录")
     if mounted or root.is_mount() or (root.is_dir() and not os.access(root.parent, os.W_OK)):
         folder = tx.workspace(root, _INDEX_PRIVATE + "stage-")

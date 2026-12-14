@@ -6,7 +6,7 @@ import re
 import time
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 from urllib.parse import quote
@@ -22,8 +22,24 @@ from .base import (
     ProviderTransportError,
     safe_external_name,
 )
-from .cache import ProviderCache
+from .cache import ProviderCache, TTLCache
 from .lcsc_client import LCSCClient
+from .lcsc_filters import (
+    CATALOG_URL,
+    LIST_URL,
+    MAX_SHARDS,
+    FacetMismatch,
+    Facets,
+    ListQuery,
+    catalog_match,
+    flatten_catalogs,
+    parse_facets,
+    plan_queries,
+    text,
+    validate_filter,
+)
+from .lcsc_pages import (BATCH, FETCH_LIMIT, TOTAL_CAP, LCSCSearchResults, ListItem, ListPage,
+                         list_results, may_have_more, page_flags)
 from .models import (
     PriceTier,
     ProductAttachment,
@@ -35,7 +51,9 @@ from .models import (
 
 SEARCH_URL = "https://so.szlcsc.com/phone/p/product/search"
 DETAIL_URL = "https://item.szlcsc.com/phone/p/"
-PRICE_STOCK_URL = "https://list.szlcsc.com/phone/p/product/list"
+PRICE_STOCK_URL = LIST_URL
+_MAX_CATALOGS = 6
+_MAX_RESOLVE_PAGES = 3
 PDF_ATTACHMENTS_URL = "https://so.szlcsc.com/product/showProductPDFAndPCB"
 ITEM_PAGE_URL = "https://item.szlcsc.com/"
 ATTACHMENT_HOST = "https://atta.szlcsc.com"
@@ -53,6 +71,7 @@ class LCSCCandidate(ProductSummary):
     product_sign_id: str = ""
     catalog_id: int = 0
     catalog_name: str = ""
+    brand_id: int = 0
 
     @property
     def code(self) -> str:
@@ -67,6 +86,15 @@ class LCSCPriceTier(PriceTier):
 
 
 @dataclass(frozen=True, slots=True)
+class LCSCPriceStock(ProductPriceStock):
+    js_warehouse_stock: int | None = None
+    gd_warehouse_stock: int | None = None
+    stock_unit: str = ""
+    purchase_type: str | None = None
+    min_order_qty: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class LCSCAttachment(ProductAttachment):
     external: bool = False
 
@@ -74,11 +102,12 @@ class LCSCAttachment(ProductAttachment):
 class LCSCProductAmbiguityError(ProviderRequestError):
     code = "PROVIDER_AMBIGUOUS"
 
-    def __init__(self, query: str, candidates: tuple[LCSCCandidate, ...]):
+    def __init__(self, query: str, candidates: tuple[LCSCCandidate, ...], *, incomplete: bool = False):
         self.query = query
         self.candidates = candidates
         labels = ", ".join(f"{item.code} ({item.manufacturer_part_number})" for item in candidates)
-        super().__init__(f"LCSC query {query!r} has multiple exact matches: {labels}")
+        reason = "cannot establish uniqueness; specify a C-number" if incomplete else "has multiple exact matches"
+        super().__init__(f"LCSC query {query!r} {reason}: {labels}")
 
 
 class LCSCProductNotFoundError(ProviderRequestError):
@@ -206,7 +235,34 @@ def _parse_search_candidate(obj: Any) -> LCSCCandidate:
         product_sign_id=sign_id,
         catalog_id=catalog_id,
         catalog_name=catalog_name,
+        brand_id=_integer_field(obj, "brandId", operation, minimum=0),
     )
+
+
+def _product_rows(result: dict, operation: str) -> list[dict]:
+    rows = result.get("productList")
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ProviderResponseError(f"LCSC {operation} result.productList must be a list of objects")
+    return rows
+
+
+def _optional_count(obj: dict, key: str, operation: str) -> int | None:
+    if obj.get(key) is None:
+        return None
+    return _integer_field(obj, key, operation, minimum=0)
+
+
+def _check_identity(obj: dict, candidate: LCSCCandidate, operation: str) -> None:
+    # Never treat a C-number suffix as a product ID (C8734, for example, has id 9243).
+    for key, expected in (("id", candidate.id), ("catalogId", candidate.catalog_id),
+                          ("brandId", candidate.brand_id)):
+        if expected and obj.get(key) is not None and _integer_field(obj, key, operation) != expected:
+            raise ProviderResponseError(f"LCSC {operation} returned a different {key}")
+    for key, expected in (("model", candidate.manufacturer_part_number), ("productSignId", candidate.product_sign_id)):
+        if expected and obj.get(key) is not None:
+            value = _required_text(obj, key, operation)
+            if not (value == expected or key == "model" and value.casefold() == expected.casefold()):
+                raise ProviderResponseError(f"LCSC {operation} returned a different {key}")
 
 
 def _parse_list_product_code(obj: Any) -> str:
@@ -216,6 +272,50 @@ def _parse_list_product_code(obj: Any) -> str:
     if not _EXACT_C_NUMBER_RE.fullmatch(code):
         raise ProviderResponseError("LCSC product/list code must be a C-number")
     return code
+
+
+def _parse_list_item(row: dict, catalog_id: int) -> ListItem:
+    operation = "product/list"
+    code = _parse_list_product_code(row)
+    if _integer_field(row, "catalogId", operation, default=catalog_id) != catalog_id:
+        raise ProviderResponseError("LCSC product/list returned a different catalogId")
+    ident = _integer_field(row, "id", operation, minimum=1)
+    prices = _price_tiers(row["priceList"], operation) if row.get("priceList") is not None else ()
+    first = min(prices, key=lambda tier: tier.minimum_quantity, default=None)
+    return ListItem(
+        provider="lcsc", provider_product_id=code,
+        manufacturer_part_number=_required_text(row, "model", operation),
+        manufacturer=_string_field(row, "brandName", operation) or None,
+        description=_string_field(row, "name", operation) or None,
+        package=_string_field(row, "standard", operation) or None,
+        product_url=f"{ITEM_PAGE_URL}{ident}.html" if ident else None,
+        catalog_id=catalog_id, catalog_name=_string_field(row, "catalogName", operation) or None,
+        brand_id=_optional_count(row, "brandId", operation),
+        stock_quantity=_optional_count(row, "totalStockNumber", operation),
+        first_tier_price=first.unit_price if first else None,
+        first_tier_minimum_quantity=first.minimum_quantity if first else None,
+        currency="CNY" if first else None,
+    )
+
+
+def _price_stock(row: dict, candidate: LCSCCandidate) -> LCSCPriceStock:
+    operation = "product/list"
+    _check_identity(row, candidate, operation)
+    stock = _integer_field(row, "totalStockNumber", operation, required=True, minimum=0)
+    tiers = _price_tiers(row.get("priceList"), operation)
+    status = _string_field(row, "productStockStatus", operation)
+    purchase = "in_stock" if stock else ("preorder" if status == "no" else None)
+    # minWholeNumber is the full pack size, not the MOQ. For preorder products
+    # the actual sourcing MOQ is not known from the public mobile list.
+    split = _optional_count(row, "splitRatio", operation)
+    return LCSCPriceStock(
+        provider="lcsc", provider_product_id=candidate.code, currency="CNY",
+        stock_quantity=stock, price_tiers=tiers,
+        js_warehouse_stock=_optional_count(row, "jsWarehouseStockNumber", operation),
+        gd_warehouse_stock=_optional_count(row, "gdWarehouseStockNumber", operation),
+        stock_unit=_string_field(row, "stockUnit", operation), purchase_type=purchase,
+        min_order_qty=split if stock and split else None,
+    )
 
 
 def _atta_url(path: str, url_sign: str = "") -> str:
@@ -286,6 +386,14 @@ class LCSCProvider(Provider):
         if clock is not None:
             cache_options["clock"] = clock
         self.cache = cache if cache is not None else ProviderCache(**cache_options)
+        # Static metadata can be shared without caching a product page or its inventory.
+        self._catalogs = TTLCache[str, list[dict]](
+            self.cache.details.ttl_seconds, max_entries=1, clock=clock or time.monotonic
+        )
+        self._facets = TTLCache[int, Facets](
+            self.cache.details.ttl_seconds, max_entries=min(self.cache.details.max_entries, 32),
+            clock=clock or time.monotonic,
+        )
 
     supports_sync = True
 
@@ -294,6 +402,7 @@ class LCSCProvider(Provider):
         return _standalone_c_number(value) if value else None
 
     def import_paths(self, product_id: str, model: str, sha256: str) -> tuple[str, str]:
+        """Historical paths for finding existing copies only. archive_layout owns new destinations."""
         code = self.validate_product_id(product_id)
         if not isinstance(model, str) or not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", sha256):
             raise ProviderRequestError("Invalid import model or SHA-256")
@@ -303,6 +412,94 @@ class LCSCProvider(Provider):
         directory = f"external/LCSC/{code}"
         return f"{directory}/{filename}", f"{directory}/{collision}"
 
+    def _catalog_rows(self) -> list[dict]:
+        self._ensure_enabled()
+
+        def load() -> list[dict]:
+            return flatten_catalogs(_business_result(self._client.get_json(CATALOG_URL), "catalogs"),
+                                    include_levels=True)
+        return self._catalogs.get_or_load("all", load)
+
+    def catalog_paths(self, catalog_ids: set[int]) -> dict[int, tuple[str, ...]]:
+        paths = {}
+        for row in self._catalog_rows():
+            ident = row['catalog_id']
+            if ident in catalog_ids and paths.setdefault(ident, row['levels']) != row['levels']:
+                paths[ident] = ()  # 同一编号出现多个路径，不按返回顺序选其一。
+        return paths
+
+    def catalog_levels(self, catalog_id: int) -> tuple[str, ...]:
+        return self.catalog_paths({catalog_id}).get(catalog_id, ())
+
+    def catalogs(self, match: str = "", leaf: bool = False) -> dict[str, list[dict]]:
+        self._ensure_enabled()
+        word = catalog_match(match)
+        if type(leaf) is not bool:
+            raise ProviderRequestError("leaf must be a boolean")
+        return {"catalogs": [{k: v for k, v in row.items() if k != 'levels'} for row in self._catalog_rows()
+                             if word in row["path"].casefold()
+                             and (not leaf or (row["leaf"] and (row["count"] or 0) > 0))]}
+
+    def _catalog_facets(self, catalog_id: int) -> Facets:
+        def load() -> Facets:
+            result = self._list_result({"catalog": catalog_id, "keyword": "", "currPage": 1,
+                                        "pageSize": 1, "sort": 0, "stock": "false"})
+            return parse_facets(result)
+
+        return self._facets.get_or_load(catalog_id, load)
+
+    def _list_result(self, query: ListQuery) -> dict:
+        return _business_result(self._client.get_json(PRICE_STOCK_URL, params=query), "product/list")
+
+    def _list_page(self, query: ListQuery, facets: bool) -> ListPage:
+        result = self._list_result(query)
+        rows = _product_rows(result, "product/list")
+        items = [_parse_list_item(row, int(query["catalog"])) for row in rows]
+        return ListPage(items, _optional_count(result, "total", "product/list"),
+                        parse_facets(result) if facets else None)
+
+    def filter_products(
+        self, *, catalog_id: int | None = None, query: str = "", limit: int = 10,
+        page: int = 1, sort: int = 0, preorder: bool = False, brands: list[int] | None = None,
+        packages: list[str] | None = None, arrange: str = "", params: list[str] | None = None,
+        min_price: str = "", max_price: str = "", facets: bool = False,
+    ) -> dict[str, Any]:
+        """Discover catalog IDs if necessary, then apply every condition on product/list."""
+        self._ensure_enabled()
+        base = validate_filter(catalog_id, query, limit, page, sort, preorder, brands,
+                               packages, arrange, params, min_price, max_price, facets)
+        warnings = []
+        if catalog_id is None:
+            rows, total = self._search_rows(query, limit=BATCH, page=1, sort=sort, stock=False)
+            ids = list(dict.fromkeys(_integer_field(row, "catalogId", "search", required=True, minimum=1)
+                                     for row in rows))
+            if len(ids) > _MAX_CATALOGS or may_have_more(len(rows), total, 1, BATCH):
+                warnings.append({"code": "LCSC_CATALOGS_INCOMPLETE", "message":
+                                 f"仅从关键词搜索首页推断前 {_MAX_CATALOGS} 个分类，请指定 catalog_id 以覆盖目标分类。"})
+            ids = ids[:_MAX_CATALOGS]
+        else:
+            ids = [catalog_id]
+        queries = []
+        mismatches = []
+        options = {ident: self._catalog_facets(ident) for ident in ids} if params else {}
+        inferred_facets = tuple(options.values()) if len(ids) > 1 else ()
+        for ident in ids:
+            try:
+                queries.extend(plan_queries(base, ident, brands or [], packages or [], params or [],
+                                            options.get(ident, {}), inferred_facets=inferred_facets))
+            except FacetMismatch as exc:
+                # Keywords may span unrelated catalogs with different parameter codes.
+                mismatches.append(exc)
+            if len(queries) > MAX_SHARDS:
+                raise ProviderRequestError("Too many filter shards; narrow the conditions")
+        if mismatches:
+            if not queries:
+                raise mismatches[0]
+            warnings.append({"code": "LCSC_CATALOGS_SKIPPED", "message":
+                             f"已跳过 {len(mismatches)} 个没有对应参数或取值的推断分类。"})
+        return list_results(queries, self._list_page, page=page, limit=limit, sort=sort,
+                            facets=facets, warnings=warnings)
+
     def search(
         self,
         query: str,
@@ -311,21 +508,44 @@ class LCSCProvider(Provider):
         page: int = 1,
         sort: int = 0,
         stock: bool = False,
+        preorder: bool | None = None,
+        brands: list[int] | None = None,
+        packages: list[str] | None = None,
+        arrange: str = "",
+        params: list[str] | None = None,
+        min_price: str = "",
+        max_price: str = "",
     ) -> ProductSearchResults:
-        products = self._search_products(query, limit=limit, page=page, sort=sort, stock=stock)
+        self._ensure_enabled()
+        if type(stock) is not bool or (preorder is not None and type(preorder) is not bool) or (stock and preorder):
+            raise ProviderRequestError("Invalid or conflicting stock and preorder options")
+        if brands or packages or arrange or params or min_price or max_price:
+            result = self.filter_products(query=query, limit=limit, page=page, sort=sort,
+                                          preorder=bool(preorder), brands=brands, packages=packages,
+                                          arrange=arrange, params=params, min_price=min_price, max_price=max_price)
+            return LCSCSearchResults(query.strip(), tuple(ListItem(**row) for row in result["candidates"]),
+                                     result["total"], result["capped"], result["has_more"],
+                                     tuple(result.get("warnings", ())))
+        if preorder is not None:
+            stock = not preorder
+        if type(page) is not int or type(limit) is not int or page > 150 or (page - 1) * limit >= FETCH_LIMIT:
+            raise ProviderRequestError("Invalid or out-of-range search page; narrow the conditions")
+        rows, total = self._search_rows(query, limit=limit, page=page, sort=sort, stock=stock)
+        keep = min(limit, FETCH_LIMIT - (page - 1) * limit)
+        products = tuple(_parse_search_candidate(row) for row in rows[:keep])
+        more = len(rows) > keep or may_have_more(len(rows), total, page, limit)
+        warnings = []
+        capped, has_more = page_flags(page, page * limit, total is not None and total >= TOTAL_CAP, more, warnings)
         # An unfiltered, complete page can supply the identity of a subsequently
         # selected code. Never map an MPN to one of its (possibly many) matches.
-        if page == 1 and not sort and not stock and len(products) < limit:
+        if page == 1 and not sort and not stock and not more and not capped:
             counts = Counter(item.code for item in products)
             for item in products:
                 if counts[item.code] == 1:
                     self.cache.identities.set(item.code, item)
-        return ProductSearchResults(
-            query=query.strip(),
-            candidates=products,
-        )
+        return LCSCSearchResults(query.strip(), products, total, capped, has_more, tuple(warnings))
 
-    def _search_products(
+    def _search_rows(
         self,
         query: str,
         *,
@@ -333,7 +553,7 @@ class LCSCProvider(Provider):
         page: int,
         sort: int,
         stock: bool,
-    ) -> tuple[LCSCCandidate, ...]:
+    ) -> tuple[list[dict], int | None]:
         self._ensure_enabled()
         if not isinstance(query, str) or not query.strip():
             raise ProviderRequestError("Search query must be a non-empty string")
@@ -356,10 +576,87 @@ class LCSCProvider(Provider):
             },
         )
         result = _business_result(payload, "search")
-        raw_products = result.get("productList")
-        if not isinstance(raw_products, list):
-            raise ProviderResponseError("LCSC search result.productList must be a list")
-        return tuple(_parse_search_candidate(item) for item in raw_products)
+        rows = _product_rows(result, "search")
+        return rows, _optional_count(result, "total", "search")
+
+    def _resolution_pool(self, query: str, *, stock: bool) -> tuple[list[LCSCCandidate], bool]:
+        """Read a bounded search window; a single visible MPN is not proof of uniqueness."""
+        code = _standalone_c_number(query)
+        size = 10 if code else BATCH
+        pool = []
+        for page in range(1, _MAX_RESOLVE_PAGES + 1):
+            rows, total = self._search_rows(query, limit=size, page=page, sort=0, stock=stock)
+            pool.extend(_parse_search_candidate(row) for row in rows)
+            if total is None:
+                if len(rows) < size:
+                    return pool, False
+            elif len(pool) >= total and (total < TOTAL_CAP or len(rows) < size):
+                return pool, False
+            if not rows:
+                break
+        return pool, True
+
+    @staticmethod
+    def _exact_candidates(query: str, pool: list[LCSCCandidate]) -> tuple[LCSCCandidate, ...]:
+        code = _standalone_c_number(query)
+        if code:
+            return tuple(item for item in pool if item.code == code)
+        return tuple(item for item in pool if (item.manufacturer_part_number or "").casefold() == query.casefold())
+
+    def _order_by_stock(self, items: list[LCSCCandidate], keyword: str, preorder: bool) -> bool:
+        # Search returns placeholder zeroes even for in-stock items. Only use
+        # inventory from an exact code in product/list, leaving unknowns last.
+        stocks = {}
+        catalogs = []
+        by_code = {item.code: item for item in items}
+        for item in items:
+            cached = self.cache.price_stock.get(item.code)
+            if cached is not None and cached.stock_quantity is not None:
+                stocks[item.code] = cached.stock_quantity
+            elif item.catalog_id and item.catalog_id not in catalogs:
+                catalogs.append(item.catalog_id)
+        for catalog in catalogs[:4]:
+            try:
+                result = self._list_result({"catalog": catalog, "keyword": keyword, "currPage": 1,
+                                            "pageSize": BATCH, "sort": 8, "stock": str(not preorder).lower()})
+                rows = _product_rows(result, "product/list")
+                for row in rows:
+                    code = _parse_list_product_code(row)
+                    if code not in by_code or by_code[code].catalog_id != catalog:
+                        continue
+                    _check_identity(row, by_code[code], "product/list")
+                    qty = _optional_count(row, "totalStockNumber", "product/list")
+                    if qty is not None:
+                        stocks[code] = qty
+            except (ProviderHTTPError, ProviderResponseError, ProviderTransportError):
+                continue  # Optional ranking data must not suppress resolution candidates.
+        items.sort(key=lambda item: stocks.get(item.code, -1), reverse=True)
+        return len(stocks) == len(by_code)
+
+    def resolve(self, query: str, *, limit: int = 30, preorder: bool = False,
+                include_all: bool = False) -> dict[str, Any]:
+        self._ensure_enabled()
+        keyword = text(query, "query", allow_empty=False)
+        if type(limit) is not int or not 1 <= limit <= BATCH or type(preorder) is not bool or type(include_all) is not bool:
+            raise ProviderRequestError("Expected limit 1–30 and boolean preorder/include_all")
+        code = _standalone_c_number(keyword)
+        pool, incomplete = self._resolution_pool(code or keyword, stock=not (preorder or code))
+        exact = self._exact_candidates(keyword, pool)
+        chosen = list(exact) if code or (exact and not include_all) else pool
+        warnings = []
+        if len({item.code for item in chosen}) < len(chosen):
+            warnings.append({"code": "LCSC_DUPLICATE_CODE", "message": "上游返回重复 C 号，无法据此确认唯一商品。"})
+        if incomplete or len(chosen) > limit:
+            warnings.append({"code": "LCSC_RESOLVE_INCOMPLETE", "message": "候选未完整列出，请用 C 号确认型号。"})
+        if not code and len(chosen) > 1 and not self._order_by_stock(chosen, keyword, preorder):
+            warnings.append({"code": "LCSC_STOCK_INCOMPLETE", "message": "部分候选库存未知，已置于已知库存之后。"})
+        output = [{field.name: getattr(item, field.name) for field in fields(ProductSummary)}
+                  for item in chosen[:limit]]
+        response = {"query": code or keyword, "exact_match": bool(exact), "candidates": output,
+                    "capped": incomplete or len(chosen) > limit, "has_more": incomplete or len(chosen) > limit}
+        if warnings:
+            response["warnings"] = warnings
+        return response
 
     def get_product_detail(self, query: str) -> ProductDetail:
         self._ensure_enabled()
@@ -393,21 +690,11 @@ class LCSCProvider(Provider):
         return self.cache.price_stock.get_or_load(candidate.code, lambda: self._load_price_stock(candidate))
 
     def _load_price_stock(self, candidate: LCSCCandidate) -> ProductPriceStock:
-        payload = self._client.get_json(
-            PRICE_STOCK_URL,
-            params={
-                "catalog": candidate.catalog_id,
-                "currPage": 1,
-                "keyword": candidate.code,
-                "pageSize": 10,
-                "sort": 0,
-                "stock": "false",
-            },
-        )
-        result = _business_result(payload, "product/list")
-        raw_products = result.get("productList")
-        if not isinstance(raw_products, list):
-            raise ProviderResponseError("LCSC product/list result.productList must be a list")
+        if not candidate.catalog_id:
+            raise ProviderResponseError("LCSC price lookup requires a known catalogId")
+        result = self._list_result({"catalog": candidate.catalog_id, "currPage": 1,
+                                    "keyword": candidate.code, "pageSize": 10, "sort": 0, "stock": "false"})
+        raw_products = _product_rows(result, "product/list")
         matches = [
             item for item in raw_products
             if _parse_list_product_code(item) == candidate.code
@@ -416,18 +703,7 @@ class LCSCProvider(Provider):
             raise LCSCProductNotFoundError(f"LCSC product/list has no exact code {candidate.code}")
         if len(matches) > 1:
             raise ProviderResponseError(f"LCSC product/list returned duplicate exact code {candidate.code}")
-        product = matches[0]
-        stock_quantity = _integer_field(
-            product, "totalStockNumber", "product/list", required=True, minimum=0
-        )
-        tiers = _price_tiers(product.get("priceList"), "product/list")
-        return ProductPriceStock(
-            provider="lcsc",
-            provider_product_id=candidate.code,
-            currency="CNY",
-            stock_quantity=stock_quantity,
-            price_tiers=tiers,
-        )
+        return _price_stock(matches[0], candidate)
 
     def list_attachments(self, query: str) -> tuple[LCSCAttachment, ...]:
         self._ensure_enabled()
@@ -469,6 +745,11 @@ class LCSCProvider(Provider):
         self._ensure_enabled()
         return self._client.get_bytes(url, max_bytes=max_bytes)
 
+    def download_external_attachment(self, url: str, max_bytes: int) -> bytes:
+        from . import manufacturer
+        self._ensure_enabled()
+        return manufacturer.download(url, max_bytes)
+
     @staticmethod
     def parse_c_number(value: str | None) -> str | None:
         return parse_c_number(value)
@@ -482,22 +763,14 @@ class LCSCProvider(Provider):
         return self._lookup_product(query.strip(), by_code=False)
 
     def _lookup_product(self, normalized: str, *, by_code: bool) -> LCSCCandidate:
-        products = self._search_products(normalized, limit=10, page=1, sort=0, stock=False)
-        if by_code:
-            exact = tuple(item for item in products if item.code == normalized)
-        else:
-            folded = normalized.casefold()
-            exact = tuple(
-                item for item in products
-                if item.manufacturer_part_number is not None
-                and item.manufacturer_part_number.strip().casefold() == folded
-            )
+        products, incomplete = self._resolution_pool(normalized, stock=False)
+        exact = self._exact_candidates(normalized, products)
+        if len(exact) > 1 or incomplete:
+            raise LCSCProductAmbiguityError(normalized, exact, incomplete=incomplete and len(exact) <= 1)
         if not exact:
             raise LCSCProductNotFoundError(f"No exact LCSC product match for {normalized!r}")
-        if len(exact) > 1:
-            raise LCSCProductAmbiguityError(normalized, exact)
         match = exact[0]
-        if not by_code and len(products) < 10 and sum(item.code == match.code for item in products) == 1:
+        if not by_code and sum(item.code == match.code for item in products) == 1:
             self.cache.identities.set(match.code, match)
         return match
 
@@ -529,6 +802,7 @@ def _parse_detail(result: dict[str, Any], candidate: LCSCCandidate) -> ProductDe
     operation = "product detail"
     if _required_text(result, "code", operation).upper() != candidate.code:
         raise ProviderResponseError("LCSC product detail returned a different code")
+    _check_identity(result, candidate, operation)
     pdf_path = _string_field(result, "pdfUrl", operation)
     datasheet_url = _atta_url(pdf_path) if pdf_path else None
     try:

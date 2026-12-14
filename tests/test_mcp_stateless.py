@@ -2,7 +2,7 @@
 
 背景(2026-11-05 线上故障):服务端默认的有状态会话只存在进程内存里,
 容器一重启,客户端拿着旧的 Mcp-Session-Id 继续请求就会收到
-`-32600 Session not found`。本项目的十六个工具都不接收 Context,不使用
+`-32600 Session not found`。本项目的工具都不接收 Context,不使用
 sampling / elicitation / 进度通知 / 资源订阅,分页游标也是 HMAC 自包含的,
 所以会话不承载任何业务语义；新增的 provider 工具同样不接收 Context。
 
@@ -65,7 +65,10 @@ class StatelessHTTPTest(unittest.TestCase):
         self.assertIsNone(response.headers.get("mcp-session-id"))
         messages = _parse_sse(response.text)
         self.assertEqual(messages[0]["id"], 1)
-        self.assertEqual(messages[0]["result"]["serverInfo"]["name"], "pdf-rag")
+        result = messages[0]["result"]
+        self.assertEqual(result["serverInfo"]["name"], "pdf-rag")
+        self.assertIn("find_evidence", result["instructions"])
+        self.assertIn("联网", result["instructions"])
 
     def test_repeated_initialize_all_succeed(self):
         """多次 initialize 都应成功——有状态模式会因会话互斥/超限出现失败。"""
@@ -89,24 +92,34 @@ class StatelessHTTPTest(unittest.TestCase):
         self.assertIn("tools", messages[0]["result"])
         self.assertNotIn("error", messages[0])
 
-    def test_tools_list_shape_unchanged(self):
-        """无状态化后仍需暴露完整的只读工具及可选参数。"""
+    def test_tools_list_includes_provider_queries(self):
+        """真实 HTTP 发现也应包含新增工具，不要求先 initialize。"""
         request = {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}
         response = self.client.post("/", json=request, headers=ACCEPT)
+        self.assertEqual(response.status_code, 200, response.text)
         tools = _parse_sse(response.text)[0]["result"]["tools"]
-        self.assertEqual(len(tools), 16)
+        self.assertEqual(len(tools), 18)
         by_name = {tool["name"]: tool for tool in tools}
-        self.assertTrue({"pdf_rag_list_providers", "pdf_rag_resolve_part", "pdf_rag_find_evidence"} <= by_name.keys())
-        for name in by_name:
-            with self.subTest(tool=name):
-                self.assertIs(by_name[name]["annotations"]["readOnlyHint"], True)
-        search = by_name["pdf_rag_search"]
-        properties = search["inputSchema"]["properties"]
-        self.assertIn("files", properties)
-        self.assertNotIn("files", search["inputSchema"]["required"])
-        # structured 必须仍在 schema 里,且默认关闭
-        self.assertIn("structured", properties)
-        self.assertIs(properties["structured"].get("default"), False)
+        self.assertTrue({"pdf_rag_provider_catalogs", "pdf_rag_provider_filter"} <= by_name.keys())
+        for tool in tools:
+            self.assertIs(tool["annotations"]["readOnlyHint"], True, tool["name"])
+            self.assertNotIn("outputSchema", tool)
+
+    def test_tools_call_without_session_preserves_domain_error(self):
+        request = {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+            "name": "pdf_rag_read_page", "arguments": {"file": "guide.md", "page": 0},
+        }}
+        response = self.client.post("/", json=request, headers=ACCEPT)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIsNone(response.headers.get("mcp-session-id"))
+        result = _parse_sse(response.text)[0]["result"]
+        self.assertIs(result["isError"], True)
+        self.assertNotIn("structuredContent", result)
+        self.assertEqual([block["type"] for block in result["content"]], ["text"])
+        payload = json.loads(result["content"][0]["text"])
+        self.assertEqual(payload["schema_version"], 2)
+        self.assertEqual(payload["error"]["code"], "INVALID_ARGUMENT")
+        self.assertEqual(payload["error"]["details"], {"parameter": "page"})
 
 
 if __name__ == "__main__":

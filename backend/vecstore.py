@@ -261,6 +261,7 @@ def add_rows(table, rows: list[dict]) -> None:
 # 索引参数。nlist=16 对应本库 ~500 行/簇;37k 行实测 nlist=16 配合默认 nprobes
 # 仍保持 1.000 召回且比暴力扫描快 3.4x,盲目调大 nlist 反而丢召回。
 IVF_PARTITIONS = 16
+VECTOR_DISTANCE = "cosine"
 # 查询侧精算倍数。小于 2 会漏召回,大于 2 只增加代价不再提升召回(实测)。
 REFINE_FACTOR = 2
 # 低于该行数不建索引。Lance 的 KMeans 在 40 行上会警告 "40 < 4096" 并产出
@@ -277,15 +278,30 @@ def reset_index_cache() -> None:
     _INDEX_FLAG_CACHE.clear()
 
 
+def is_vector_index(index) -> bool:
+    """只认 vector 列上的向量索引，不能把 uid 等列的标量索引当成 IVF。"""
+    return ("vector" in getattr(index, "columns", ())
+            and str(index.index_type).upper().startswith(("IVF", "HNSW", "VECTOR")))
+
+
+def index_state(rows: int, indexed: bool) -> str:
+    """健康检查与建索引共用阈值；exact 是正常的小库策略。"""
+    if not rows:
+        return "empty"
+    if indexed:
+        return "indexed"
+    return "exact" if rows < MIN_ROWS_FOR_INDEX else "missing"
+
+
 def has_vector_index(table) -> bool:
-    """分区是否已有向量索引。没有时检索仍正确,只是退化为暴力扫描。"""
+    """分区是否已有向量索引。没有时走精确扫描。"""
     identity = library.table_identity(table)
     if identity is not None:
         cached = _INDEX_FLAG_CACHE.get(table.uri)
         if cached is not None and cached[0] == identity:
             return cached[1]
     try:
-        found = any(i.index_type != "FTS" for i in table.list_indices())
+        found = any(is_vector_index(i) for i in table.list_indices())
     except Exception:
         return False
     if identity is not None:
@@ -304,11 +320,11 @@ def ensure_vector_index(table, replace: bool = False) -> bool:
         return False
     try:
         rows = table.count_rows()
-        if rows < MIN_ROWS_FOR_INDEX:
+        if index_state(rows, indexed=False) != "missing":
             return False
         import lancedb.index as LI
         table.create_index("vector",
-                           config=LI.IvfFlat(distance_type="cosine",
+                           config=LI.IvfFlat(distance_type=VECTOR_DISTANCE,
                                              num_partitions=IVF_PARTITIONS),
                            replace=replace)
         _INDEX_FLAG_CACHE.pop(getattr(table, "uri", None), None)

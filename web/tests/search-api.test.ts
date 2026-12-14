@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { effectScope, nextTick, reactive } from 'vue'
-import { ApiError, parseExactFiles, readPage, searchDocs, searchMessages } from '../src/api.ts'
+import { ApiError, parseExactFiles, readPage, searchDocs, searchMessages, searchOptions } from '../src/api.ts'
 import { usePageReader } from '../src/composables/usePageReader.ts'
 
 test('combined degradation notice is not displayed twice with individual warnings', () => {
@@ -110,6 +110,27 @@ test('only an omitted files parameter leaves a search unrestricted', () => {
   assert.deepEqual(parseExactFiles(files[0]), [files[0]])
   assert.deepEqual(parseExactFiles(files), files)
   assert.deepEqual(parseExactFiles(JSON.stringify(files)), files)
+})
+
+test('only auto may delegate reranking; explicit overrides and actual strategy survive the round trip', async (t) => {
+  const sent: (string | null)[][] = []
+  const strategy = { intent: 'model', mode: 'fts', rerank: false }
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    const params = new URL(url, 'http://localhost').searchParams
+    sent.push([params.get('mode'), params.get('rerank')])
+    return Response.json({ results: [], strategy })
+  })
+  await searchDocs('LM358')
+  for (const choice of ['policy', 'on', 'off'] as const) {
+    const options = searchOptions('auto', choice === 'off', choice, false)
+    const response = await searchDocs('LM358', undefined, 8, options.mode, options.rerank)
+    assert.deepEqual(response.strategy, strategy)
+  }
+  assert.deepEqual(sent, [['mixed', 'true'], ['auto', null], ['auto', 'true'], ['auto', 'false']])
+  assert.deepEqual(searchOptions('vector', false, 'on', false), { mode: 'vector', rerank: false })
+  for (const mode of ['auto', 'mixed', 'vector', 'fts']) {
+    assert.deepEqual(searchOptions(mode, true, 'on', true), { mode: 'fts', rerank: false })
+  }
 })
 
 test('search defaults structured expansion off and explicitly forwards opt-in', async () => {

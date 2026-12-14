@@ -10,7 +10,7 @@
 | 仓库 + Docker Compose | 单容器部署 Web、REST 和 MCP | `docker compose up -d --build` |
 | 交付包 | 将源码、索引和可选手册一起迁移到另一台机器 | 解压后按包内布局启动 |
 
-三种方式共用 `.env` 和 `data/settings.json` 的配置语义。裸机默认监听 `127.0.0.1:8100`，Compose 已设容器内监听 `0.0.0.0:8100`。`ADMIN_TOKEN` 只保护重启、关闭及外部资料导入和同步，不能替代站点访问控制。
+三种方式共用 `.env` 和 `data/settings.json` 的配置语义。裸机默认监听 `127.0.0.1:8100`，Compose 已设容器内监听 `0.0.0.0:8100`。重启、关闭、归档规则读写、目录预建、附件路径预览、下载、导入和外部同步都要求 `X-Admin-Token` 匹配 `ADMIN_TOKEN`，未配置时禁用。这不是全站访问控制。
 
 ## 2. 仓库部署
 
@@ -37,6 +37,16 @@ docker compose ps
 ```
 
 Compose 默认把宿主 `MANUALS_HOST_DIR`（未设时为 `../manuals`）只读挂到 `/manuals`，需在 `.env` 中设置 `PDF_ROOT=/manuals`。确认手册已挂载，容器用户能写 `data/` 和 `index.lance/`。外部手册默认写 `data/external/`。恢复到只读手册根时应先在宿主备妥原件，导入时关闭「还原手册」；挂载点内的索引备份见[数据包迁移](docs/OPERATIONS.md#3-数据包迁移)。
+
+**可选：命名存储根。** 默认外部根 `default` 由 `EXTERNAL_ROOT` 指定。要另用一块盘，先在服务端挂载，再在部署环境中登记，例如：
+
+```dotenv
+EXTERNAL_ROOTS_JSON='{"nas":"/mnt/manuals-ext"}'
+```
+
+裸机填本机绝对路径；Compose 需另外给 `pdf-rag` 服务挂载可写卷（如 `/srv/manuals-ext:/mnt/manuals-ext:rw`），JSON 填**容器内**路径。普通根、默认外部根、各命名根的真实路径不得相同或互相嵌套；保留 `PDF_ROOT/external/` 和 `EXTERNAL_ROOT/@roots/`，不要创建同名目录。所有读写进程都要能按同一根名访问对应原件，变更后重启。
+
+管理员在「配置中心 → 手册归档 → 存储位置」选择 `nas`，填相对前缀 `研发/手册`，得到逻辑路径 `external/@roots/nas/研发/手册/…`。不在 Web 登记磁盘路径；根缺失不回退到 `default`。迁移时[另备份映射和归档规则](docs/OPERATIONS.md#3-数据包迁移)。
 
 更新代码时重建镜像，再 `docker compose up -d --pull never`。不要用代码同步命令覆盖 `.env`、`data/`、`index.lance/`、日志或手册目录。
 
@@ -89,11 +99,11 @@ python -c "import tarfile,zstandard as z; f=open('pdf-rag-<日期>.tar.zst','rb'
 
 ## 4. 接入 MCP
 
-系统提供 16 个 `pdf_rag_*` 工具，全部只读。默认与后端同进程、同端口挂载在 `/mcp`；也可独立以 stdio 运行，按需选择一种。
+系统提供 18 个 `pdf_rag_*` 工具，全部只读。默认与后端同进程、同端口挂载在 `/mcp`；也可独立以 stdio 运行，按需选择一种。
 
 接入后可用 `pdf_rag_status` 看本地覆盖，再用 `pdf_rag_resolve_part` 查型号，把确认的 `files` 交给 `pdf_rag_find_evidence`。这条路径默认不访问商城或模型。普通 `pdf_rag_search` 默认混合检索并重排，只查本地需同时传 `mode="fts"`、`rerank=false`。读页和补上下文可能触发 OCR。
 
-可选数据源用 `pdf_rag_list_providers` 查看能力和启用状态，不发起探测。立创默认关闭；按需设置 `LCSC_ENABLED=1` 后重启。即使在线查询关闭，仍可在 Web「元器件数据源」按完整商品号仅查本地，或给 `pdf_rag_provider_documents` 传 `local_only=true`。从「仅查本地」转到「检索关联手册」时，首次检索限定到关联文件，使用全文检索且关闭重排；可在检索页手动更改。下载入库和同步只走管理端，需配置 `ADMIN_TOKEN`。
+可选数据源用 `pdf_rag_list_providers` 查看能力和启用状态，不发起探测。立创默认关闭；按需设置 `LCSC_ENABLED=1` 后重启。即使在线查询关闭，仍可在 Web「元器件数据源」按完整商品号仅查本地，或给 `pdf_rag_provider_documents` 传 `local_only=true`。从「仅查本地」转到「检索关联手册」时，首次检索限定到关联文件，使用全文检索且关闭重排；可在检索页手动更改。归档管理、附件预览、下载、导入和同步只走 Web / REST 管理接口，不是 MCP 工具。
 
 ### 4.1 Streamable HTTP
 

@@ -53,7 +53,7 @@ class IndexHealthTest(unittest.TestCase):
 
     def test_healthy_index_reports_ok(self):
         ingest.ensure_fts_index(self.table)
-        # 健康判定要求全文与向量索引都在,这里补齐向量分区与索引以模拟真实部署。
+        # 已有的向量索引在小分区上也应识别为 indexed。
         part = self.db.create_table("vec_probe__768__", data=pa.Table.from_pylist(
             [{"uid": f"u{i}", "file": "cat/manual.pdf", "page": i, "category": "cat",
               "model_no": "QMC6309", "vector": _vector(i)} for i in range(20)]))
@@ -67,6 +67,34 @@ class IndexHealthTest(unittest.TestCase):
         self.assertEqual(health["rows"], 20)
         self.assertEqual(health["fts_index"], ["text_idx"])
         self.assertEqual(health["warnings"], [])
+
+    def test_small_exact_scan_is_healthy_and_scalar_index_does_not_count(self):
+        self.table.add(_chunks(209)[20:])
+        ingest.ensure_fts_index(self.table)
+        part = vecstore.ensure_partition(self.db, 'probe__4__', 4)
+        part.add([{**{k: row[k] for k in ('uid', 'file', 'page', 'category', 'md5')},
+                   'vector': [1., 2., 3., 4.]} for row in _chunks(209)])
+        vecstore.upsert_partition_meta(self.db, 'probe__4__', model='probe', dim=4, blocks=209, files=1)
+        with override_config(vector_models_priority='probe__4__', vector_models_exclude=''):
+            health = library.index_health(self.table)
+            self.assertEqual(health['status'], 'ok', health['warnings'])
+            self.assertEqual(health['vector_partitions'][0]['index_state'], 'exact')
+            part.create_index('uid', config=LI.BTree())
+            self.assertFalse(vecstore.has_vector_index(part))
+            with patch.object(vecstore, 'MIN_ROWS_FOR_INDEX', 209):
+                health = library.index_health(self.table)
+                self.assertEqual(health['vector_partitions'][0]['index_state'], 'missing')
+                self.assertEqual([w['code'] for w in health['warnings']], ['VECTOR_INDEX_MISSING'])
+            vecstore.ensure_partition(self.db, 'empty__4__', 4)
+            health = library.index_health(self.table)
+            self.assertEqual({p['index_state'] for p in health['vector_partitions']}, {'empty', 'exact'})
+            self.assertEqual([w['code'] for w in health['warnings']], ['VECTOR_ROW_MISMATCH'])
+
+    def test_threshold_is_inclusive(self):
+        self.assertEqual(vecstore.index_state(0, False), 'empty')
+        self.assertEqual(vecstore.index_state(4095, False), 'exact')
+        self.assertEqual(vecstore.index_state(4096, False), 'missing')
+        self.assertEqual(vecstore.index_state(4096, True), 'indexed')
 
     def test_physical_partition_without_matching_selection_is_not_healthy(self):
         ingest.ensure_fts_index(self.table)

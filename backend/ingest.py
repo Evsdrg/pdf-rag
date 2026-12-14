@@ -25,7 +25,9 @@ from . import library
 from . import model_limits, model_outputs
 from . import ocr_policy
 from . import ocr_queue
+from . import provider_bindings
 from . import vecstore
+from .doc_utils import iter_pdfs
 
 # 分块与 OCR 阈值统一由 config 提供,便于前端调整(见 config.SPECS「文档提取」组)
 C_ID_RE = re.compile(r"^C\d+")
@@ -37,42 +39,25 @@ MB = 1024 * 1024
 
 # ---------- 文件扫描 ----------
 
-def iter_pdfs(root: str, *, exclude: tuple[str, ...] = ()):
-    def scan_failed(exc):
-        # 不完整的目录遍历不能作为删除依据。
-        raise exc
-
-    excluded = tuple(os.path.realpath(path) for path in exclude)
-    for dirpath, dirnames, filenames in os.walk(root, onerror=scan_failed):
-        dirnames[:] = [d for d in dirnames if d not in config.SKIP_DIRS and
-                       not any(os.path.commonpath((os.path.realpath(os.path.join(dirpath, d)), item)) == item
-                               for item in excluded)]
-        for fn in filenames:
-            if fn.lower().endswith((".pdf",) + doc_utils.MD_SUFFIXES):
-                full = os.path.join(dirpath, fn)
-                # 归一为正斜杠:索引里的路径会被 bundle 导出、eval 断言、客户端
-                # 引用,必须与平台无关。eval_queries.json 里 43/55 条 expect 曾是
-                # Windows 反斜杠路径(早期在 Windows 上建索引),Linux 侧全部失配。
-                rel = os.path.relpath(full, root).replace(os.sep, "/")
-                yield full, rel
-
-
-def source_files() -> dict[str, str]:
-    """扫描两个明确的数据根,并为外部来源保留稳定命名空间。"""
-    doc_utils.source_roots()
+def source_files(*, internal=True, external=True, indexed=()) -> dict[str, str]:
+    """全量重建和分来源增量共用路径映射，不合并不同存储根下的同名文件。"""
     files = {}
-    for full, rel in iter_pdfs(config.PDF_ROOT):
-        if rel == "external" or rel.startswith("external/"):
-            raise ValueError(doc_utils.RESERVED_SOURCE_ERROR)
-        files[rel] = full
-    if os.path.isdir(config.EXTERNAL_ROOT):
-        for full, rel in iter_pdfs(config.EXTERNAL_ROOT):
-            files[doc_utils.EXTERNAL_FILE_PREFIX + rel] = full
+    for root, prefix in doc_utils.source_directories(internal=internal, external=external, indexed=indexed):
+        before = len(files)
+        for full, rel in iter_pdfs(root):
+            files[prefix + rel] = full
+        # 漏挂时挂载点本身可能仍是可读空目录；不能让其它根的文件掩盖整根消失。
+        if (prefix.startswith(doc_utils.NAMED_ROOT_PREFIX) and len(files) == before
+                and any(rel.replace("\\", "/").startswith(prefix) for rel in indexed)):
+            raise ValueError(f"命名存储根 {prefix} 扫描为空，请检查挂载，保留现有索引")
     return files
 
 
 def source_root(rel: str) -> str:
-    return config.EXTERNAL_ROOT if rel.replace("\\", "/").startswith(doc_utils.EXTERNAL_FILE_PREFIX) else config.PDF_ROOT
+    if rel.replace("\\", "/").startswith(doc_utils.EXTERNAL_FILE_PREFIX):
+        key, _ = doc_utils.external_parts(rel)
+        return doc_utils.external_roots()[key]
+    return os.path.realpath(config.PDF_ROOT)
 
 
 def file_md5(path: str) -> str:
@@ -651,10 +636,13 @@ def _drain_ocr(pages: list[str], pending: list, producer, tracker: _PageText) ->
     return remaining
 
 
-def extract_chunks(path: str, rel: str, category_dir: str, ocr_dir: str):
+def extract_chunks(path: str, rel: str, category_dir: str, ocr_dir: str, identity: dict | None = None):
     if doc_utils.is_markdown(path):
         return _extract_md(path, rel, category_dir)
     meta = parse_meta(rel, category_dir)
+    if identity is not None:
+        # 仅显式落盘的分类可覆盖目录推断；旧绑定通常只有型号和商品号。
+        meta.update({k: identity[k] for k in ("model_no", "c_id", "category") if k in identity})
     tracker = _PageText()
     chunks: list[tuple[str, int]] = []
     doc = fitz.open(path)
@@ -827,13 +815,15 @@ def write_state(state: dict):
 
 
 def extract_one(args):
-    rel, full, md5, root = args
+    rel, full, md5, root, *identity = args
     if root is None:
         root = source_root(rel)
     ocr_dir = tempfile.mkdtemp(prefix="pdfrag_ocr_")
     try:
         category_dir = category_from_dir(full, root)
-        meta, chunks = extract_chunks(full, rel, category_dir, ocr_dir)
+        # 存储位置名（如 lab42）也不能成为 fallback_model 的候选料号。
+        physical = os.path.relpath(full, root).replace(os.sep, "/")
+        meta, chunks = extract_chunks(full, physical, category_dir, ocr_dir, *identity)
         return rel, full, md5, meta, chunks
     finally:
         try:
@@ -1019,17 +1009,28 @@ def _plan_work(files: dict, known: dict, args, state: dict, retry: set[str]) -> 
     """完整扫描后再比较哈希。不可读文件仍在源清单里,绝不能落入删除集合。"""
     force_all = args.rebuild or args.only is not None or args.force == []
     forced = {f.replace("\\", "/") for f in (args.force or [])} | retry
+    # 父进程一次读取，不把整份关联或配置路径发给各个提取子进程。
+    bindings = provider_bindings.external_bindings(files)
     todo = []
     for rel, full in files.items():
+        identity = None
         try:
-            md5 = file_md5(full)
+            if rel in bindings:
+                if os.path.realpath(full) != doc_utils.resolve_source(rel):
+                    raise ValueError("外部手册路径与绑定不一致")
+                md5, sha256, _ = provider_bindings.document_hashes(full)
+                identity = provider_bindings.external_identity(rel, bindings[rel], md5, sha256)
+            else:
+                md5 = file_md5(full)
         except Exception as exc:
             state["errors"].append(f"{rel}: {type(exc).__name__}: {exc}")
             state["total_files"] += 1
             continue
-        if not force_all and rel not in forced and known.get(rel) == md5:
+        previous = known.get(rel)
+        if (not force_all and rel not in forced and previous and previous["md5"] == md5
+                and (identity is None or all(previous.get(k) == identity[k] for k in ("model_no", "c_id")))):
             continue
-        todo.append((rel, full, md5))
+        todo.append((rel, full, md5, identity))
     state["total_files"] += len(todo)
     return todo
 
@@ -1049,13 +1050,13 @@ def _extract_phase(to_index: list, root: str, state: dict, t0: float) -> list:
         with ProcessPoolExecutor(parse_workers, mp_context=context,
                                  initializer=ocr_queue.initialize_worker,
                                  initargs=(values, pool.channels)) as ex:
-            futures = {ex.submit(extract_one, (rel, full, md5, root or source_root(rel))): (rel, full, md5)
-                       for rel, full, md5 in to_index}
+            futures = {ex.submit(extract_one, (rel, full, md5, root or source_root(rel), *identity)): rel
+                       for rel, full, md5, *identity in to_index}
             for done, fut in enumerate(as_completed(futures), 1):
                 try:
                     rel, full, md5, meta, chunks = fut.result()
                 except Exception as exc:
-                    rel = futures[fut][0]
+                    rel = futures[fut]
                     state.setdefault("errors", []).append(f"{rel}: {type(exc).__name__}: {exc}")
                     state.update({"extract": {"done": done, "total": total},
                                   "current": rel, "elapsed": round(time.time() - t0, 1)})
@@ -1305,43 +1306,45 @@ def _sync_inventory(db, table, args, pending, state):
 
     external = state["kind"] == "external_sync"
     prefix = doc_utils.EXTERNAL_FILE_PREFIX
-    root = config.EXTERNAL_ROOT if external else config.PDF_ROOT
-    if not os.path.isdir(root):
-        raise FileNotFoundError(f"源目录不存在或不可读: {root}")
     if any(p.replace("\\", "/").startswith(prefix) for p in (args.force or [])):
         sys.exit("外部文件请使用 --only 或 python -m backend.external_ingest")
 
-    where = None if args.rebuild else ("file LIKE 'external/%'" if external else "file NOT LIKE 'external/%'")
-    pairs = library.scan_arrow(table, ["file", "md5"], where=where).to_pylist() if table is not None else []
-    known = {row["file"]: row["md5"] for row in pairs}
-    if args.rebuild:
-        files = source_files()
-        if not files:
-            raise ValueError("没有可重建的源文件,保留现有索引")
-        if any(rel.startswith(prefix) and rel not in files for rel in known.keys() | pending.files):
-            raise ValueError("有外部文档缺失,请先检查 EXTERNAL_ROOT 或显式同步外部来源")
-        return files, known, set(known), set(known) - set(files)
-
-    files = {}
-    for full, rel in iter_pdfs(root):
-        if not external and rel.startswith(prefix):
-            raise ValueError(doc_utils.RESERVED_SOURCE_ERROR)
-        files[prefix + rel if external else rel] = full
+    # 旧 Windows 索引可能保留反斜杠；普通增量也不能清掉这样的外部记录。
+    outside = r"(file LIKE 'external/%' OR file LIKE 'external\\%')"
+    where = None if args.rebuild else (outside if external else "NOT " + outside)
+    # external_sync 还要识别新增/冲突绑定，不能只因文件内容未变就跳过旧的型号。
+    columns = ["file", "md5", "model_no", "c_id"] if external else ["file", "md5"]
+    pairs = library.scan_arrow(table, columns, where=where).to_pylist() if table is not None else []
+    known = {row["file"]: row for row in pairs}
     part = vecstore.open_partition(db, vecstore.current_slug())
     existing = set(known)
     if part is not None:
         existing.update(library.scan_arrow(part, ["file"], where=where).column("file").to_pylist())
+    # 主表、向量孤行、待补清单中的外部根都须确认可用，之后才能计算删除或销账。
+    files = source_files(internal=not external, external=external or args.rebuild,
+                         indexed=existing | pending.files)
+    if args.rebuild:
+        if not files:
+            raise ValueError("没有可重建的源文件,保留现有索引")
+        if any(rel.startswith(prefix) and rel not in files
+               for rel in (name.replace("\\", "/") for name in existing | pending.files)):
+            raise ValueError("有外部文档缺失,请先检查外部存储根或显式同步外部来源")
+        return files, known, set(known), set(known) - set(files)
+
     # 中断可能早于首次主表写入:源和两张表都没有的项只销账,不虚报移除数。
-    stale = {rel for rel in pending.files if rel.startswith(prefix) == external
+    stale = {rel for rel in pending.files if rel.replace("\\", "/").startswith(prefix) == external
              and rel not in files and rel not in existing}
     if stale:
         pending.save(pending.files - stale)
     removed = existing - set(files)
     if not external:
         for rel in pending.files:
-            if not rel.startswith(prefix):
+            if not rel.replace("\\", "/").startswith(prefix):
                 continue
-            full = doc_utils.resolve_source(rel)
+            try:
+                full = doc_utils.resolve_source(rel)
+            except FileNotFoundError:
+                full = ""
             if not os.path.isfile(full) or not full.lower().endswith((".pdf",) + doc_utils.MD_SUFFIXES):
                 state["errors"].append(f"待补外部文档缺失: {rel}")
                 state["total_files"] += 1
@@ -1404,7 +1407,7 @@ def _run_only(paths: list[str]) -> None:
 
 
 def run_external_sync() -> None:
-    """只同步 EXTERNAL_ROOT 命名空间;不触碰 PDF_ROOT 文件或索引行。"""
+    """同步默认和命名外部根，不触碰 PDF_ROOT 文件或索引行。"""
     _run_documents("external_sync")
 
 

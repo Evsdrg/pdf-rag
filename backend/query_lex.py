@@ -5,7 +5,7 @@ from itertools import islice
 
 _MODEL_RE = re.compile(r"[A-Za-z0-9]+(?:[-_.+#][A-Za-z0-9]+)*(?:\([A-Za-z0-9]+\))?")
 _NOT_MODEL_RE = re.compile(
-    r"(?:v\d+(?:[._-]\d+)*|0x[0-9a-f]+|(?:i2c|i2s|qspi|spi|usart|uart|gpio|usb|can|sdio|pwm|adc|dac|tim|timer)\d*|"
+    r"(?:v\d+(?:[._-]\d+)*|0x[0-9a-f]+|cr[0-9]|(?:i2c|i2s|qspi|spi|usart|uart|gpio|usb|can|sdio|pwm|adc|dac|tim|timer)\d*|"
     r"(?:sot|sop|soic|tssop|msop|qfn|dfn|dip|lga|bga)[-]?\d+[A-Za-z]*(?:-[A-Za-z0-9]+)*)$", re.I,
 )
 # 按共同前缀分组,避免每个字符位置重复尝试十几个同首字母分支。

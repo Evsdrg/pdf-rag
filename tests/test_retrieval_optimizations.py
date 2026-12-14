@@ -410,6 +410,9 @@ class ExactFileSetFilterTest(unittest.TestCase):
         where_clauses = []
 
         class Query:
+            def distance_type(self, metric):
+                return self
+
             def where(self, clause):
                 where_clauses.append(clause)
                 return self
@@ -579,7 +582,7 @@ class SingleFlightTest(unittest.TestCase):
         table = SimpleNamespace(version=9)
         part = MagicMock()
         part.schema.field.return_value.type.list_size = 4
-        part.search.return_value.limit.return_value.to_list.return_value = []
+        part.search.return_value.distance_type.return_value.limit.return_value.to_list.return_value = []
 
         def post(url, payload):
             first = not started.is_set()

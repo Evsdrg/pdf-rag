@@ -1,6 +1,6 @@
 # MCP / Agent 返回协议
 
-MCP 提供 **16 个只读工具**，与 REST 共用手册查询、原件读取和 Provider 查询逻辑。只读指不改手册、索引或配置，不等于每次都离线。文本工具返回单份 JSON 文本（`schema_version: 2`），不在 `structuredContent` 里重复；页图另带图片块。路径和请求参数见 [HTTP API 参考](HTTP-API.md)。
+MCP 提供 **18 个只读工具**，与 REST 共用手册查询、原件读取和 Provider 查询逻辑。只读指不改手册、索引或配置，不等于每次都离线。文本工具返回单份 JSON 文本（`schema_version: 2`），不在 `structuredContent` 里重复；页图另带图片块。路径和请求参数见 [HTTP API 参考](HTTP-API.md)。
 
 ## 1. 从型号查到原文
 
@@ -11,12 +11,13 @@ MCP 提供 **16 个只读工具**，与 REST 共用手册查询、原件读取�
 按型号或商品号比对，不区分大小写。**有精确匹配就只留精确候选，再判歧义，最后按上限截取**。例如查 `ABC123` 不会把 `ABC123B` 混入精确结果；若两个商品号都对应 `ABC123`，即使 `limit=1` 也不是唯一命中。
 
 - `resolution=exact`：唯一精确的型号或商品候选；`partial`：只有一个近似候选；`not_found`：没有候选。`ambiguous` 表示多个候选、商城截断或型号冲突等，按品牌、封装、商品号核实。`candidates[].exact` 只判断查询是否精确命中型号或编号。
+- `resolve_part` 不接收 `manufacturer` 筛选。候选缺少厂家时，从关联手册回填唯一可确认的**原厂**到 `candidates[].manufacturer`，不以现厂家替代；未知或冲突时留空，不覆盖商城已有值。
 - **手册另判**：顶层与每个候选都有 `manual_resolution=not_found|unique|ambiguous` 和 `manual_count`，分别按全部匹配候选、单个候选关联的不同索引路径计，均在截断前判断。存在多条路径时提示 `MANUAL_AMBIGUOUS`，不改变型号的 `resolution`。即使版本标签相同或可能是内容副本，也不能据此认定同一厂商、同一订购行。`unique` 也不保证原件仍可读。
 - `total` 仍是筛选后的候选数。`candidates[].files` 仍为路径字符串数组（每项至多 50 份，省略数见 `files_omitted`），`file_versions` 是同序索引版本提示，`""` 表示未知。不要按顺序、版本大小或截断后的可见数量替用户选择。空列表不是全库搜索的理由。
 
 ### 再查证据
 
-`pdf_rag_find_evidence` 默认 `mode="fts"`、`rerank=false`、`include_context=false`，返回 `evidence[]`，不生成答案。`top_k` 默认 3、最多 5。`model_no` 按完整型号匹配，不区分大小写，与 `category`、`files` 取交集；型号对应超过 50 份时先缩小范围。
+`pdf_rag_find_evidence` 默认 `mode="fts"`、`rerank=false`、`include_context=false`，返回 `evidence[]`，不生成答案。`top_k` 默认 3、最多 5。`model_no` 按完整型号匹配，不区分大小写，与 `manufacturer`、`category`、`files` 取交集。
 
 指定 `model_no` 时，`manual_resolution/manual_count` 按上述交集计算，而不是按前 `top_k` 条计算。零路径不放宽；同型号还有多份手册时返回成功响应，但 `count=0`、`evidence=[]`，`warnings` 含 `MANUAL_AMBIGUOUS`。`manuals[]` 列出待选的 `file/model_no/version/c_id`，受 50 条及总字节预算限制。即使 `truncated=false`，也要按 `continuation={type:"refine_query",reason:"manual_ambiguous"}` 确认范围，不能将无证据当作参数不存在。
 
@@ -37,15 +38,29 @@ MCP 提供 **16 个只读工具**，与 REST 共用手册查询、原件读取�
 
 ### 需要在线资料时
 
-`pdf_rag_list_providers` 只读本地注册表。`enabled` 是在线开关，`capabilities` 是适配器实现的能力（`search/product/price_stock/attachments/download/import/sync`），不代表上游健康或授权。立创 `lcsc` 默认关闭。
+`pdf_rag_list_providers` 只读本地注册表。`enabled` 是在线开关，`capabilities` 是适配器实现的能力（含 `catalogs/filter`），不代表上游健康或授权。立创 `lcsc` 默认关闭。
 
-- `pdf_rag_provider_search` 按需查商品候选，不替调用方消歧；`pdf_rag_provider_part` 查明确商品的详情、价格和库存。
-- `pdf_rag_provider_documents` 默认查在线附件和本地绑定，不下载。已知确切商品号（如 `C123`）时传 `local_only=true`，即使在线开关关闭也只读 `local_documents`，`attachments` 为空。分别看 `exists` 和 `indexed`，不能拿型号代替商品号。
-- 附件导入、外部同步走 Web / REST 管理端，不是 MCP 工具。商品信息不替代手册证据。
+- 已知商品号：`pdf_rag_provider_part(provider="lcsc", product_id="C8734", include_price=false)` 取 `detail.attributes.param`，无需额外请求实时库存。需报价则保留默认值，读取 `price_stock` 的币种与阶梯量；空值或告警不等于零库存。
+- 只知道关键词：`pdf_rag_provider_search` 用 `page/limit/sort/stock` 查候选。区分同型号的商品号、品牌、封装；`resolve_part` 只有显式指定 `provider` 才会联查商城。
+- 参数选型：`pdf_rag_provider_catalogs(provider="lcsc", match="温湿度", leaf=true)` 找商城分类编号；再用 `pdf_rag_provider_filter(provider="lcsc", catalog_id=922, facets=true, limit=3)` 确认可选项，最后加 `params=["温度精度<=±0.5℃", "湿度精度<=±3%RH"]` 重查。实际编号与参数以当次分面为准。默认仅现货，`preorder=true` 含预订；`capped`、`has_more`、`facets_truncated` 与 `warnings` 分别提示总数封顶、可能有下一页、选项不完整与其他限制。
+- 比较候选：立创 `provider_search` 和 `provider_filter` 都返回 `page/limit/total/has_more/capped`。下一页依据 `has_more`，不要用本页条数推断；`total=null` 表示未知。关键词接口的零值不可信，因此不把它当成库存。条件筛选直接返回 `stock_quantity` 和首档的 `first_tier_price/first_tier_minimum_quantity/currency`，未知为 `null`；首档不是最低单价，完整阶梯价和采购条件以 `provider_part` 为准。
+- `pdf_rag_provider_documents` 默认只读商城附件列表和本地绑定，不访问原厂、不下载附件。已知确切商品号（如 `C123`）时传 `local_only=true`，即使在线开关关闭也只读 `local_documents`，`attachments` 为空。分别看 `exists` 和 `indexed`，不能拿型号代替商品号。
+- `attachments` 中的 `external=true` 只表示原厂链接，不保证能下载。管理员可在 Web / REST 按 `product_id` 和 `document_id` 预览路径、仅下载或导入。归档规则、目录预建、附件预览、下载、导入和外部同步都不是 MCP 工具。
+- Agent 根据用户需求拆解任务、选择候选并判断需要核对哪些原文。商品信息不替代手册证据。
+
+### 示例：单节锂电池供电，输出 3.8 V，要求高效和可开关
+
+1. 先明确电池电压范围和负载。若输入是 3.0–4.2 V，会跨过 3.8 V，优先查可调升降压，不只搜固定值 `3.8V`。先问 `provider_catalogs(match="DC-DC", leaf=true, provider="lcsc")`，以实际 `catalog_id` 查询 `provider_filter` 的分面。
+2. 用 `params=["功能类型=升降压型", "输出类型=可调"]` 初筛。缺少某项标注的商品会被对应条件排除，避免把“高效率”直接等同于商城标注“同步整流=是”。候选的首档价、库存和标称电流不能替代手册工作条件。
+3. 核对型号与版本，限定 `files`。中文整问在英文手册的纯全文路径上可能零命中；拆成 `EN`、`MODE`、`FB`、`Efficiency`，用 `grep` 定位 `Setting the Output Voltage`。回读原文、页图并核对 `VOUT`、`VIN`、负载、工作模式。`3.8 V` 可能只是输入电压或横轴刻度；没有对应曲线就不要承诺目标工况效率。
 
 ## 2. 检索范围、输出预算与续读
 
-`pdf_rag_list_categories` 返回 `categories/subcategories`；一级按分类名，多级按完整目录前缀（外部手册保留 `external/`）。`pdf_rag_list_files` 默认 30、最多 100 项，可筛选 `category/file/model_no/kind`；这里的 `file/model_no` 是不区分大小写的子串。`pages_basis=indexed_max_page` 表示最大已索引页号，不是原件总页数。
+`pdf_rag_list_categories` 返回 `categories/subcategories`；一级按分类名，多级用返回的完整目录前缀，如 `external/@roots/nas/研发/手册/传感器/温湿度传感器`。默认外部根用 `external/`，命名根用 `external/@roots/<根名>/`，读页或限定文件时原样传回，不拼接服务器路径。
+
+`pdf_rag_list_files` 默认 30、最多 100 项，可筛选 `category/file/model_no/kind/manufacturer`；这里的 `file/model_no` 是不区分大小写的子串。`pages_basis=indexed_max_page` 表示最大已索引页号，不是原件总页数。文件项可带 `manufacturer`（原厂）、`current_manufacturer`（现厂家）和 `manufacturer_aliases`（可查名称）；共享手册合并名称，冲突的单值留空。
+
+`list_files`、`search`、`grep`、`find_evidence` 的 `manufacturer` 对本地原厂、别名和后继厂家做全名精确匹配（NFKC 规范化，忽略首尾空白和大小写），与其他条件取交集。比如 `pdf_rag_list_files(manufacturer="德州仪器")` 可匹配登记为 TI 的手册。别名双向等价；收购 A→B 时，查 B 可找到 A 的手册，查 A 不包含 B 自有产品。未知厂家不匹配非空筛选；筛选本身不联网，也不改变检索模式或重排开关。
 
 `search`、`grep` 和 `find_evidence` 的 `files` 是最多 50 个精确逻辑路径。省略不限，`[]`（REST 单独的 `files=`）表示零命中；不接受空路径与实际路径混传。搜索和 grep 还可用 `file` 做区分大小写的字面子串过滤，`%`、`_` 不是通配符。各条件同时生效。
 
@@ -53,10 +68,14 @@ MCP 提供 **16 个只读工具**，与 REST 共用手册查询、原件读取�
 
 | 参数 | 语义 |
 |---|---|
-| `mode` | 默认 `mixed`；`fts` 走全文与型号子串，`vector` 走向量 |
-| `rerank` | 默认 `true`，独立于召回方式。只查本地需同时用 `mode="fts"` 和 `rerank=false` |
+| `mode` | 默认 `mixed`；`fts` 走全文与型号子串，`vector` 走向量；`auto` 在调用前根据问题和范围选路，不额外调用分类模型 |
+| `rerank` | 显式布尔值优先。搜索省略时三个固定模式均重排，`auto` 自行决定；`find_evidence` 省略时始终关闭。纯本地指定 `mode="fts"` 与 `rerank=false`，不要用 `auto` 当离线开关 |
 | `detail` | 默认 `standard`；`compact` 省略打分、检索轨迹和计时等诊断，保留引用、身份提示和降级信息；`debug` 另带实际开关、文件范围计数和 `debug.vector_stale_hits` |
 | `structured` | 默认 `false`。显式开启无模型实体桥只补充检索线索，不关闭原有向量或重排调用 |
+
+建议 Agent 按任务选工具，而非依次跑三种模式：精确原文用 `grep(match_mode="literal")`，引脚符号用 `grep(match_mode="symbol")`；要核验原件时用 `find_evidence`；探索性问题用 `search(mode="auto", detail="compact")`。
+
+`auto` 运行时附 `strategy={intent, mode, rerank}`。`lookup`（完整料号或符号）走本地全文，未指定时不重排；`parameter`（带型号或范围的参数题）优先全文和小池重排；不重排且没有文件范围时改用混合召回。`comparison`（多型号、多条件）和 `semantic`（其他自然语言）使用混合召回。显式 `vector` 仍只查向量。意图仅用于排序，不能替代型号或版本确认，歧义在检索前就被拦截时不伪造策略。`debug.tuning` 给出自动路径生效的预算，索引或上游故障仍看 `degraded`。
 
 先看顶层 `truncated` 和 `continuation`，不要把所有截断都当成翻页：
 
@@ -129,7 +148,7 @@ MCP 提供 **16 个只读工具**，与 REST 共用手册查询、原件读取�
 
 - `status` 为 `ok` / `degraded` / `missing` / `unknown`；`degraded` 时逐条给出 `warnings[].code`。
 - `fts_index` 与 `vector_partitions[].indices` 列出实际存在的索引；缺失会报
-  `FTS_INDEX_MISSING` / `VECTOR_MISSING` / `VECTOR_INDEX_MISSING`（后者意味着向量检索退化为暴力扫描）。
+  `FTS_INDEX_MISSING` / `VECTOR_MISSING` / `VECTOR_INDEX_MISSING`。`health.vector_partitions[].index_state` 取 `empty / exact / indexed / missing`。`exact` 是小分区（少于 4096 行）按设计进行的精确扫描，并非降级；达到阈值但缺少向量索引才报 `VECTOR_INDEX_MISSING`。
   `vector_partitions[].selected` 表示当前配置是否选中了这个物理分区。已有分区却一个也没选中时会报 `VECTOR_NO_PARTITION`，先检查模型名称（含厂商前缀）、维度、输入类型和分区优先级/排除项，不要直接重算全库。已选分区中只有部分物理表存在时会报 `VECTOR_PARTITION_UNAVAILABLE`。
   FTS 元数据读取失败返回 `FTS_INDEX_UNAVAILABLE`，不会把未知状态当成健康。
 - `fragmentation_ratio` = 活动索引体积 / 真实数据体积（含向量列）。不计重建现场和数据包迁移的暂存、备份。超过 4 倍报
@@ -158,6 +177,7 @@ MCP 提供 **16 个只读工具**，与 REST 共用手册查询、原件读取�
 | 情况 | 处理 |
 |---|---|
 | 400 `INVALID_ARGUMENT`、`PAGE_OUT_OF_RANGE`、`CATEGORY_NOT_FOUND` | 检查参数、原件页数和类别；不要用索引中的最大页号推算物理页数 |
+| 400 `MANUFACTURER_UNAVAILABLE` | 本地归档规则或商品绑定不可读，请管理员核对配置；不要忽略厂家条件改查全库 |
 | 400 `INVALID_CURSOR` / `STALE_CURSOR` | 游标不属于本请求，或数据、提取配置已变。重读首批，章节标识失效则重新取目录 |
 | 400 `INDEX_NOT_FOUND` / 404 `FILE_NOT_FOUND` | 区分缺索引与缺原件，分别检查索引和来源目录 |
 | 409 `SOURCE_CHANGED` | 原件与指定摘要不符。确认版本、补回原件或重索引后再查，不要去掉摘要拼接两版内容 |

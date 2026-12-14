@@ -3,6 +3,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .query_intent import Intent, Mode
+
 
 class _Model(BaseModel):
     model_config = ConfigDict(extra="allow")
@@ -154,8 +156,16 @@ class StructuredDiagnostics(_Model):
     status: str
 
 
+class SearchStrategy(_Model):
+    intent: Intent
+    mode: Mode
+    rerank: bool
+
+
 class SearchDebug(_Model):
-    mode: Literal["mixed", "fts", "vector"]
+    requested_mode: Literal["auto"] | None = None
+    tuning: dict[str, Any] | None = None
+    mode: Mode
     rerank: bool
     structured: bool
     file_count: int | None
@@ -182,6 +192,7 @@ class SearchResponse(_Response):
     notice: str | None = None
     counts: dict[str, int] | None = None
     cached: bool | None = None
+    strategy: SearchStrategy | None = None
     debug: SearchDebug | None = None
 
 
@@ -277,16 +288,23 @@ class IndexedFile(_Model):
     pages: int
     pages_basis: Literal["indexed_max_page"]
     chunks: int
+    manufacturer: str | None = Field(default=None, description="原厂，多厂冲突时为空")
+    current_manufacturer: str | None = Field(default=None, description="现厂家，多厂冲突时为空")
+    manufacturer_aliases: list[str] | None = Field(default=None, description="可查名称，含原标记、别名和现厂家")
 
 
 class FilesResponse(_BatchResponse):
     files: list[IndexedFile]
+    warnings: list[ApiWarning] = Field(default_factory=list)
 
 
 class CategoriesResponse(_Response):
     count: int
     categories: list[str]
     subcategories: dict[str, list[str]]
+    truncated: bool = False
+    continuation: Continuation | None = None
+    warnings: list[ApiWarning] = Field(default_factory=list)
 
 
 class HealthPartition(_Model):
@@ -294,6 +312,7 @@ class HealthPartition(_Model):
     rows: int
     indices: list[str]
     selected: bool
+    index_state: Literal["empty", "exact", "indexed", "missing"]
 
 
 class IndexHealth(_Model):
@@ -314,6 +333,7 @@ class OcrStatus(_Model):
 
 
 class StatusResponse(_Response):
+    truncated: bool = False
     indexed: bool
     files: int
     chunks: int
@@ -346,7 +366,24 @@ class ProvidersResponse(_Response):
     providers: list[ProviderInfo]
 
 
+class Catalog(_Model):
+    count: int | None = None
+    catalog_id: int
+    name: str
+    path: str
+    leaf: bool
+
+
+class CatalogResponse(_BatchResponse):
+    catalogs: list[Catalog]
+
+
 class ProductSummary(_Model):
+    id: int | None = None
+    product_sign_id: str | None = None
+    catalog_id: int | None = None
+    catalog_name: str | None = None
+    brand_id: int | None = None
     provider: str
     provider_product_id: str
     manufacturer_part_number: str | None = None
@@ -359,7 +396,39 @@ class ProductSummary(_Model):
 
 class ProductSearchResponse(_Response):
     query: str
+    page: int
+    limit: int
+    total: int | None = None
+    capped: bool | None = None
+    has_more: bool | None = None
+    warnings: list[ApiWarning] = Field(default_factory=list)
     candidates: list[ProductSummary]
+
+
+class FilterCandidate(ProductSummary):
+    stock_quantity: int | None = None
+    first_tier_price: str | None = None
+    first_tier_minimum_quantity: int | None = None
+    currency: str | None = None
+
+
+class FilterFacets(_Model):
+    brands: list[dict[str, Any]]
+    standards: list[str]
+    arranges: list[str]
+    params: list[dict[str, Any]]
+
+
+class FilterResponse(_Response):
+    candidates: list[FilterCandidate]
+    total: int | None
+    capped: bool
+    has_more: bool
+    page: int
+    limit: int
+    facets: FilterFacets | None = None
+    facets_truncated: bool = False
+    warnings: list[ApiWarning] = Field(default_factory=list)
 
 
 class ProductDetail(ProductSummary):
@@ -367,11 +436,17 @@ class ProductDetail(ProductSummary):
 
 
 class PriceTier(_Model):
+    end_number: int | None = None
     minimum_quantity: int
     unit_price: str  # provider_service 的 Decimal 在 JSON 中为字符串。
 
 
 class PriceStock(_Model):
+    js_warehouse_stock: int | None = None
+    gd_warehouse_stock: int | None = None
+    stock_unit: str | None = None
+    purchase_type: str | None = None
+    min_order_qty: int | None = None
     provider: str
     provider_product_id: str
     currency: str
@@ -386,6 +461,7 @@ class ProductResponse(_Response):
 
 
 class Attachment(_Model):
+    external: bool | None = None
     document_id: str
     provider_index: int
     url: str
@@ -409,6 +485,12 @@ class LocalDocument(_Model):
     size: int
     exists: bool
     indexed: bool
+    manufacturer: str = ""
+    catalog_id: int = 0
+    catalog_name: str = ""
+    archive_category: str = ""
+    original_manufacturer: str = ""
+    release_date: str = ""
 
 
 class DocumentsResponse(_Response):
@@ -483,6 +565,7 @@ class EvidenceItem(_Model):
 
 
 class EvidenceResponse(_Response):
+    strategy: SearchStrategy | None = None
     query: str
     evidence: list[EvidenceItem]
     manual_resolution: ManualResolution | None = Field(default=None,

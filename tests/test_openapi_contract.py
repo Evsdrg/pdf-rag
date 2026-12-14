@@ -38,6 +38,8 @@ MODELS = {
     "/api/v2/categories": api_models.CategoriesResponse,
     "/api/v2/status": api_models.StatusResponse,
     PROVIDERS: api_models.ProvidersResponse,
+    PROVIDERS + "/{provider}/catalogs": api_models.CatalogResponse,
+    PROVIDERS + "/{provider}/filter": api_models.FilterResponse,
     PRODUCT_SEARCH: api_models.ProductSearchResponse,
     PRODUCT: api_models.ProductResponse,
     DOCUMENTS: api_models.DocumentsResponse,
@@ -108,6 +110,21 @@ class OpenAPIContractTest(unittest.TestCase):
             self.assertIn("continuation", schemas[name]["properties"])
             self.assertNotIn("continuation", schemas[name]["required"])
         self.assertIn("422", self.spec["paths"]["/api/v2/page"]["get"]["responses"])
+
+    def test_manufacturer_filter_and_optional_document_metadata(self):
+        for path in ("files", "search", "grep", "evidence"):
+            params = self.spec["paths"]["/api/v2/" + path]["get"]["parameters"]
+            manufacturer, = [p for p in params if p["name"] == "manufacturer"]
+            self.assertFalse(manufacturer["required"])
+            self.assertEqual(manufacturer["schema"]["default"], "")
+        schemas = self.spec["components"]["schemas"]
+        for field in ("manufacturer", "current_manufacturer", "manufacturer_aliases"):
+            self.assertIn(field, schemas["IndexedFile"]["properties"])
+            self.assertNotIn(field, schemas["IndexedFile"]["required"])
+        for field in ("manufacturer", "catalog_id", "catalog_name", "archive_category",
+                      "original_manufacturer", "release_date"):
+            self.assertNotIn(field, schemas["LocalDocument"]["required"])
+            self.assertEqual(schemas["LocalDocument"]["properties"][field]["default"], 0 if field == "catalog_id" else "")
 
     def test_render_is_binary_with_json_metadata(self):
         success = self.spec["paths"][RENDER]["get"]["responses"]["200"]

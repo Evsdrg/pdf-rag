@@ -38,6 +38,24 @@ def _local_matches(local, query, provider, warnings):
                 yield source, code, binding["model_no"], binding["file"]
 
 
+def _local_manufacturers(table, candidates, documents, warnings):
+    # 只补全将展示的候选，但必须在手册数/字节截断前核对关联的全部原厂。
+    paths = {path for item in candidates if not item["manufacturer"] for path in item["files"]}
+    if not paths or table is None:
+        return
+    rows = scope.with_manufacturers(table, [documents[path] for path in paths if path in documents],
+                                    warnings=warnings)
+    # 没有厂家字段表示未知；有别名但原厂为空表示共享文件存在冲突，不能忽略。
+    by_file = {row["file"]: row.get("manufacturer") or "" for row in rows
+               if row.get("manufacturer") or row.get("manufacturer_aliases")}
+    for item in candidates:
+        if item["manufacturer"]:
+            continue
+        names = {by_file[path] for path in item["files"] if path in by_file}
+        if len(names) == 1:
+            item["manufacturer"] = names.pop() or None
+
+
 def resolve_part(query: str, provider: str = "", limit: int = 20) -> dict:
     agent_api.check_int(limit, "limit", 1, 30)
     query = query.strip()
@@ -50,13 +68,15 @@ def resolve_part(query: str, provider: str = "", limit: int = 20) -> dict:
     warnings = []
     # 商城只在明确指定 provider 时访问。C 编号是立创命名空间，不能跟其他来源串号。
     if provider:
-        remote = agent_api.provider_search(provider, query, limit=30)
+        remote = provider_service.search(provider, query, limit=30, resolve=True)
+        warnings.extend(remote.get("warnings", ()))
         for row in remote["candidates"]:
             code = row["provider_product_id"]
             model = row.get("manufacturer_part_number") or ""
             candidates[(provider, code.casefold())] = _candidate(
                 model, code, provider, row.get("manufacturer"), row.get("package"))
-        if len(remote["candidates"]) >= 30:
+        if not remote.get("warnings") and (remote.get("has_more") or remote.get("capped")
+                                            or len(remote["candidates"]) >= 30):
             warnings.append({"code": "PROVIDER_LIMIT", "message": "商城仅返回首批候选，不能据此断定唯一型号"})
 
     conflicts = set()
@@ -85,11 +105,12 @@ def resolve_part(query: str, provider: str = "", limit: int = 20) -> dict:
         resolution = "ambiguous"
     else:
         resolution = "exact" if matches else "partial"
-    versions = {r["file"]: r.get("version") or "" for r in local}
-    return _part_response(query, resolution, ordered, warnings, limit, bool(matches), versions)
+    documents = {r["file"]: r for r in local}
+    _local_manufacturers(table, ordered[:limit], documents, warnings)
+    return _part_response(query, resolution, ordered, warnings, limit, bool(matches), documents)
 
 
-def _part_response(query, resolution, ordered, warnings, limit, exact, versions):
+def _part_response(query, resolution, ordered, warnings, limit, exact, documents):
     # 手册歧义独立于商品身份，必须按全部候选计算，不能由 limit、字节预算或 files[0] 决定。
     count = len({path for item in ordered for path in item["files"]})
     if count > 1:
@@ -113,7 +134,7 @@ def _part_response(query, resolution, ordered, warnings, limit, exact, versions)
         paths.append(files)
     for item, files in zip(result["candidates"], paths):
         for path in files[:50]:
-            version = versions.get(path, "")
+            version = documents.get(path, {}).get("version") or ""
             size = json_size(path) + json_size(version) + 4
             if used + size > MAX_RESPONSE_BYTES:
                 break
@@ -127,23 +148,19 @@ def _part_response(query, resolution, ordered, warnings, limit, exact, versions)
     return result
 
 
-def _evidence_scope(model_no, category, files):
+def _evidence_scope(model_no, category, files, manufacturer):
     paths = scope.validate_files(files)
-    if paths == [] or (not model_no and paths is not None and len(paths) == 1):
+    if paths == [] or (not manufacturer and not model_no and paths is not None and len(paths) == 1):
         return paths, {}
-    model = model_no.casefold()
+    rows = scope.indexed_rows(agent_api.require_table(), category, "", paths, manufacturer, model_no)
+    if model_no or manufacturer:
+        paths = scope.IndexedPaths(rows)
     groups = {}
-    for row in library.files_index(agent_api.require_table()):
+    for row in rows:
         key = (row.get("model_no") or "").casefold()
-        if not key or (model and key != model) or (paths is not None and row["file"] not in paths):
-            continue
-        if library.category_matches(row.get("category"), row["file"], category):
+        if key:
             groups.setdefault(key, {})[row["file"]] = row
-    if model:
-        paths = list(groups.get(model, {}))
-        if len(paths) > 50:
-            raise library.LibraryError("该型号对应超过 50 份文档，请用 category 或 files 缩小范围")
-    return paths, {key: rows for key, rows in groups.items() if len(rows) > 1}
+    return paths, {key: group for key, group in groups.items() if len(group) > 1}
 
 
 def _manual_choices(query, conflicts, models, search=None):
@@ -158,6 +175,8 @@ def _manual_choices(query, conflicts, models, search=None):
                                 omitted_results=0, truncated=False,
                                 continuation={"type": "refine_query", "reason": "manual_ambiguous"},
                                 manuals=[], **_manual_status(count))
+    if "strategy" in search:
+        result["strategy"] = search["strategy"]
     used = json_size(result)
     if used > MAX_RESPONSE_BYTES:
         raise library.LibraryError("手册候选信息过大，请缩小范围", code="RESPONSE_TOO_LARGE")
@@ -197,15 +216,15 @@ def _context(reader, page, snippet, query):
 
 def find_evidence(query: str, model_no: str = "", category: str = "", files: list[str] | None = None,
                   top_k: int = 3, include_context: bool = False, mode: str = "fts",
-                  rerank: bool = False, structured: bool = False) -> dict:
+                  rerank: bool = False, structured: bool = False, manufacturer: str = "") -> dict:
     agent_api.check_int(top_k, "top_k", 1, 5)
     if not query.strip() or len(query) > 200:
         raise library.LibraryError("query 需包含 1–200 个字符")
     model_no = model_no.strip()
-    paths, conflicts = _evidence_scope(model_no, category, files)
+    paths, conflicts = _evidence_scope(model_no, category, files, manufacturer.strip())
     if conflicts:
-        # 自由文本中的型号只用来提示歧义，不作为隐式筛选条件，更不从词序推定修订版。
-        models = conflicts if paths is not None else {t.casefold() for t in query_lex.model_tokens(query)}
+        # 厂家可能对应大量不同型号，不能把所有内部路径当作用户显式指定的手册。
+        models = conflicts if model_no or files is not None else {t.casefold() for t in query_lex.model_tokens(query)}
         choices = _manual_choices(query, conflicts, models)
         if choices:
             return choices
@@ -256,6 +275,8 @@ def find_evidence(query: str, model_no: str = "", category: str = "", files: lis
         evidence.append(item)
     payload = agent_api.response(query=query, evidence=evidence, count=len(evidence), warnings=warnings,
                                  identity=search["identity"], degraded=search["degraded"])
+    if "strategy" in search:
+        payload["strategy"] = search["strategy"]
     if model_no:
         payload.update(_manual_status(len(paths)))
     while evidence and json_size(payload) > MAX_RESPONSE_BYTES - 256:

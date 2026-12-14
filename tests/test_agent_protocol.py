@@ -92,7 +92,7 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(enabled["structured"], {"enabled": True, "status": "empty"})
         self.assertEqual(enabled["timings_ms"], {"total": 0.1})
         self.assertEqual(enabled["upstream"]["embedding_cache_misses"], 0)
-        self.assertEqual(len(tools), 16)
+        self.assertEqual(len(tools), 18)
         self.assertEqual(len(mcp_result.content), 1)
         self.assertIsNone(mcp_result.structured_content)
         self.assertEqual(json.loads(mcp_result.content[0].text), enabled)
@@ -261,6 +261,28 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(data["unindexed_examples"], ["unindexed.PDF"])
         self.assertEqual(data["last_ingest_status"], "unknown")
         self.assertEqual(data["source_status"], "ok")
+
+    def test_long_status_and_category_tree_omit_details_without_losing_warnings(self):
+        from backend import api_models
+        oversized = '长' * 12000
+        health = {'status': 'degraded', 'vector_partitions': [{'table': oversized}],
+                  'warnings': [{'code': 'VECTOR_ROW_MISMATCH', 'message': '行数不符'}]}
+        with patch('backend.agent_api.library.get_table', return_value=object()), \
+                patch('backend.agent_api.library.files_index', return_value=[]), \
+                patch('backend.agent_api.library.index_health', return_value=health), \
+                patch('backend.agent_api.library.categories', return_value=['MCU']), \
+                patch('backend.agent_api.library.category_tree', return_value={'MCU': [oversized]}), \
+                patch.object(config, 'DB_PATH', str(self.root / 'index.lance')):
+            status = api_models.StatusResponse.model_validate(agent_api.status(), strict=True)
+            categories = api_models.CategoriesResponse.model_validate(agent_api.list_categories(), strict=True)
+        self.assertTrue(status.truncated)
+        self.assertIsNone(status.health.vector_partitions)
+        self.assertEqual(status.health.warnings[0].code, 'VECTOR_ROW_MISMATCH')
+        self.assertIn('STATUS_TRUNCATED', [warning.code for warning in status.warnings])
+        self.assertTrue(categories.truncated)
+        self.assertEqual(categories.categories, ['MCU'])
+        self.assertEqual(categories.subcategories, {})
+        self.assertEqual(categories.warnings[0].code, 'SUBCATEGORIES_OMITTED')
 
     def test_source_scan_failure_keeps_index_status(self):
         files = [{"file": "guide.md", "kind": "md", "chunks": 2, "category": "docs"}]

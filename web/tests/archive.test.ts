@@ -1,0 +1,316 @@
+import assert from 'node:assert/strict'
+import { test, type TestContext } from 'node:test'
+import { effectScope } from 'vue'
+import {
+  archiveDirectories, archiveId, downloadProviderDocument, fileKeywordMatcher, getArchive, importProviderDocument,
+  previewProviderDocument, searchDocs, type ArchiveConfig, type FileEntry,
+} from '../src/api.ts'
+import { archiveForm, archiveRules, checkArchiveConfig, newArchiveId } from '../src/archive.ts'
+import { useArchiveSettings } from '../src/composables/useArchiveSettings.ts'
+import { useProviderArchive, useProviderSearch } from '../src/composables/useProviderSearch.ts'
+
+const config: ArchiveConfig = {
+  roots: ['default', 'team'],
+  rules: {
+    classification: 'preset', second_level: true, by_manufacturer: false, ownership: 'historical', default_location: 'lab',
+    locations: [{ id: 'default', root: 'default', path: '' }, { id: 'lab', root: 'team', path: '研发/资料' }],
+    categories: [{ id: 'analog-1', primary: '模拟', secondary: '运放', catalog_ids: [12, 34] },
+      { id: 'other', primary: '其他', secondary: '', catalog_ids: [] }],
+    manufacturers: [{ name: '原厂', aliases: ['旧厂', 'Old, Inc.'], successor: '新厂', acquired_on: '2024-02-29' }],
+    overrides: [{ product_id: '', model_no: 'A123', file: '', manufacturer: '', release_date: '2021-01-01' }],
+  },
+}
+const preview = { file: '模拟/运放/A123.pdf', warnings: ['首发日期未知'], reused: true }
+const token = 'test-only'
+const auth = { 'X-Admin-Token': token }
+
+function setup(t: TestContext) {
+  const requests: { url: string; init: RequestInit }[] = []
+  const replies: unknown[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    requests.push({ url, init })
+    const data = await replies.shift()
+    if (data instanceof Error) throw data
+    return data instanceof Response ? data : Response.json(data)
+  })
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  return { scope, requests, replies }
+}
+
+test('archive draft preserves independent switches, comma aliases, and a date-only override without mutating the loaded rules', () => {
+  const draft = archiveForm(config.rules)
+  assert.deepEqual(archiveRules(draft, config.roots), config.rules)
+  draft.categories[0]!.catalog_ids = '34， 45  45'
+  draft.manufacturers[0]!.aliases.push(' 别名 ')
+  draft.overrides[0]!.field = 'file'
+  draft.overrides[0]!.value = '模拟/手册.pdf'
+  draft.locations[1]!.path = '手册'
+  const rules = archiveRules(draft, config.roots)
+  assert.deepEqual(rules.categories[0]!.catalog_ids, [34, 45])
+  assert.deepEqual(rules.manufacturers[0]!.aliases, ['旧厂', 'Old, Inc.', '别名'])
+  assert.deepEqual(rules.overrides, [{ file: '模拟/手册.pdf', product_id: '', model_no: '', manufacturer: '', release_date: '2021-01-01' }])
+  assert.equal(config.rules.locations[1]!.path, '研发/资料')
+  assert.equal(config.rules.manufacturers[0]!.aliases.length, 2)
+  for (const id of [newArchiveId('loc'), newArchiveId('cat')]) assert.match(id, archiveId)
+})
+
+test('invalid locations, category IDs, nested names, dates and empty corrections cannot be submitted', () => {
+  for (const path of ['/abs/path', '../folder', 'a/./b', 'C:\\manual', 'a//b']) {
+    const draft = archiveForm(config.rules)
+    draft.locations[1]!.path = path
+    assert.throws(() => archiveRules(draft, config.roots), /相对路径/)
+  }
+  const draft = archiveForm(config.rules)
+  draft.overrides[0]!.release_date = ''
+  assert.throws(() => archiveRules(draft, config.roots), /原厂或首发日期/)
+  draft.overrides[0]!.release_date = '2023-02-29'
+  assert.throws(() => archiveRules(draft, config.roots), /首发日期/)
+  draft.manufacturers[0]!.acquired_on = '2021-3-1'
+  assert.throws(() => archiveRules(draft, config.roots), /收购日期/)
+  draft.categories[0]!.secondary = 'a/b'
+  assert.throws(() => archiveRules(draft, config.roots), /二级分类/)
+  draft.categories[0]!.catalog_ids = '1, 3e2'
+  assert.throws(() => archiveRules(draft, config.roots), /正整数/)
+  draft.locations.shift()
+  assert.throws(() => archiveRules(draft, config.roots), /内置位置/)
+  assert.throws(() => checkArchiveConfig({ ...config, roots: ['default', '/host/root'] }), /根名/)
+})
+
+test('admin GET is explicit, PUT is unwrapped, failed save keeps draft, and clearing the token discards the config', async t => {
+  const { scope, requests, replies } = setup(t)
+  const editor = scope.run(useArchiveSettings)!
+  editor.token.value = token
+  await assert.rejects(getArchive(' '), /ADMIN_TOKEN/)
+  assert.equal(requests.length, 0)
+  replies.push(config)
+  await editor.apply('load')
+  assert.equal(editor.dirty.value, false)
+  assert.equal(requests[0]!.url, '/api/admin/archive')
+  assert.deepEqual(requests[0]!.init.headers, auth)
+  assert.equal(requests[0]!.init.method, 'GET')
+  assert.equal(requests[0]!.init.body, undefined)
+  editor.draft.value!.by_manufacturer = true
+  await editor.apply('load')
+  assert.equal(requests.length, 1)
+  replies.push(Response.json({ detail: '规则冲突' }, { status: 400 }))
+  await editor.apply('save')
+  assert.equal(editor.error.value, '规则冲突')
+  assert.equal(editor.dirty.value, true)
+  const rules = { ...config.rules, by_manufacturer: true }
+  replies.push({ ...config, rules })
+  await editor.apply('save')
+  assert.equal(requests[2]!.url, '/api/admin/archive')
+  assert.equal(requests[2]!.init.method, 'PUT')
+  assert.deepEqual(JSON.parse(String(requests[2]!.init.body)), rules)
+  assert.deepEqual(requests[2]!.init.headers, { ...auth, 'Content-Type': 'application/json' })
+  for (const { init } of requests) {
+    assert.equal(init.redirect, 'error')
+    assert.equal(init.cache, 'no-store')
+  }
+  assert.equal(editor.dirty.value, false)
+  editor.close()
+  assert.equal(editor.token.value, '')
+  assert.equal(editor.draft.value, undefined)
+  assert.equal(editor.config.value, undefined)
+})
+
+test('archive form shows a readable rule conflict without echoing rejected form data', async t => {
+  const { scope, replies } = setup(t)
+  const editor = scope.run(useArchiveSettings)!
+  editor.token.value = token
+  replies.push(config)
+  await editor.apply('load')
+  editor.draft.value!.by_manufacturer = true
+  replies.push(Response.json({ detail: [{ msg: 'Value error, 厂家收购关系不能形成循环', input: config }] }, { status: 422 }))
+  await editor.apply('save')
+  assert.equal(editor.error.value, '厂家收购关系不能形成循环')
+  assert.equal(editor.dirty.value, true)
+})
+
+test('directory creation requires explicit saved location, categories and a matching preview', async t => {
+  const { scope, requests, replies } = setup(t)
+  const editor = scope.run(useArchiveSettings)!
+  editor.token.value = token
+  replies.push(config)
+  await editor.apply('load')
+  await assert.rejects(archiveDirectories(token, '', ['other'], true), /请选择/)
+  await assert.rejects(archiveDirectories(token, 'lab', [], false), /请选择/)
+  await editor.prepare(true)
+  editor.location.value = 'lab'
+  await editor.prepare(true)
+  editor.categoryIds.value = ['other']
+  await editor.prepare(false)
+  assert.equal(requests.length, 1)
+  const late = Promise.withResolvers<unknown>()
+  replies.push(late.promise)
+  const pending = editor.prepare(true)
+  editor.categoryIds.value = ['analog-1']
+  late.resolve({ directories: ['其他'], created: 0 })
+  await pending
+  assert.equal(editor.directories.value, undefined)
+  const result = { directories: ['模拟/运放'], created: 0 }
+  replies.push(result)
+  await editor.prepare(true)
+  editor.draft.value!.second_level = false
+  assert.equal(editor.directories.value, undefined)
+  await editor.prepare(false)
+  await editor.prepare(true)
+  assert.equal(requests.length, 3)
+  editor.revert()
+  editor.location.value = 'default'
+  editor.categoryIds.value = ['analog-1']
+  replies.push(result, { ...result, created: 1 })
+  await editor.prepare(true)
+  assert.deepEqual(editor.directories.value, result)
+  await editor.prepare(false)
+  await editor.prepare(false)
+  assert.match(editor.notice.value, /1 个目录/)
+  assert.equal(requests.length, 5)
+  for (const [i, { init, url }] of requests.slice(3).entries()) {
+    assert.equal(url, '/api/admin/archive/directories')
+    assert.equal(init.method, 'POST')
+    assert.deepEqual(init.headers, { ...auth, 'Content-Type': 'application/json' })
+    assert.deepEqual(JSON.parse(String(init.body)), { location: 'default', category_ids: ['analog-1'], preview: i === 0 })
+  }
+})
+
+test('catalog directory preview accepts explicitly chosen LCSC ids and invalidates on change', async t => {
+  const { scope, requests, replies } = setup(t)
+  const editor = scope.run(useArchiveSettings)!
+  editor.token.value = token
+  replies.push(config, { directories: ['external/电源管理'], created: 0 })
+  await editor.apply('load')
+  editor.location.value = 'default'
+  editor.catalogIds.value = ['484']
+  await editor.prepare(true)
+  assert.deepEqual(JSON.parse(String(requests[1]!.init.body)), {
+    location: 'default', category_ids: [], catalog_ids: [484], preview: true,
+  })
+  editor.catalogIds.value = []
+  await editor.prepare(false)
+  assert.equal(requests.length, 2)
+})
+
+test('preview and import are ID-only, skip empty headers and never affect download', async t => {
+  const { requests, replies } = setup(t)
+  const args = ['lcsc', 'C/1', 'doc/1', token] as const
+  replies.push(preview, {}, new Response('%PDF-1.7', { headers: { 'Content-Type': 'application/pdf' } }))
+  await previewProviderDocument(...args, { location: '', category: 'analog-1' })
+  await importProviderDocument(...args, { location: 'lab', category: '' })
+  await downloadProviderDocument(...args)
+  await assert.rejects(previewProviderDocument(...args, { location: 'root/path' }), /ID/)
+  await assert.rejects(importProviderDocument(...args, { category: 'a'.repeat(49) }), /ID/)
+  assert.equal(requests.length, 3)
+  assert.deepEqual(requests[0]!.init.headers, { ...auth, 'X-Archive-Category': 'analog-1' })
+  assert.deepEqual(requests[1]!.init.headers, { ...auth, 'X-Archive-Location': 'lab' })
+  assert.deepEqual(requests[2]!.init.headers, auth)
+  for (const [i, { url, init }] of requests.entries()) {
+    assert.equal(url, `/api/providers/lcsc/products/C%2F1/${['archive', 'import', 'download'][i]}/doc%2F1`)
+    assert.equal(init.method, i === 0 ? 'GET' : 'POST')
+    assert.equal(init.body, undefined)
+    assert.equal(init.redirect, 'error')
+    assert.equal(init.cache, 'no-store')
+  }
+})
+
+function productSetup(t: TestContext) {
+  const { scope, requests, replies } = setup(t)
+  const messages: string[] = []
+  const notify = (text: string) => messages.push(text)
+  const message = { info: notify, success: notify, warning: notify, error: notify }
+  const search = scope.run(() => useProviderSearch(message))!
+  const archive = scope.run(() => useProviderArchive(search, message))!
+  async function select(id: string) {
+    const item = { provider: 'lcsc', provider_product_id: id }
+    replies.push({ candidates: [item] }, { ...item, product_id: id, local_documents: [], attachments: [{ document_id: 'a' }] })
+    await search.search(id)
+    await search.selectProduct(search.candidates.value[0]!, false, ['attachments', 'import'])
+    return search.selected.value!.documents.attachments[0]!
+  }
+  archive.adminToken.value = token
+  return { archive, search, requests, replies, messages, select }
+}
+
+test('only a confirmed preview imports with the same selection; default preview needs no admin config request', async t => {
+  const { archive, requests, replies, select } = productSetup(t)
+  const item = await select('C1')
+  replies.push(preview)
+  await archive.previewDocument(item)
+  assert.equal(requests[2]!.url, '/api/providers/lcsc/products/C1/archive/a')
+  assert.deepEqual(requests[2]!.init.headers, auth)
+  replies.push(config)
+  await archive.loadChoices()
+  assert.equal(archive.preview.value, undefined)
+  archive.location.value = 'lab'
+  archive.category.value = 'analog-1'
+  replies.push(preview)
+  await archive.previewDocument(item)
+  assert.deepEqual(archive.preview.value?.warnings, preview.warnings)
+  assert.equal(archive.preview.value?.reused, true)
+  assert.equal(archive.preview.value?.file, preview.file)
+  await archive.confirmPreview({ ...item })
+  assert.equal(requests.length, 5)
+  replies.push({ ok: true, indexed: true }, { provider: 'lcsc', product_id: 'C1', local_documents: [] })
+  await archive.confirmPreview(item)
+  await archive.confirmPreview(item)
+  assert.equal(requests.length, 7)
+  assert.equal(requests[5]!.url, '/api/providers/lcsc/products/C1/import/a')
+  assert.deepEqual(requests[5]!.init.headers, { ...auth, 'X-Archive-Location': 'lab', 'X-Archive-Category': 'analog-1' })
+  assert.deepEqual(requests[4]!.init.headers, requests[5]!.init.headers)
+  assert.equal(requests[6]!.init.headers, undefined)
+})
+
+test('changed options, new product or token drop stale previews and selections, including late HTTP responses', async t => {
+  const { archive, requests, replies, select, messages } = productSetup(t)
+  const first = await select('C1')
+  replies.push(config, preview)
+  await archive.loadChoices()
+  archive.category.value = 'other'
+  await archive.previewDocument(first)
+  archive.location.value = 'lab'
+  await archive.confirmPreview(first)
+  assert.equal(requests.length, 4)
+  const pending = Promise.withResolvers<unknown>()
+  replies.push(pending.promise)
+  const old = archive.previewDocument(first)
+  const next = await select('C2')
+  assert.equal(requests[4]!.init.signal?.aborted, true)
+  assert.equal(archive.category.value, null)
+  pending.resolve(preview)
+  await old
+  await archive.previewDocument(first)
+  assert.equal(requests.length, 7)
+  assert.equal(archive.preview.value, undefined)
+  replies.push({ ...preview, file: '/host/manual.pdf' })
+  await archive.previewDocument(next)
+  assert.equal(archive.preview.value, undefined)
+  assert.match(messages.at(-1)!, /相对路径/)
+  assert.doesNotMatch(messages.at(-1)!, /host/)
+  const load = Promise.withResolvers<unknown>()
+  replies.push(load.promise)
+  const loading = archive.loadChoices()
+  archive.adminToken.value = 'new-test-token'
+  load.resolve(config)
+  await loading
+  assert.equal(archive.choices.value, undefined)
+  assert.equal(archive.location.value, null)
+  assert.equal(archive.loading.value, false)
+})
+
+test('manufacturer filter keeps exact files and special characters; file keywords support old and current names and aliases', async t => {
+  const { requests, replies } = setup(t)
+  const entry: FileEntry = { file: 'docs/F.pdf', model_no: 'LM358', c_id: 'C1', category: 'amp', pages: 1, chunks: 2 }
+  assert.equal(fileKeywordMatcher(' old ')(entry), false)
+  Object.assign(entry, { manufacturer: '原厂', current_manufacturer: '新厂', manufacturer_aliases: ['Old, Inc.', 'AbC'] })
+  for (const word of ['原厂', '新厂', 'old, INc.', 'abc', ' F.PDF ', 'lm358', 'c1', ' ']) assert.ok(fileKeywordMatcher(word)(entry), word)
+  replies.push({}, {})
+  for (const term of ['  厂家+A & B  ', '  ']) {
+    await searchDocs('q', 'amp', 5, 'fts', false, 'F', 0, undefined, false, [entry.file], term)
+  }
+  const [one, two] = requests.map(({ url }) => new URL(url, 'https://example.invalid'))
+  assert.equal(one!.pathname, '/api/v2/search')
+  assert.equal(one!.searchParams.get('manufacturer'), '厂家+A & B')
+  assert.deepEqual(one!.searchParams.getAll('files'), [entry.file])
+  assert.equal(two!.searchParams.has('manufacturer'), false)
+})

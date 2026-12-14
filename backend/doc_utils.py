@@ -3,8 +3,12 @@
 除 PDF 外也处理 Markdown(.md):按一级标题切成"伪页",与 PDF 的页概念对齐,
 使搜索/读页/书签三处接口对两种格式行为一致。
 """
+import json
 import os
 import re
+import stat
+from collections.abc import Iterable, Iterator
+from functools import lru_cache
 from pathlib import Path
 
 from . import config
@@ -28,39 +32,178 @@ def resolve_under(root: str, rel: str) -> str:
 
 
 EXTERNAL_FILE_PREFIX = "external/"
+NAMED_ROOT_PREFIX = EXTERNAL_FILE_PREFIX + "@roots/"
+MD_SUFFIXES = (".md", ".markdown")
 RESERVED_SOURCE_ERROR = "PDF_ROOT/external 是保留路径,请将外部手册放入 EXTERNAL_ROOT"
+_RESERVED_EXTERNAL_ERROR = "EXTERNAL_ROOT/@roots 是保留路径,请移走冲突目录"
+
+
+@lru_cache(maxsize=1)
+def _named_roots(raw: str) -> dict[str, str]:
+    """仅缓存部署配置的解析结果。挂载、软链接和目录权限必须按当前现场检查。"""
+    def unique(pairs):
+        if len({key.casefold() for key, _ in pairs}) != len(pairs):
+            raise ValueError("EXTERNAL_ROOTS_JSON 中的存储根名称重复")
+        return dict(pairs)
+
+    try:
+        named = json.loads(raw, object_pairs_hook=unique)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ValueError("EXTERNAL_ROOTS_JSON 必须是 JSON 对象") from exc
+    if not isinstance(named, dict):
+        raise ValueError("EXTERNAL_ROOTS_JSON 必须是 JSON 对象")
+    for key, path in named.items():
+        if key.casefold() == "default" or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", key):
+            raise ValueError("EXTERNAL_ROOTS_JSON 中的存储根名称无效或保留")
+        if not isinstance(path, str) or "\x00" in path or not os.path.isabs(path):
+            raise ValueError(f"外部存储根 {key} 必须是非空绝对路径")
+    return named
+
+
+def external_roots() -> dict[str, str]:
+    """返回所有外部根的真实绝对路径，不创建目录，不把缺失的挂载替换为默认根。"""
+    named = _named_roots(config.EXTERNAL_ROOTS_JSON)
+    roots: dict[str, Path] = {}
+    internal = Path(config.PDF_ROOT).resolve()
+    db = Path(config.DB_PATH).resolve() if named else None
+    for key, path in {"default": config.EXTERNAL_ROOT, **named}.items():
+        root = Path(path).resolve()
+        if any(root.is_relative_to(other) or other.is_relative_to(root) for other in (internal, *roots.values())):
+            raise ValueError("PDF_ROOT 与 EXTERNAL_ROOT 及所有命名存储根必须互不嵌套")
+        # 新增的命名根还需避开索引，否则连接数据库就可能创建缺失的挂载点。
+        if key != "default" and db is not None and (root.is_relative_to(db) or db.is_relative_to(root)):
+            raise ValueError("命名存储根与 DB_PATH 必须互不嵌套")
+        roots[key] = root
+    return {key: str(path) for key, path in roots.items()}
 
 
 def source_roots() -> tuple[str, str]:
-    """两个来源必须能独立扫描和写入,外部目录不能落在只读手册树内。"""
-    internal = os.path.realpath(config.PDF_ROOT)
-    external = os.path.realpath(config.EXTERNAL_ROOT)
-    try:
-        shared = os.path.commonpath((internal, external))
-    except ValueError:  # Windows 不同盘符
-        return internal, external
-    if os.path.normcase(shared) in (os.path.normcase(internal), os.path.normcase(external)):
-        raise ValueError("PDF_ROOT 与 EXTERNAL_ROOT 必须互不嵌套")
-    return internal, external
+    """校验所有来源，兼容旧调用方的 (普通根, 默认外部根) 二元返回。"""
+    return os.path.realpath(config.PDF_ROOT), external_roots()["default"]
+
+
+def external_prefix(root_id: str) -> str:
+    if root_id == "default":
+        return EXTERNAL_FILE_PREFIX
+    if root_id not in _named_roots(config.EXTERNAL_ROOTS_JSON):
+        raise ValueError("未知的外部存储根")
+    return f"{NAMED_ROOT_PREFIX}{root_id}/"
+
+
+def _check_relative(rel: str) -> None:
+    if ("\x00" in rel or "\\" in rel or re.search(r"(?:^|/)[a-zA-Z]:", rel)
+            or any(part in ("", ".", "..") for part in rel.split("/"))):
+        raise FileNotFoundError("非法的库内相对路径")
+
+
+def external_parts(rel: str) -> tuple[str, str]:
+    """只接受完整的外部逻辑路径，保留命名空间下的错误不能回落到默认根。"""
+    rel = rel.replace("\\", "/")
+    _check_relative(rel)
+    if not rel.startswith(EXTERNAL_FILE_PREFIX):
+        raise FileNotFoundError("不是外部文档路径")
+    physical = rel[len(EXTERNAL_FILE_PREFIX):]
+    marker, _, rest = physical.partition("/")
+    if marker.casefold() != "@roots":
+        return "default", physical
+    root_id, _, physical = rest.partition("/")
+    if marker != "@roots" or not physical or root_id not in _named_roots(config.EXTERNAL_ROOTS_JSON):
+        raise FileNotFoundError("外部存储根未配置或路径无效")
+    return root_id, physical
+
+
+def require_source_directory(root: str) -> None:
+    if not os.path.isdir(root) or not os.access(root, os.R_OK | os.X_OK):
+        raise FileNotFoundError("源手册目录不存在或不可读，请检查挂载")
+
+
+def source_directories(*, internal: bool, external: bool,
+                       indexed: Iterable[str] = ()) -> Iterator[tuple[str, str]]:
+    """扫描时只打开所选来源。先验证历史引用，避免掉配置后把整根当作删除。"""
+    roots = external_roots()
+    if internal:
+        root = os.path.realpath(config.PDF_ROOT)
+        require_source_directory(root)
+        if os.path.lexists(os.path.join(root, "external")):
+            raise ValueError(RESERVED_SOURCE_ERROR)
+        yield root, ""
+    if not external:
+        return
+    used = {external_parts(rel)[0] for rel in indexed if rel.replace("\\", "/").startswith(EXTERNAL_FILE_PREFIX)}
+    for key, root in roots.items():
+        if key == "default":
+            # 普通库首次使用时，旧的 data/external 可能还没创建。
+            if (internal or len(roots) > 1) and key not in used and not os.path.lexists(config.EXTERNAL_ROOT):
+                continue
+        require_source_directory(root)
+        yield root, external_prefix(key)
 
 
 def resolve_source(rel: str) -> str:
     """按索引中的逻辑路径解析本地手册或外部来源文档。"""
     normalized = rel.replace("\\", "/")
-    if normalized.startswith(EXTERNAL_FILE_PREFIX):
-        return resolve_under(config.EXTERNAL_ROOT, normalized[len(EXTERNAL_FILE_PREFIX):])
-    return resolve_under(config.PDF_ROOT, normalized)
+    try:
+        roots = external_roots()
+        if not normalized.startswith(EXTERNAL_FILE_PREFIX):
+            _check_relative(normalized)
+            return resolve_under(config.PDF_ROOT, normalized)
+        key, physical = external_parts(normalized)
+    except ValueError as exc:
+        raise FileNotFoundError("外部存储根配置无效") from exc
+    if key != "default":
+        require_source_directory(roots[key])
+        if os.path.lexists(os.path.join(roots["default"], "@roots")):
+            raise FileNotFoundError(_RESERVED_EXTERNAL_ERROR)
+    return resolve_under(roots[key], physical)
 
 
 def source_relative(root: str, full: str, *, external: bool = False) -> str:
-    """生成跨平台稳定的索引路径;外部文件使用保留的 external/ 命名空间。"""
-    rel = os.path.relpath(full, root).replace(os.sep, "/")
-    return f"{EXTERNAL_FILE_PREFIX}{rel}" if external else rel
+    """从已知物理根反查逻辑路径，不猜测未注册的外部存储根。"""
+    real_root = os.path.realpath(root)
+    rel = os.path.relpath(os.path.realpath(full), real_root).replace(os.sep, "/")
+    _check_relative(rel)
+    if not external:
+        if rel.startswith(EXTERNAL_FILE_PREFIX):
+            raise ValueError(RESERVED_SOURCE_ERROR)
+        return rel
+    real = os.path.normcase(real_root)
+    for key, path in external_roots().items():
+        if os.path.normcase(path) == real:
+            if key == "default" and rel.partition("/")[0].casefold() == "@roots":
+                raise ValueError(_RESERVED_EXTERNAL_ERROR)
+            return external_prefix(key) + rel
+    raise ValueError("未知的外部存储根")
+
+
+def iter_pdfs(root: str, *, exclude: tuple[str, ...] = ()):
+    """入库和状态共用同一物理清单；不完整的扫描不能用来判断删除。"""
+    def scan_failed(exc):
+        raise exc
+
+    excluded = tuple(os.path.realpath(path) for path in exclude)
+    for directory, subdirs, names in os.walk(root, onerror=scan_failed):
+        if (directory == root and root == os.path.realpath(config.EXTERNAL_ROOT)
+                and any(name.casefold() == "@roots" for name in (*subdirs, *names))):
+            raise ValueError(_RESERVED_EXTERNAL_ERROR)
+        subdirs[:] = [d for d in subdirs if d not in config.SKIP_DIRS and
+                      not any(os.path.commonpath((os.path.realpath(os.path.join(directory, d)), item)) == item
+                              for item in excluded)]
+        for name in names:
+            if not name.lower().endswith((".pdf", *MD_SUFFIXES)):
+                continue
+            full = os.path.join(directory, name)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            _check_relative(rel)
+            # os.walk 不跟随目录链接，文件链接仍须单独检查是否越过所属根。
+            mode = os.lstat(full).st_mode
+            if stat.S_ISLNK(mode):
+                mode = os.stat(resolve_under(root, rel)).st_mode
+            if not stat.S_ISREG(mode):
+                raise ValueError("手册原件不是普通文件")
+            yield full, rel
+
 
 # ---------- Markdown ----------
-
-
-MD_SUFFIXES = (".md", ".markdown")
 
 
 def is_markdown(path: str) -> bool:

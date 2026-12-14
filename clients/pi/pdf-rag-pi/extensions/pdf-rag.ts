@@ -1,25 +1,34 @@
-/** pi 原生适配:与 MCP 共用 REST v2 的有界 JSON 协议。 */
+/** pi 原生适配：只发 GET，手册用 /api/v2，商城用 /api/providers。 */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 const BASE = (process.env.PDF_RAG_URL ?? "http://127.0.0.1:8100").replace(/\/+$/, "");
 const TIMEOUT_MS = Number(process.env.PDF_RAG_TIMEOUT_MS ?? 30000);
 
-function url(path: string, params: Record<string, unknown>, prefix = "/api/v2") {
+function url(path: string, params: Record<string, unknown>) {
+	const query = { ...params };
+	// 仅移除实际嵌入路径的字段。resolve-part 的 provider 是查询参数。
+	const route = path.replace(/\{(provider|product_id)\}/g, (_match, key: string) => {
+		const value = query[key];
+		delete query[key];
+		return encodeURIComponent(String(value ?? ""));
+	});
 	const qs = new URLSearchParams();
-	for (const [key, value] of Object.entries(params)) {
-		if (Array.isArray(value)) {
+	for (const [key, value] of Object.entries(query)) {
+		if (key === "clip" && Array.isArray(value)) {
+			qs.set(key, JSON.stringify(value));
+		} else if (Array.isArray(value)) {
 			if (key === "files" && value.length === 0) qs.set(key, "");
 			for (const item of value) qs.append(key, String(item));
 		} else if (value !== undefined && value !== null && value !== "") {
 			qs.set(key, String(value));
 		}
 	}
-	return `${BASE}${prefix}${path.startsWith("/") ? "" : "/"}${path}${qs.size ? `?${qs}` : ""}`;
+	return `${BASE}${route}${qs.size ? `?${qs}` : ""}`;
 }
 
-async function request(path: string, params: Record<string, unknown>, prefix = "/api/v2") {
-	const response = await fetch(url(path, params, prefix), { signal: AbortSignal.timeout(TIMEOUT_MS) });
+async function request(path: string, params: Record<string, unknown>) {
+	const response = await fetch(url(path, params), { signal: AbortSignal.timeout(TIMEOUT_MS) });
 	if (!response.ok) {
 		const body = await response.text();
 		const hint = response.status === 409 && /"code"\s*:\s*"SOURCE_CHANGED"/.test(body)
@@ -29,143 +38,167 @@ async function request(path: string, params: Record<string, unknown>, prefix = "
 	return response;
 }
 
-const query = Type.String({ minLength: 1, maxLength: 200 });
-const providerLimit = Type.Optional(Type.Integer({ minimum: 1, maximum: 30 }));
-const file = Type.String({ description: "库内相对路径,来自搜索/文件列表" });
-const files = Type.Optional(Type.Array(Type.String(), {
-	maxItems: 50, description: "精确文件路径集合;省略不限,空数组表示零命中",
+const query = Type.String({ minLength: 1, maxLength: 200, description: "问题或关键词" });
+const partQuery = Type.String({ minLength: 1, maxLength: 200, description: "型号或商品编号" });
+const category = Type.Optional(Type.String({ description: "索引类别或子路径" }));
+const manufacturer = Type.Optional(Type.String({ default: "", description: "原厂、别名或现厂家精确匹配" }));
+const fileFilter = Type.Optional(Type.String({ description: "路径字面子串" }));
+const file = Type.String({ minLength: 1, description: "命中的库内相对路径" });
+const files = Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1024 }), {
+	maxItems: 50, description: "精确路径；省略不限，[] 零命中",
 }));
-const modes = [Type.Literal("fts"), Type.Literal("mixed"), Type.Literal("vector")];
-const structured = Type.Optional(Type.Boolean({ default: false, description: "启用无模型的实验性实体扩展" }));
+const modes = [Type.Literal("fts"), Type.Literal("mixed"), Type.Literal("vector"), Type.Literal("auto")];
+const mode = (value: "mixed" | "fts") => Type.Optional(Type.Union(modes, {
+	default: value, description: "全文/混合/向量/自动；auto 返回 strategy，可能请求查询向量",
+}));
+const structured = Type.Optional(Type.Boolean({ default: false, description: "实验性实体扩展，不代替原文" }));
 const expected_md5 = Type.Optional(Type.String({
-	pattern: "^[0-9a-fA-F]{32}$",
-	description: "取同一文件的 snippet_ref.index_md5 或 grep 命中页的 index_md5 校验原件;409 SOURCE_CHANGED 时请重索引,不可混引",
+	pattern: "^(?:[0-9a-fA-F]{32})?$", description: "同一原件的 snippet_ref.index_md5 或 grep 页的 index_md5",
 }));
-const cursor = Type.Optional(Type.String({ description: "上一批的next_cursor;保持其余筛选条件不变" }));
-const max_chars = Type.Optional(Type.Integer({ minimum: 256, maximum: 12000, description: "整次文本预算,默认8000" }));
-const category = Type.Optional(Type.String({ description: "类别,先用list_categories读取" }));
+const cursor = Type.Optional(Type.String({ maxLength: 4096, description: "上次的 next_cursor，保持其他条件不变" }));
+const max_chars = Type.Optional(Type.Union([Type.Literal(0), Type.Integer({ minimum: 256, maximum: 12000 })], {
+	default: 0, description: "整次字符预算；0 用服务配置",
+}));
+const readOptions = { max_chars, cursor, expected_md5 };
+const limit = (value: number, maximum = 100) => Type.Optional(Type.Integer({
+	minimum: 1, maximum, default: value, description: "每批条数",
+}));
+const provider = Type.String({ minLength: 1, description: "list_providers 返回的名称" });
+const product_id = Type.String({ minLength: 1, description: "确切商品编号，非型号" });
+const page = Type.Optional(Type.Integer({ minimum: 1, maximum: 150, default: 1, description: "商城页码" }));
+const sort = Type.Optional(Type.Union([0, 1, 2, 6, 8, 9].map((n) => Type.Literal(n)), {
+	default: 0, description: "0 综合，1/2 价格升/降，6 销量，8/9 库存降/升",
+}));
+const filterValue = Type.String({ minLength: 1, maxLength: 200 });
+const price = (description: string) => Type.Optional(Type.String({
+	maxLength: 32, pattern: "^(?:[0-9]+(?:\\.[0-9]+)?|\\.[0-9]+)?$", description,
+}));
 
 export default function pdfRagExtension(pi: ExtensionAPI) {
 	function register(name: string, label: string, description: string, path: string,
-		parameters: ReturnType<typeof Type.Object>) {
+		access: "local" | "upstream", parameters: ReturnType<typeof Type.Object>) {
+		const annotations = { readOnlyHint: true, openWorldHint: access === "upstream" };
 		pi.registerTool({
-			name: `pdf_rag_${name}`, label, description, parameters,
-			annotations: { readOnlyHint: true },
-			promptSnippet: description,
-			promptGuidelines: [
-					"返回 schema_version=2 的 JSON。truncated=true 表示内容不完整;只有返回非空 next_cursor 才用 cursor 续读。search 的 continuation.type=refine_query 表示应缩小范围重查。",
-					"snippet 仅供定位,先核对型号、条件和原文;检查 warnings/degraded,重排分不是答案正确率。",
-					"核对原件时将 snippet_ref.index_md5 或 grep 页的 index_md5 传入 expected_md5;409 SOURCE_CHANGED 时请重索引,不能混引。",
-				"检索的是手册语料,不是工作区文件;status不主动探测上游。",
-			],
+			name: `pdf_rag_${name}`, label, description, parameters, annotations,
 			async execute(_id, params) {
 				const response = await request(path, params);
-				const data = await response.json();
-				return { content: [{ type: "text", text: JSON.stringify(data) }], details: data };
+				if (name === "render_page") {
+					const metadata = JSON.parse(response.headers.get("x-pdf-rag-metadata") ?? "{}");
+					const data = Buffer.from(await response.arrayBuffer()).toString("base64");
+					return { content: [
+						{ type: "text", text: JSON.stringify(metadata) },
+						{ type: "image", data, mimeType: "image/jpeg" },
+					], details: metadata };
+				}
+				const text = await response.text();
+				return { content: [{ type: "text", text }], details: JSON.parse(text) };
 			},
 		});
 	}
 
-	function registerProvider(name: string, label: string, description: string, path: string,
-		parameters: ReturnType<typeof Type.Object>) {
-		pi.registerTool({
-			name: `pdf_rag_${name}`, label, description, parameters,
-			annotations: { readOnlyHint: true }, promptSnippet: description,
-			async execute(_id, params) {
-				const values = params as Record<string, unknown>;
-				const route = path.replace(/\{(provider|product_id)\}/g, (_match, key: string) =>
-					encodeURIComponent(String(values[key] ?? "")));
-				const query = { ...values };
-				delete query.provider;
-				delete query.product_id;
-				const response = await request(route, query, "/api");
-				const data = await response.json();
-				return { content: [{ type: "text", text: JSON.stringify(data) }], details: data };
-			},
-		});
-	}
+	register("search", "手册检索", "探索候选页，默认混合检索和重排，可能联网。本地用 fts 且 rerank=false；截断后缩小范围，命中后用 read_page。",
+		"/api/v2/search", "upstream", Type.Object({
+			query, category, manufacturer, file: fileFilter, files,
+			top_k: Type.Optional(Type.Integer({ minimum: 1, maximum: 20, default: 5, description: "返回条数" })),
+			max_per_doc: Type.Optional(Type.Integer({ minimum: 0, maximum: 20, default: 0, description: "单文件上限；0 用服务配置" })),
+			mode: mode("mixed"), structured,
+			rerank: Type.Optional(Type.Union([Type.Boolean(), Type.Null()], {
+				default: null, description: "省略时 auto 动态决定，其他模式开启；显式值优先",
+			})),
+			detail: Type.Optional(Type.Union([Type.Literal("compact"), Type.Literal("standard"), Type.Literal("debug")], {
+				default: "standard", description: "精简片段/标准含评分和计时/调试含检索诊断",
+			})),
+		}));
+	register("grep", "手册精确查找", "本地索引按页查找。AT+MODE 用 literal，VDD_IO 用 symbol；用 read_page 核对。",
+		"/api/v2/grep", "local", Type.Object({
+			pattern: Type.String({ minLength: 1, maxLength: 300, description: "原文、符号或正则" }), category, manufacturer, file: fileFilter, files, cursor,
+			max_hits: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, default: 20, description: "命中页数上限" })),
+			context: Type.Optional(Type.Integer({ minimum: 0, maximum: 500, default: 60, description: "匹配前后字符数" })),
+			match_mode: Type.Optional(Type.Union([Type.Literal("regex"), Type.Literal("literal"), Type.Literal("symbol")], {
+				default: "regex", description: "正则/字面串/符号（下划线与空白等价）",
+			})),
+			flex_separator: Type.Optional(Type.Boolean({ default: true, description: "仅 regex：下划线与空白等价" })),
+		}));
+	register("resolve_part", "元器件识别", "按型号或商品号找手册。exact 不代表手册唯一；看 manual_resolution，确认后用 find_evidence。",
+		"/api/v2/resolve-part", "upstream", Type.Object({
+			query: partQuery, provider: Type.Optional(Type.String({ description: "留空仅本地；指定才联网" })), limit: limit(20, 30),
+		}));
+	register("find_evidence", "手册证据", "默认本地全文查证据，仅核验版本和页号。MANUAL_AMBIGUOUS 时核对 manuals，指定一份 files 重查。",
+		"/api/v2/evidence", "upstream", Type.Object({
+			query, model_no: Type.Optional(Type.String({ description: "确切型号，与文件和类别取交集" })), category, manufacturer, files,
+			top_k: Type.Optional(Type.Integer({ minimum: 1, maximum: 5, default: 3, description: "证据条数" })),
+			include_context: Type.Optional(Type.Boolean({ default: false, description: "回读命中及相邻页，可能联网 OCR；看 snippet_match" })),
+			mode: mode("fts"), rerank: Type.Optional(Type.Boolean({ default: false, description: "含 auto 在内默认不重排，仍可能用向量" })), structured,
+		}));
 
-	register("search", "手册检索", "检索参数/规格,默认混合召回与重排;返回候选页和片段,注意降级提示。", "search", Type.Object({
-		query, category,
-		top_k: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
-		file: Type.Optional(Type.String({ description: "文件路径字面子串" })), files,
-		max_per_doc: Type.Optional(Type.Integer({ minimum: 0, maximum: 20 })),
-		mode: Type.Optional(Type.Union(modes, { default: "mixed" })),
-		rerank: Type.Optional(Type.Boolean({ default: true })), structured,
-		detail: Type.Optional(Type.Union([Type.Literal("standard"), Type.Literal("compact"), Type.Literal("debug")], { default: "standard" })),
-	}));
-	register("find_evidence", "手册证据", "按问题和可选型号、文件范围查证据，默认全文检索(fts)，不重排。MANUAL_AMBIGUOUS 时核对 manuals，再用 files 指定一份手册，不跨版本混用条件。", "evidence", Type.Object({
-		query, model_no: Type.Optional(Type.String()), category, files,
-		top_k: Type.Optional(Type.Integer({ minimum: 1, maximum: 5 })),
-		include_context: Type.Optional(Type.Boolean({ description: "回读命中页及相邻页，可能触发 OCR。source_verified 仅指版本和页号；看 snippet_match 判断片段是否对齐。" })),
-		mode: Type.Optional(Type.Union(modes, { default: "fts" })),
-		rerank: Type.Optional(Type.Boolean({ default: false })), structured,
-	}));
-	register("resolve_part", "元器件识别", "按型号或商品编号查候选；省略 provider 只查本地，明确指定 lcsc 才在线查询。exact 不表示手册唯一，另看 manual_resolution，不要默认选第一份。", "resolve-part", Type.Object({
-		query, provider: Type.Optional(Type.String()), limit: providerLimit,
-	}));
+	register("read_page", "手册读页", "回读 PDF 物理页或 Markdown 一级标题页，可能联网 OCR。跨页表格用 read_pages。",
+		"/api/v2/page", "upstream", Type.Object({
+			file, page: Type.Integer({ minimum: 1, maximum: 1000000, description: "从 1 开始" }), ...readOptions,
+		}));
+	register("read_pages", "手册多页", "连续或跳页核对上下文，可能联网 OCR。逐页检查 error，图表用 render_page。",
+		"/api/v2/pages", "upstream", Type.Object({
+			file, pages: Type.String({ minLength: 1, description: "如 1,3-5，最多 50 页" }), ...readOptions,
+		}));
+	register("read_section", "手册章节", "按目录回读章节，可能联网 OCR。PDF 共享页可能含相邻节，标识失效重取目录。",
+		"/api/v2/section", "upstream", Type.Object({
+			file, section_id: Type.String({ minLength: 1, description: "取自 get_outline" }), ...readOptions,
+		}));
+	register("get_outline", "手册目录", "取 PDF 书签或 Markdown 标题，section_id 传给 read_section；无目录用 grep。",
+		"/api/v2/outline", "local", Type.Object({
+			file, cursor, limit: limit(60),
+			max_level: Type.Optional(Type.Integer({ minimum: 1, maximum: 6, default: 2, description: "目录深度" })),
+		}));
+	register("render_page", "手册页图", "本地查看 PDF 曲线、封装或原理图。返回元数据和原生 JPEG，不调用 OCR。",
+		"/api/v2/render", "local", Type.Object({
+			file, page: Type.Integer({ minimum: 1, description: "PDF 物理页" }), expected_md5,
+			clip: Type.Optional(Type.Array(Type.Number({ minimum: 0, maximum: 1 }), {
+				minItems: 4, maxItems: 4, description: "归一化 [x0,y0,x1,y1]，左上至右下",
+			})),
+			max_size: Type.Optional(Type.Integer({ minimum: 256, maximum: 2400, default: 1600, description: "最长边像素" })),
+		}));
+	register("list_categories", "手册分类", "列出已索引类别和子类，用 category 缩小检索范围。",
+		"/api/v2/categories", "local", Type.Object({}));
+	register("list_files", "手册文件", "列出已索引路径供 files 筛选。pages 是索引最大页号，不是原件总页数。",
+		"/api/v2/files", "local", Type.Object({
+			category, manufacturer, cursor, file: fileFilter, model_no: Type.Optional(Type.String({ description: "型号子串" })), limit: limit(30),
+			kind: Type.Optional(Type.Union([Type.Literal(""), Type.Literal("pdf"), Type.Literal("md")], { description: "文档格式；空为不限" })),
+		}));
+	register("status", "手册状态", "比较源文件和索引覆盖，查看最近 OCR 状态，不探测上游。",
+		"/api/v2/status", "local", Type.Object({}));
 
-	registerProvider("list_providers", "元器件数据源", "列出数据源、启用状态和能力,不探测上游。", "/providers", Type.Object({}));
-	registerProvider("provider_search", "元器件搜索", "按需查询已启用数据源并返回全部候选。", "/providers/{provider}/search", Type.Object({
-		provider: Type.String(), query, limit: providerLimit,
-	}));
-	registerProvider("provider_part", "元器件详情", "读取一个明确商品编号的参数、库存和阶梯价。", "/providers/{provider}/products/{product_id}", Type.Object({
-		provider: Type.String(), product_id: Type.String(),
-	}));
-	registerProvider("provider_documents", "元器件手册", "列出商品附件与已绑定本地手册,不自动下载。", "/providers/{provider}/products/{product_id}/documents", Type.Object({
-		provider: Type.String(), product_id: Type.String(),
-		local_only: Type.Optional(Type.Boolean({ description: "仅查明确商品编号的本地绑定,不请求上游附件" })),
-	}));
-
-	register("grep", "手册精确查找", "按正则、字面或符号查找,不调用模型;每页聚合contexts,计数是索引文本口径。", "grep", Type.Object({
-		pattern: Type.String({ minLength: 1, maxLength: 300 }), category,
-		file: Type.Optional(Type.String()), files, cursor,
-		max_hits: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
-		context: Type.Optional(Type.Integer({ minimum: 0, maximum: 500 })),
-		match_mode: Type.Optional(Type.Union([Type.Literal("regex"), Type.Literal("literal"), Type.Literal("symbol")], {
-			default: "regex", description: "regex 正则;literal 精确字面;symbol 字面匹配且下划线与空白等价",
-		})),
-		flex_separator: Type.Optional(Type.Boolean({ description: "regex 模式下是否将下划线和空白视为等价,默认开启" })),
-	}));
-	register("read_page", "手册读页", "读PDF物理页或Markdown一级标题伪页;低文本页可能调用OCR。", "page", Type.Object({
-		file, page: Type.Integer({ minimum: 1 }), max_chars, cursor, expected_md5,
-	}));
-	register("read_pages", "手册多页", "一次读最多50页,pages如62-65;max_chars为整次预算。", "pages", Type.Object({
-		file, pages: Type.String(), max_chars, cursor, expected_md5,
-	}));
-	register("read_section", "手册章节", "使用目录section_id读取章节,重复标题由标识区分。", "section", Type.Object({
-		file, section_id: Type.String(), max_chars, cursor, expected_md5,
-	}));
-	register("get_outline", "手册目录", "分页取目录和section_id,默认前两级;PDF无书签时不猜章节。", "outline", Type.Object({
-		file, cursor,
-		max_level: Type.Optional(Type.Integer({ minimum: 1, maximum: 6 })),
-		limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
-	}));
-	register("list_categories", "手册分类", "列出索引类别,不访问上游。", "categories", Type.Object({}));
-	register("list_files", "手册文件", "分页列文件,默认30份;pages是索引最大页号,非物理总页数。", "files", Type.Object({
-		category, cursor,
-		file: Type.Optional(Type.String()), model_no: Type.Optional(Type.String()),
-		kind: Type.Optional(Type.Union([Type.Literal("pdf"), Type.Literal("md")])),
-		limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
-	}));
-	register("status", "手册状态", "只读索引规模与OCR最近真实调用,不探测模型或服务。", "status", Type.Object({}));
-
-	pi.registerTool({
-		name: "pdf_rag_render_page", label: "手册页图",
-		description: "本地按需渲染PDF曲线/封装/原理图,不调用OCR;clip为归一化[x0,y0,x1,y1]。",
-		annotations: { readOnlyHint: true },
-		parameters: Type.Object({ file, page: Type.Integer({ minimum: 1 }), expected_md5,
-			clip: Type.Optional(Type.Array(Type.Number(), { minItems: 4, maxItems: 4 })),
-			max_size: Type.Optional(Type.Integer({ minimum: 256, maximum: 2400 })),
-		}),
-		async execute(_id, params) {
-			const response = await request("render", { ...params, clip: params.clip ? JSON.stringify(params.clip) : undefined });
-			const metadata = JSON.parse(response.headers.get("x-pdf-rag-metadata") ?? "{}");
-			const data = Buffer.from(await response.arrayBuffer()).toString("base64");
-			return { content: [
-				{ type: "text", text: JSON.stringify(metadata) },
-				{ type: "image", data, mimeType: "image/jpeg" },
-			], details: metadata };
-		},
-	});
+	register("list_providers", "元器件数据源", "列出数据源、启用状态和能力，不探测上游。",
+		"/api/providers", "local", Type.Object({}));
+	register("provider_search", "元器件搜索", "联网搜索商品候选，确认商品编号后用 provider_part 查详情。",
+		"/api/providers/{provider}/search", "upstream", Type.Object({
+			provider, query: partQuery, limit: limit(30, 30), page, sort,
+			stock: Type.Optional(Type.Boolean({ default: false, description: "仅看有库存商品" })),
+		}));
+	register("provider_part", "元器件详情", "联网读取指定商品参数；查附件和本地绑定用 provider_documents。",
+		"/api/providers/{provider}/products/{product_id}", "upstream", Type.Object({
+			provider, product_id, include_price: Type.Optional(Type.Boolean({ default: true, description: "附查阶梯价和库存" })),
+		}));
+	register("provider_documents", "元器件手册", "默认联网列出商城附件和本地绑定，不访问原厂、不下载。external=true 仅标明链接来源；用已索引路径查证据。",
+		"/api/providers/{provider}/products/{product_id}/documents", "upstream", Type.Object({
+			provider, product_id, local_only: Type.Optional(Type.Boolean({ default: false, description: "仅查本地绑定，不联网" })),
+			kind: Type.Optional(Type.Union([Type.Literal("all"), Type.Literal("spec"), Type.Literal("cert")], {
+				default: "all", description: "全部/规格书/证书",
+			})),
+		}));
+	register("provider_catalogs", "商城分类", "联网查商城分类，将 catalog_id 传给 provider_filter；本地手册分类用 list_categories。",
+		"/api/providers/{provider}/catalogs", "upstream", Type.Object({
+			provider, match: Type.Optional(Type.String({ maxLength: 200, description: "分类关键词" })),
+			leaf: Type.Optional(Type.Boolean({ default: false, description: "只列末级分类" })), limit: limit(30), cursor,
+		}));
+	register("provider_filter", "商城筛选", "联网筛选商品，catalog_id 和 query 至少给一项。先用 facets=true 查筛选值。",
+		"/api/providers/{provider}/filter", "upstream", Type.Object({
+			provider, catalog_id: Type.Optional(Type.Integer({ minimum: 1, maximum: 2147483647, description: "商城分类 ID" })),
+			query: Type.Optional(Type.String({ maxLength: 200, description: "商品关键词" })), limit: limit(10, 30), page, sort,
+			preorder: Type.Optional(Type.Boolean({ default: false, description: "包含预订；默认仅现货" })),
+			brands: Type.Optional(Type.Array(Type.Integer({ minimum: 1 }), { maxItems: 30, description: "品牌 ID 列表" })),
+			packages: Type.Optional(Type.Array(filterValue, { maxItems: 30, description: "封装列表，保留名称内逗号" })),
+			arrange: Type.Optional(Type.String({ maxLength: 200, description: "包装方式" })),
+			params: Type.Optional(Type.Array(filterValue, { maxItems: 30, description: "筛选表达式，如 名称=值、名称>=阈值" })),
+			min_price: price("最低单价字符串"), max_price: price("最高单价字符串"),
+			facets: Type.Optional(Type.Boolean({ default: false, description: "返回可用筛选项" })),
+		}));
 }

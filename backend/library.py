@@ -160,43 +160,16 @@ def reset_table():
 
 def source_inventory(indexed: list[dict]) -> dict:
     """只扫描文件名,对比源目录与索引;不读取手册正文,不访问上游。"""
+    indexed_paths = {item["file"].replace("\\", "/"): item["kind"] for item in indexed}
+    source = {}
     try:
-        internal, external = doc_utils.source_roots()
+        for root, prefix in doc_utils.source_directories(internal=True, external=True, indexed=indexed_paths):
+            for _, rel in doc_utils.iter_pdfs(root):
+                source[prefix + rel] = "md" if doc_utils.is_markdown(rel) else "pdf"
     except ValueError as exc:
         raise LibraryError(str(exc), code="SOURCE_UNAVAILABLE") from exc
-    roots = [(internal, ""), (external, doc_utils.EXTERNAL_FILE_PREFIX)]
-    if not os.path.isdir(internal):
-        raise LibraryError("源手册目录不可读", code="SOURCE_UNAVAILABLE")
-    source = {}
-
-    def fail(error):
-        raise error
-
-    try:
-        for root, prefix in roots:
-            if not os.path.isdir(root):
-                continue
-            for directory, subdirs, names in os.walk(root, onerror=fail):
-                subdirs[:] = [name for name in subdirs if name not in config.SKIP_DIRS]
-                for name in names:
-                    kind = "md" if doc_utils.is_markdown(name) else "pdf" if name.lower().endswith(".pdf") else ""
-                    if not kind:
-                        continue
-                    full = os.path.join(directory, name)
-                    if not os.path.isfile(full):
-                        continue
-                    rel = os.path.relpath(full, root).replace(os.sep, "/")
-                    if not prefix and rel.startswith(doc_utils.EXTERNAL_FILE_PREFIX):
-                        raise LibraryError(doc_utils.RESERVED_SOURCE_ERROR, code="SOURCE_UNAVAILABLE")
-                    logical = prefix + rel
-                    try:
-                        doc_utils.resolve_source(logical)
-                    except FileNotFoundError:
-                        continue
-                    source[logical] = kind
     except OSError:
-        raise LibraryError("源手册目录扫描失败", code="SOURCE_UNAVAILABLE") from None
-    indexed_paths = {item["file"].replace("\\", "/"): item["kind"] for item in indexed}
+        raise LibraryError("源手册目录不可读或未配置，请检查存储根和挂载", code="SOURCE_UNAVAILABLE") from None
     unindexed = sorted(set(source) - set(indexed_paths))
     missing = sorted(set(indexed_paths) - set(source))
 
@@ -377,13 +350,21 @@ def category_tree(table) -> dict[str, list[str]]:
             if not top:
                 continue
             bucket = tree.setdefault(top, set())
-            rel_dir = os.path.dirname(item["file"]).replace("\\", "/").strip("/")
-            parts = [p for p in rel_dir.split("/") if p]
-            # external/ 是存储命名空间,不是一级业务分类；下推时仍使用完整路径。
-            offset = 1 if parts[:1] == [doc_utils.EXTERNAL_FILE_PREFIX.rstrip("/")] else 0
-            if parts[offset:offset + 1] == [top]:
-                for depth in range(2, len(parts) + 1):
-                    bucket.add("/".join(parts[:depth]))
+            logical = item["file"].replace("\\", "/").strip("/")
+            parts = logical.split("/")[:-1]
+            if logical.startswith(doc_utils.EXTERNAL_FILE_PREFIX):
+                # 仅看索引，离线根也能展示。跳过存储位置和分类前的用户目录，
+                # 但下推时仍需从 external/ 开始的完整路径，不能跨位置混选。
+                offset = 3 if logical.startswith(doc_utils.NAMED_ROOT_PREFIX) else 1
+                if top not in parts[offset:]:
+                    continue
+                start = parts.index(top, offset) + 1
+            elif parts[:1] == [top]:
+                start = 2
+            else:
+                continue
+            for depth in range(start, len(parts) + 1):
+                bucket.add("/".join(parts[:depth]))
         return {top: sorted(subs) for top, subs in sorted(tree.items())}
     return cached("category_tree", table, build)
 
@@ -588,8 +569,11 @@ def index_health(table) -> dict:
         parts = []
         for name in names:
             part = db.open_table(name)
-            parts.append({"table": name, "rows": part.count_rows(), "selected": name in selected,
-                          "indices": [i.name for i in part.list_indices()]})
+            indices = list(part.list_indices())
+            size = part.count_rows()
+            parts.append({"table": name, "rows": size, "selected": name in selected,
+                          "indices": [i.name for i in indices],
+                          "index_state": vecstore.index_state(size, any(map(vecstore.is_vector_index, indices)))})
         health["vector_partitions"] = parts
         if not parts:
             health["warnings"].append(
@@ -602,7 +586,7 @@ def index_health(table) -> dict:
             health["warnings"].append({"code": "VECTOR_PARTITION_UNAVAILABLE",
                                        "message": "部分已选向量分区的物理表缺失，请核对分区元数据。"})
         for part in parts:
-            if part["rows"] and not part["indices"]:
+            if part["index_state"] == "missing":
                 health["warnings"].append(
                     {"code": "VECTOR_INDEX_MISSING",
                      "message": f"{part['table']} 未建向量索引,检索会退化为暴力扫描"})

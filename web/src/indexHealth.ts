@@ -34,7 +34,9 @@ export function vectorSummary(partitions: IndexHealth['vector_partitions']) {
   const active = partitions.filter(part => part.selected !== false)
   if (!active.length) return `${partitions.length} 个分区 · 未选中任何分区`
   const count = active.length < partitions.length ? `已选 ${active.length} / ${partitions.length}` : `${active.length} 个分区`
-  return `${count} · ${active.every(part => part.indices.length) ? '索引就绪' : '有待建索引'}`
+  const states = new Set(active.map(part => part.index_state ?? (part.indices.length ? 'indexed' : 'missing')))
+  const labels = { indexed: '索引就绪', exact: '小库精确扫描', missing: '有待建索引', empty: '空分区' }
+  return `${count} · ${[...states].map(state => labels[state]).join(' / ')}`
 }
 
 type CoverageStatus = Pick<LibraryStatus,

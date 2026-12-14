@@ -179,6 +179,22 @@ class VectorIndexTest(unittest.TestCase):
                                           query_type="vector").limit(5).to_list()]
         self.assertEqual(len(got), 5)
 
+    def test_exact_search_and_ivf_use_cosine_for_non_unit_vectors(self):
+        from backend import retrieval
+        rows = self._rows(vecstore.MIN_ROWS_FOR_INDEX)
+        for row in rows:
+            row['vector'][0] = -abs(row['vector'][0])
+        # L2 会选择 u1，余弦相似度选择 u0。两种分区大小必须使用同一种度量。
+        rows[0]['vector'], rows[1]['vector'] = [5., 0., 0., 0.], [1., .5, 0., 0.]
+        part = self._part('cos', rows)
+        with mock.patch.object(retrieval, 'embed_query', return_value=[1., 0., 0., 0.]):
+            for indexed in (False, True):
+                if indexed:
+                    self.assertTrue(vecstore.ensure_vector_index(part))
+                hits, failure = retrieval._search_partition(part, {'slug': 'cos'}, 'test', 1, None, None)
+                self.assertIsNone(failure)
+                self.assertEqual(hits[0]['uid'], 'u0')
+
     def test_refine_factor_at_least_two(self):
         # 小于 2 会静默漏召回(实测 rf=1 时 400 条查询漏 17 条)
         self.assertGreaterEqual(vecstore.REFINE_FACTOR, 2)

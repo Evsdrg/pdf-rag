@@ -8,15 +8,16 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import quote
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from . import (agent_routes, bundle, config, doc_utils, document_import, ingest_lock, library, log_filters,
+from . import (agent_routes, archive_layout, archive_rules, bundle, config, doc_utils, document_import, ingest_lock, library, log_filters,
                provider_routes, provider_service, retrieval, vecstore)
 from .file_guard import data_guard
 
@@ -33,7 +34,7 @@ if config.MCP_INPROC:
     try:
         sys.path.insert(0, str(ROOT.parent))
         from server import mcp as _mcp          # noqa: E402
-        # stateless_http:十六个只读工具都不接收 Context,不使用 sampling/elicit/进度/订阅,
+        # stateless_http:只读工具都不接收 Context,不使用 sampling/elicit/进度/订阅,
         # 分页游标本身也是 HMAC 自包含的(见 agent_paging)。有状态会话不承载任何
         # 业务语义,只会让进程重启后客户端拿着旧 Mcp-Session-Id 收到 "Session not found"。
         # 关掉后每个 POST 自包含,重启/重连/多副本都不需要重新 initialize。
@@ -538,17 +539,115 @@ def sync_provider_documents(provider: str,
     return {"ok": True, "provider": provider, "started": True}
 
 
+def _require_attachment_request(token: str, request: Request | None) -> None:
+    _require_admin(token)
+    if request is not None and (request.query_params or request.headers.get("transfer-encoding")
+                                or request.headers.get("content-length", "0") != "0"):
+        raise HTTPException(400, "仅接受商品和附件标识，不接受查询参数或请求体")
+
+
+@app.get('/api/admin/archive')
+def get_archive_rules(x_admin_token: Annotated[str, Header()] = '') -> dict:
+    """只返回已登记存储根的名称，不公开主机绝对路径。"""
+    _require_admin(x_admin_token)
+    try:
+        return {'roots': list(doc_utils.external_roots()), 'rules': archive_rules.load().model_dump()}
+    except (ValueError, OSError):
+        raise HTTPException(503, '归档规则或存储根配置不可读') from None
+
+
+@app.put('/api/admin/archive')
+def put_archive_rules(payload: archive_rules.Rules, x_admin_token: Annotated[str, Header()] = '') -> dict:
+    """更新新文件的归档策略和厂家检索关系，不改动存量文件。"""
+    _require_admin(x_admin_token)
+    try:
+        archive_rules.save(payload)
+        return {'roots': list(doc_utils.external_roots()), 'rules': payload.model_dump()}
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except OSError:
+        raise HTTPException(503, '归档配置保存失败，请检查数据目录权限') from None
+
+
+class ArchiveDirectories(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    location: str = ''
+    category_ids: list[archive_rules.Identifier] = Field(default_factory=list, max_length=2000)
+    catalog_ids: list[Annotated[int, Field(gt=0, lt=2**31)]] = Field(default_factory=list, max_length=2000)
+    preview: bool = True
+
+
+@app.post('/api/admin/archive/directories')
+def archive_directories(payload: ArchiveDirectories, x_admin_token: Annotated[str, Header()] = '') -> dict:
+    """预建选定分类，仅显式传 catalog_ids 时读取商城分类，不创建厂家目录。"""
+    _require_admin(x_admin_token)
+    if not 1 <= len(payload.category_ids) + len(payload.catalog_ids) <= 2000:
+        raise HTTPException(422, '请选择 1–2000 个预设或立创分类')
+    try:
+        return archive_layout.directories(payload.location, payload.category_ids, payload.preview,
+                                          catalog_ids=payload.catalog_ids)
+    except library.LibraryError as exc:
+        raise HTTPException(503, '立创分类不可用，请检查来源开关或稍后重试') from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except OSError:
+        raise HTTPException(409, '目标目录不可用，请检查存储位置和权限') from None
+
+
+@app.get('/api/providers/{provider}/products/{product_id}/archive/{document_id}')
+def preview_provider_archive(provider: str, product_id: str, document_id: str,
+                             x_admin_token: Annotated[str, Header()] = '',
+                             x_archive_location: Annotated[str, Header()] = '',
+                             x_archive_category: Annotated[str, Header()] = '') -> dict:
+    """预览已选附件的归档位置，不下载 PDF，不更新绑定。"""
+    _require_admin(x_admin_token)
+    try:
+        return document_import.preview_document(provider, product_id, document_id,
+                                                location=x_archive_location, category=x_archive_category)
+    except library.LibraryError as exc:
+        raise HTTPException(exc.status, '无法获取商品归档信息' if exc.code.startswith('PROVIDER_') else str(exc)) from None
+    except (OSError, ValueError):
+        raise HTTPException(409, '无法预览归档位置，请检查目录及配置') from None
+
+
 @app.post("/api/providers/{provider}/products/{product_id}/import/{document_id}")
 def import_provider_document(provider: str, product_id: str, document_id: str,
-                             x_admin_token: Annotated[str, Header()] = "") -> dict:
+                             x_admin_token: Annotated[str, Header()] = "", request: Request = None,
+                             x_archive_location: Annotated[str, Header()] = '',
+                             x_archive_category: Annotated[str, Header()] = '') -> dict:
     """导入已列出的商品附件，仅对目标文档发起索引任务。"""
-    _require_admin(x_admin_token)
+    _require_attachment_request(x_admin_token, request)
     if _ingest_busy():
         raise HTTPException(409, "ingest 已在运行,请稍后重试")
     try:
-        return document_import.import_document(provider, product_id, document_id, spawn=_spawn_ingest)
+        return document_import.import_document(provider, product_id, document_id, spawn=_spawn_ingest,
+                                               location=x_archive_location, category=x_archive_category)
     except library.LibraryError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
+
+
+@app.post("/api/providers/{provider}/products/{product_id}/download/{document_id}",
+          response_class=Response, responses={
+              200: {"content": {"application/pdf": {"schema": {"type": "string", "format": "binary"}}},
+                    "headers": {"Content-Disposition": {"schema": {"type": "string"}}}},
+              403: {"description": "管理令牌无效"}, 404: {"description": "数据源不可用或附件已失效"},
+              413: {"description": "附件超过大小上限"}, 422: {"description": "链接不可用或未返回有效 PDF"},
+              503: {"description": "下载繁忙，请稍后重试"},
+          })
+def download_provider_document(provider: str, product_id: str, document_id: str,
+                               x_admin_token: Annotated[str, Header()] = "", request: Request = None) -> Response:
+    """仅下载已核验的商品 PDF，既不落盘也不入库；不受索引任务占用影响。"""
+    _require_attachment_request(x_admin_token, request)
+    try:
+        data, filename = document_import.download_document(provider, product_id, document_id)
+    except library.LibraryError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    fallback = filename if filename.isascii() else f"document-{document_id[:12]}.pdf"
+    return Response(data, media_type="application/pdf", headers={
+        "Content-Disposition": f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}",
+        "Access-Control-Expose-Headers": "Content-Disposition",
+        "Content-Encoding": "identity", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+    })
 
 
 def _spawn_daemon() -> None:

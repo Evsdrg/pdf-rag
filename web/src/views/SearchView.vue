@@ -6,7 +6,7 @@ import {
 import type { SelectOption } from 'naive-ui'
 import { useMessage } from 'naive-ui'
 import { useRoute, useRouter } from 'vue-router'
-import { docLabel, getCategories, parseExactFiles, searchDocs, searchMessages, pdfUrl } from '../api'
+import { docLabel, getCategories, parseExactFiles, searchDocs, searchMessages, searchOptions, pdfUrl } from '../api'
 import type { SearchHit, SearchResponse } from '../api'
 import PageDrawer from '../components/PageDrawer.vue'
 import StructuredEvidence from '../components/StructuredEvidence.vue'
@@ -24,9 +24,17 @@ const diagnostics = ref('')
 const timingSummary = ref('')
 const mode = ref('mixed')
 const rerank = ref(true)
+const autoRerank = ref<'policy' | 'on' | 'off'>('policy')
+const strategy = shallowRef<SearchResponse['strategy']>()
+const localOnly = computed(() => {
+  const flag = route.query.local_only
+  return Array.isArray(flag) ? flag.includes('true') : flag === 'true'
+})
+const options = computed(() => searchOptions(mode.value, rerank.value, autoRerank.value, localOnly.value))
 const structured = shallowRef(false)
 const topK = ref(8)
 const fileFilter = ref('')
+const manufacturer = ref('')
 const exactFiles = computed(() => parseExactFiles(route.query.files))
 const history = ref<string[]>(JSON.parse(localStorage.getItem('search_history') || '[]'))
 
@@ -59,13 +67,9 @@ watch(() => route.query, (params) => {
   results.value = []
   diagnostics.value = ''
   timingSummary.value = ''
+  strategy.value = undefined
   searched.value = false
   q.value = typeof params.query === 'string' ? params.query : ''
-  // 从「仅查本地」进入时，自动发起的第一次查询也不能调用嵌入或重排服务。
-  if (params.local_only === 'true') {
-    mode.value = 'fts'
-    rerank.value = false
-  }
   if (q.value && exactFiles.value !== undefined) void run(q.value)
 }, { immediate: true })
 onScopeDispose(() => inFlight?.abort())
@@ -122,17 +126,19 @@ async function run(query?: string) {
   }
   q.value = queryText
   searching.value = true
+  strategy.value = undefined
   timingSummary.value = ''
   inFlight?.abort()
   const ctrl = new AbortController()
   inFlight = ctrl
   try {
     const response = await searchDocs(
-      queryText, category.value || undefined, topK.value, mode.value, rerank.value,
-      fileFilter.value.trim() || undefined, 0, ctrl.signal, structured.value, exactFiles.value,
+      queryText, category.value || undefined, topK.value, options.value.mode, options.value.rerank,
+      fileFilter.value.trim() || undefined, 0, ctrl.signal, structured.value, exactFiles.value, manufacturer.value,
     )
     if (ctrl.signal.aborted) return
     results.value = response.results
+    strategy.value = response.strategy
     timingSummary.value = timingLabel(response)
     const structuredStatus = response.structured
     const statusLabels = {
@@ -198,7 +204,10 @@ function fileBase(file: string) {
             placeholder="限定文档:文件名含,如 QMC6309"
             clearable
             style="width: 200px"
+            @keyup.enter="run()"
           />
+          <n-input v-model:value="manufacturer" size="small" placeholder="厂家名称或别名" clearable
+            :input-props="{ 'aria-label': '限定厂家' }" style="width: 180px" @keyup.enter="run()" />
           <n-button type="primary" :loading="searching" @click="run()">搜索</n-button>
           <n-divider vertical style="height: 24px" />
           <span class="opt-lbl">条数</span>
@@ -210,17 +219,24 @@ function fileBase(file: string) {
             { label: '20', value: 20 },
           ]" />
           <span class="opt-lbl">模式</span>
-          <n-select v-model:value="mode" style="width: 130px" :options="[
-            { label: '混合 (BM25+向量)', value: 'mixed' },
-            { label: '仅全文 BM25', value: 'fts' },
-            { label: '仅语义向量', value: 'vector' },
-          ]" />
+          <n-select :value="options.mode" :disabled="localOnly" aria-label="检索模式" @update:value="mode = $event"
+            style="width: 168px" :options="[
+              { label: '混合 (BM25+向量)', value: 'mixed' },
+              { label: '自动选择', value: 'auto' },
+              { label: '仅全文 BM25', value: 'fts' },
+              { label: '仅语义向量', value: 'vector' },
+            ]" />
           <span class="opt-lbl">重排</span>
-          <n-switch v-model:value="rerank" />
+          <n-select v-if="options.mode === 'auto'" v-model:value="autoRerank" aria-label="自动模式重排"
+            style="width: 120px" :options="[
+              { label: '跟随策略', value: 'policy' }, { label: '开启', value: 'on' }, { label: '关闭', value: 'off' },
+            ]" />
+          <n-switch v-else :value="options.rerank" :disabled="localOnly" aria-label="重排" @update:value="rerank = $event" />
           <span class="opt-lbl">结构化扩展（实验）</span>
           <n-switch v-model:value="structured" aria-label="结构化扩展（实验）" />
         </n-space>
       </div>
+      <n-tag v-if="localOnly" type="info" size="small">仅查本地：固定全文检索，关闭重排</n-tag>
       <n-space v-if="exactFiles !== undefined" align="center" size="small" wrap>
         <span class="opt-lbl">精确限定手册:</span>
         <n-tag v-for="item in exactFiles" :key="item" size="small" closable
@@ -239,13 +255,19 @@ function fileBase(file: string) {
         <n-divider style="margin: 4px 0" />
       </template>
 
+      <n-space v-if="strategy" align="center" size="small" aria-live="polite">
+        <span class="opt-lbl">实际策略</span>
+        <n-tag size="small">意图 {{ strategy.intent }}</n-tag>
+        <n-tag size="small">模式 {{ strategy.mode }}</n-tag>
+        <n-tag size="small">重排{{ strategy.rerank ? '开启' : '关闭' }}</n-tag>
+      </n-space>
       <p v-if="diagnostics" class="diagnostics" role="status">{{ diagnostics }}</p>
       <p v-if="timingSummary" class="timing-summary" :title="timingFootnote" aria-live="polite">
         检索耗时：{{ timingSummary }}<span class="timing-note">{{ timingFootnote }}</span>
       </p>
       <n-spin :show="searching">
         <div v-if="!searched" class="hint">
-          <n-empty description="输入查询并搜索,将混合 BM25 全文 + 语义向量检索" />
+          <n-empty description="输入查询并搜索，可按类别、文件名或厂家限定范围" />
         </div>
         <template v-else>
           <div v-if="!results.length" class="hint">

@@ -183,7 +183,7 @@ search(query, mode=mixed):
 
 分区表建 `IvfFlat(nlist=16)` 索引,查询侧配 `refine_factor=2`。索引是**可选加速**:
 
-- 没有索引的老库照样能查,退化为全表暴力扫描(结果同样精确)
+- 无向量索引时显式按余弦距离精确扫描，与本项目创建的 IVF 一致。LanceDB 的无索引默认值是 L2，未归一化的向量可能因此在建索引前后改变排序。已有索引沿用自身度量，只有 `vector` 列上的向量索引才启用精算。
 - 查询侧只在 `has_vector_index()` 为真时才加 `refine_factor` —— 对暴力扫描加强化行为未定义
 - 普通增量按需创建缺失的索引，已有索引由 `optimize()` 增量刷新；`--rebuild-vectors` 则请求替换目标分区的索引。
 - 补建入口 `python tools/build_vec_index.py`

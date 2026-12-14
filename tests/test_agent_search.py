@@ -31,7 +31,7 @@ class DiagnosticsTest(unittest.TestCase):
     def test_successful_zero_vector_hits_is_not_degraded(self):
         part = MagicMock()
         part.schema.field.return_value.type.list_size = 3
-        part.search.return_value.limit.return_value.to_list.return_value = []
+        part.search.return_value.distance_type.return_value.limit.return_value.to_list.return_value = []
         degraded, diagnostics = [], {}
         with patch.object(library, "get_db", return_value=object()), \
              patch.object(vecstore, "select_partitions", return_value=[{"slug": "sample", "dim": 3}]), \

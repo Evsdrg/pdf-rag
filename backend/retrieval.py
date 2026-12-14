@@ -32,7 +32,7 @@ import time
 import httpx
 import pyarrow as pa
 
-from . import config, library, model_limits, model_outputs, query_lex, search_cache
+from . import config, library, model_limits, model_outputs, query_intent, query_lex, search_cache
 from .search_cache import SearchInvalidated, SearchSnapshot, search_snapshot
 from .doc_utils import product_label as _product_label
 from .windows import (active_terms as _active_terms, best_window as _best_window,
@@ -342,21 +342,23 @@ class _Candidates:
     * 全部命中块供片段跨块取窗口,因为表格常被切到与正文不同的块。
     """
 
-    __slots__ = ("scores", "rows", "chunks", "traces", "_best", "_peaks", "_rrf_k", "_bonus_rank")
+    __slots__ = ("scores", "rows", "chunks", "traces", "_best", "_peaks", "_rrf_k", "substring_rank")
 
-    def __init__(self, rrf_k: int, bonus_rank: int):
+    def __init__(self, rrf_k: int, bonus_rank: int, *, peak: bool | None = None):
         self.scores: dict[tuple, float] = {}
         self.rows: dict[tuple, dict] = {}
         self.chunks: dict[tuple, list[dict]] = {}
         self.traces: dict[tuple, dict] = {}
         self._best: dict[tuple, tuple[float, dict]] = {}
-        self._peaks = {} if config.get("page_peak_per_channel") else None
+        if peak is None:
+            peak = config.get("page_peak_per_channel")
+        self._peaks = {} if peak else None
         self._rrf_k = rrf_k
-        self._bonus_rank = bonus_rank
+        self.substring_rank = bonus_rank
 
     def add(self, row: dict, rank: int, bonus: bool = False, *, channel: str = "fts"):
         pk = (row["file"], int(row["page"]))
-        s = 1.0 / (self._rrf_k + (self._bonus_rank if bonus else rank))
+        s = 1.0 / (self._rrf_k + (self.substring_rank if bonus else rank))
         if self._peaks is None:
             self.scores[pk] = self.scores.get(pk, 0.0) + s
         else:
@@ -411,7 +413,6 @@ def _channel_substring(table, query: str, limit: int, category, file, cands, deg
     normalized_files = _normalize_files(files)
     if normalized_files == ():
         return
-    bonus_rank = config.get("substring_bonus_rank")
     for term in _model_tokens(query):
         try:
             found = _substring_recall(table, term, limit, query=query, category=category,
@@ -424,7 +425,7 @@ def _channel_substring(table, query: str, limit: int, category, file, cands, deg
             if _accepts(row, category, file, normalized_files):
                 # 第 0 名维持原有 bonus_rank 权重,其余按参数相关性排序名次平滑递减,
                 # 避免大手册命中 80 块全部同分、靠同页多块累加挤掉真正含参数页。
-                cands.add(row, bonus_rank + rank, channel="substring")
+                cands.add(row, cands.substring_rank + rank, channel="substring")
 
 
 def _entity_trace(result, uid: str, row: dict, seeds: dict[str, dict]) -> dict:
@@ -572,10 +573,11 @@ def _search_partition(part, meta: dict, query: str, limit: int, category, file,
                 f"检查「向量维度」配置(EmbedDimensions)是否与建库时一致")
         stage = "search"
         q = part.search(vec, query_type="vector")
-        # 有索引时补一道精确重算:IVF 只搜部分簇,不加 refine 会静默漏召回。
-        # 没索引的分区(旧库/建索引失败)退化为暴力扫描,本身是精确的,不加。
+        # 有索引时沿用索引声明的距离；无索引时 LanceDB 默认 L2，需与本项目 IVF 的余弦度量对齐。
         if vecstore.has_vector_index(part):
             q = q.refine_factor(vecstore.REFINE_FACTOR)
+        else:
+            q = q.distance_type(vecstore.VECTOR_DISTANCE)
         return _apply_filter(q, category, file, normalized_files).limit(limit).to_list(), None
     except SearchInvalidated:
         # 这次检索整体已过期,不能作为单分区嵌入失败降级为旧表上的其他结果。
@@ -990,14 +992,27 @@ def _recall_channels(table, query: str, limit: int, category, file, mode: str,
 
 
 def _search_uncached(table, query: str, category: str | None, top_k: int,
-                    mode: str, rerank: bool, file: str | None, max_per_doc: int,
+                    strategy: query_intent.Strategy, file: str | None, max_per_doc: int,
                     diag: dict, structured: bool, files: tuple[str, ...] | None):
     """执行一次完整召回与排序;返回是否符合原有结果缓存条件。"""
+    mode, rerank = strategy.mode, strategy.rerank
     degraded = diag["degraded"]
     timings = diag["timings_ms"]
-    cands = _Candidates(config.get("rrf_k"), config.get("substring_bonus_rank"))
+    bonus = config.get("substring_bonus_rank")
+    peak = strategy.peak if strategy.peak is not None else config.get("page_peak_per_channel")
+    cands = _Candidates(config.get("rrf_k"), bonus, peak=peak)
     limit = max(top_k * (config.get("cand_mult_category") if category
                          else config.get("cand_mult")), config.get("cand_floor"))
+    pool = max(top_k * config.get("rerank_pool_mult"), config.get("rerank_pool_floor"))
+    if file or files is not None:
+        pool = min(pool, max(top_k * _FILE_RERANK_POOL_MULT, _FILE_RERANK_POOL_FLOOR))
+    if strategy.pool_cap is not None:
+        pool = min(pool, max(top_k, strategy.pool_cap))
+    width = config.get("display_top_width")
+    if strategy.intent:
+        diag["tuning"] = {"page_peak_per_channel": peak, "substring_bonus_rank": bonus,
+                          "rerank_pool": pool if rerank else 0, "display_top_width": width,
+                          "candidate_limit": limit}
     _recall_channels(table, query, limit, category, file, mode, structured,
                      cands, degraded, diag, timings, files=files)
     if not cands:
@@ -1005,9 +1020,6 @@ def _search_uncached(table, query: str, category: str | None, top_k: int,
         return [], False
 
     t0 = time.perf_counter()
-    pool = max(top_k * config.get("rerank_pool_mult"), config.get("rerank_pool_floor"))
-    if file or files is not None:
-        pool = min(pool, max(top_k * _FILE_RERANK_POOL_MULT, _FILE_RERANK_POOL_FLOOR))
     ranked = cands.top(len(cands.scores))
     coverage = _EvidenceCoverage(query) if structured else None
     if structured:
@@ -1034,7 +1046,6 @@ def _search_uncached(table, query: str, category: str | None, top_k: int,
     if structured:
         picked = _cover_evidence(picked, cands, query, coverage)
     t0 = time.perf_counter()
-    width = config.get("display_top_width")
     expanded = (evidence.Bundles(cands.chunks, query, width=width, base=evidence_by_key)
                 if width > evidence_by_key.width else None)
     out = _build_results(picked, cands, rerank_scores, query, top_k, max_per_doc,
@@ -1045,7 +1056,7 @@ def _search_uncached(table, query: str, category: str | None, top_k: int,
 
 
 def _search(table, query: str, category: str | None = None, top_k: int = 5,
-            mode: str = "mixed", rerank: bool = True, file: str | None = None,
+            mode: query_intent.RequestMode = "mixed", rerank: bool | None = None, file: str | None = None,
             max_per_doc: int = 0, diagnostics: dict | None = None,
             structured: bool = False,
             files: list[str] | tuple[str, ...] | None = None) -> list[dict]:
@@ -1057,6 +1068,9 @@ def _search(table, query: str, category: str | None = None, top_k: int = 5,
     diag["cached"] = False
     max_per_doc = max_per_doc or config.get("max_per_doc")
     normalized_files = _normalize_files(files)
+    strategy = query_intent.resolve(query, mode, rerank, scoped=bool(file or normalized_files))
+    if strategy.intent:
+        diag["strategy"] = strategy.summary()
     if normalized_files == ():
         if structured:
             diag["structured"] = {"enabled": True, "status": "empty"}
@@ -1067,8 +1081,8 @@ def _search(table, query: str, category: str | None = None, top_k: int = 5,
     # 已替换的句柄可能连 version 都读不了;构造键之后还须在入队锁内再次校验。
     search_cache.check_epoch(epoch)
     t0 = time.perf_counter()
-    ckey = _cache_key(table, query, category, top_k, mode, rerank, file, max_per_doc,
-                      structured, normalized_files)
+    ckey = _cache_key(table, query, category, top_k, strategy.mode, strategy.rerank, file, max_per_doc,
+                      structured, normalized_files) + (strategy,)
     cache = search_cache.results
     ttl = config.get("query_cache_ttl")
     cached, future, leader = cache.acquire(ckey, epoch, ttl=ttl)
@@ -1088,7 +1102,7 @@ def _search(table, query: str, category: str | None = None, top_k: int = 5,
 
     try:
         out, cacheable = _search_uncached(
-            table, query, category, top_k, mode, rerank, file, max_per_doc, diag,
+            table, query, category, top_k, strategy, file, max_per_doc, diag,
             structured, normalized_files)
         capacity = config.get("query_cache_size") if ttl > 0 and cacheable and not diag["degraded"] else 0
         cache.publish(ckey, future, (out, _diagnostics_snapshot(diag)), capacity=capacity)
@@ -1098,7 +1112,7 @@ def _search(table, query: str, category: str | None = None, top_k: int = 5,
         raise
 
 
-def _timing_record(diag: dict, mode: str, rerank: bool, structured: bool) -> dict:
+def _timing_record(diag: dict, mode: str, rerank: bool | None, structured: bool) -> dict:
     """供汇总工具消费的计时记录。
 
     只保留阶段耗时、缓存与调用计数、模式开关;不含 query 文本、文件名、正文或服务地址。
@@ -1111,8 +1125,9 @@ def _timing_record(diag: dict, mode: str, rerank: bool, structured: bool) -> dic
         "stages_ms": {key: value for key, value in timings.items() if key != "total"},
         "cached": bool(diag.get("cached")),
         "degraded": list(diag.get("degraded") or []),
-        "mode": mode,
-        "rerank": bool(rerank),
+        "mode": diag.get("strategy", {}).get("mode", mode),
+        "rerank": diag.get("strategy", {}).get("rerank", True if rerank is None else rerank),
+        **({"intent": diag["strategy"]["intent"], "requested_mode": mode} if "strategy" in diag else {}),
         "structured": bool(structured),
         "embedding_cache_hits": upstream.get("embedding_cache_hits", 0),
         "embedding_cache_misses": upstream.get("embedding_cache_misses", 0),
@@ -1124,7 +1139,7 @@ def _timing_record(diag: dict, mode: str, rerank: bool, structured: bool) -> dic
 
 
 def search(table, query: str, category: str | None = None, top_k: int = 5,
-           mode: str = "mixed", rerank: bool = True, file: str | None = None,
+           mode: query_intent.RequestMode = "mixed", rerank: bool | None = None, file: str | None = None,
            max_per_doc: int = 0, diagnostics: dict | None = None,
            structured: bool = False,
            files: list[str] | None = None, *, snapshot: SearchSnapshot | None = None) -> list[dict]:

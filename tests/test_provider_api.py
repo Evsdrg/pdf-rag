@@ -93,7 +93,7 @@ class ProviderAPITest(unittest.TestCase):
         sources = {item["name"]: item for item in self.client.get("/api/providers").json()["providers"]}
         self.assertFalse(sources["lcsc"]["enabled"])
         self.assertEqual(sources["lcsc"]["capabilities"], ["search", "product", "price_stock", "attachments",
-                                                          "download", "import", "sync"])
+                                                          "download", "import", "sync", "catalogs", "filter"])
         self.assertEqual(sources["fixture"]["capabilities"], ["search", "product", "price_stock", "attachments"])
         with patch.object(source, "list_attachments", side_effect=AssertionError("online method forbidden")):
             result = provider_service.documents("lcsc", " c123 ", local_only=True)
@@ -157,6 +157,71 @@ class ProviderAPITest(unittest.TestCase):
             provider_service.documents("lcsc", "C999")
         self.assertEqual(error.exception.code, "PROVIDER_PRODUCT_NOT_FOUND")
 
+    def test_catalog_paging_filters_and_optional_price_calls(self):
+        from backend import api_models
+        source = self.register_lcsc(Mock(side_effect=AssertionError('no network')))
+        rows = [dict(catalog_id=i, name=str(i), path='MCU > '+str(i), leaf=True) for i in (11, 22)]
+        with patch.object(source, 'catalogs', return_value={'catalogs': rows}):
+            url = '/api/providers/lcsc/catalogs'
+            page = self.client.get(url, params={'match': 'MCU', 'limit': 1}).json()
+            api_models.CatalogResponse.model_validate(page, strict=True)
+            self.assertTrue(page['truncated'])
+            params = {'match': 'MCU', 'cursor': page['next_cursor']}
+            self.assertEqual(self.client.get(url, params=params).json()['catalogs'], rows[1:])
+            params['leaf'] = True
+            self.assertEqual(self.client.get(url, params=params).json()['error']['code'], 'INVALID_CURSOR')
+        url = '/api/providers/lcsc/filter'
+        param = {'catalog_id': 11, 'brands': [41, 42], 'params': ['精度<=±0.5℃', 'VDD=3V,5V'],
+                 'packages': ['SMD,4x4mm', 'LQFP-48'], 'facets': True, 'min_price': '0.02'}
+        facets = dict(brands=[], standards=[], arranges=[], params=[dict(
+            code='param_1', name='精度', values=['项' * 60 for _ in range(2000)])])
+        with patch.object(source, 'filter_products', return_value=dict(
+                candidates=[], capped=False, total=0, has_more=False, facets=facets)) as fetch:
+            r = self.client.get(url, params=param)
+            self.assertEqual(r.status_code, 200)
+            self.assertLessEqual(len(r.content), 32000)
+            data = api_models.FilterResponse.model_validate(r.json(), strict=True)
+            self.assertTrue(data.facets_truncated)
+            self.assertEqual(data.warnings[0].code, 'FACETS_TRUNCATED')
+            for name, value in param.items():
+                self.assertEqual(fetch.call_args.kwargs[name], value)
+            for invalid in ({}, {'query': 'X', 'limit': 0}, {'catalog_id': 22, 'sort': 4}):
+                self.assertEqual(self.client.get(url, params=invalid).status_code, 400)
+            self.assertEqual(fetch.call_count, 1)
+        with patch.object(source, 'get_product_detail', return_value=ProductDetail(
+                'lcsc', 'C1', 'A123', attributes={'param': {'VDD': '3V'}})), \
+                patch.object(source, 'get_price_stock') as price:
+            data = self.client.get('/api/providers/lcsc/products/C1?include_price=false').json()
+            price.assert_not_called()
+            self.assertEqual(data['detail']['attributes']['param']['VDD'], '3V')
+            self.assertIsNone(data['price_stock'])
+
+    def test_keyword_paging_and_filter_quotes_are_from_their_own_list_responses(self):
+        from backend import api_models
+        calls = Counter()
+
+        def handler(request):
+            endpoint = request.url.path.rsplit('/', 1)[-1]
+            calls[endpoint] += 1
+            item = _search_product(totalStockNumber=0, priceList=[
+                dict(startNumber=100, endNumber=-1, price=0.15),
+                dict(startNumber=5, endNumber=99, price=0.25)])
+            return httpx.Response(200, json=_success(dict(total=500, productList=[item])))
+
+        self.register_lcsc(handler)
+        prefix = '/api/providers/lcsc/'
+        data = self.client.get(prefix + 'search', params=dict(query='ABC-1', page=2, limit=10)).json()
+        result = api_models.ProductSearchResponse.model_validate(data, strict=True)
+        self.assertEqual((result.page, result.limit, result.total, result.capped, result.has_more),
+                         (2, 10, 500, True, True))
+        self.assertNotIn('stock_quantity', data['candidates'][0])  # /search 的零值不能作为库存
+        self.assertEqual(result.warnings[0].code, 'LCSC_TOTAL_CAPPED')
+        data = self.client.get(prefix + 'filter', params=dict(catalog_id=544, preorder=True)).json()
+        candidate, = api_models.FilterResponse.model_validate(data, strict=True).candidates
+        self.assertEqual((candidate.stock_quantity, candidate.first_tier_price,
+                          candidate.first_tier_minimum_quantity, candidate.currency), (0, '0.25', 5, 'CNY'))
+        self.assertEqual(calls, {'search': 1, 'list': 1})
+
     def test_provider_search_preserves_all_ambiguous_candidates(self):
         response = self.client.get("/api/providers/fixture/search", params={"query": "LM358"})
         self.assertEqual(response.status_code, 200)
@@ -187,6 +252,9 @@ class ProviderAPITest(unittest.TestCase):
                 return httpx.Response(200, json=_success({"productList": items}))
             if path == "/phone/p/sign-ABC-1":
                 return httpx.Response(200, json=_success({**_detail(), "pdfUrl": ""}))
+            if path == '/phone/p/catalog/brand/list':
+                return httpx.Response(200, json=_success({'catalogList': [
+                    {'catalogId': 544, 'catalogName': 'Semiconductors'}]}))
             if path == "/phone/p/product/list":
                 item = {"code": "C123456", "totalStockNumber": 7, "priceList": []}
                 return httpx.Response(200, json=_success({"productList": [item]}))
@@ -220,6 +288,7 @@ class ProviderAPITest(unittest.TestCase):
         self.assertEqual(len(local), 1)
         self.assertTrue(local[0]["exists"])
         self.assertEqual(calls, {"/phone/p/product/search": 1, "/phone/p/sign-ABC-1": 1,
+                                 "/phone/p/catalog/brand/list": 1,
                                  "/phone/p/product/list": 1, "/101.html": 2,
                                  "/product/showProductPDFAndPCB": 2, "/files/ABC-1.pdf": 1})
 

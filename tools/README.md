@@ -58,6 +58,8 @@ uv run python eval_retrieval.py --mode fts --no-rerank --page-peak-per-channel -
 
 `--display-top-width 1200` 可单独对照前两条展示扩窗；`--legacy-snippet` 只用代表块的前 400 字符评分，不改重排输入。重排池比较用 `--rerank-pool-mult 4 --rerank-pool-floor 24` 和 `--rerank-pool-mult 8 --rerank-pool-floor 64`。**只有启用重排时池大小才有效；省略 `--no-rerank` 会发送候选正文；使用 `mixed` 或 `vector` 会发送查询。**
 
+`--dataset <path>` 选择同样包含 `query/expect/must_contain` 的 JSON 题集。`--mode auto` 逐题决定检索方式，`--rerank` / `--no-rerank` 可强制覆盖。自动策略可能发送查询，即使传了 `--no-rerank`。`records[].strategy` 是生效路径，`effective_tuning` 为检索预算和权重，`result_bytes` 为底层命中列表的 JSON 字节量，并非完整 MCP 消息或 token。先用获准的独立题库与分区，不要把私有库当作多供应商评测的输入。
+
 不传的调参选项沿用当前配置。JSON 的 `tuning` 记录生效值，`records` 含逐题的 `candidates` 和 `search_ms`。`timing.total_ms` 汇总检索 p50、p95 和最大值，含首查，不含评分阶段的整页核对。评测关闭结果缓存，但不强制清空查询向量缓存。对照须保持同一索引、题集及其它参数，并同时检查 `degraded_queries` 和 `timing.upstream`。
 
 ### 关系题随手册改名迁移（仅 v2）

@@ -82,6 +82,24 @@ class QueryExperienceTest(unittest.TestCase):
         self.assertEqual(self.get('grep', pattern='VDD', files='')['total'], 0)
         self.assertEqual(self.mcp('grep', pattern='VDD', files=[])[1]['total'], 0)
 
+    def test_auto_is_opt_in_and_explains_real_mode_across_transports(self):
+        lookup = dict(query='VDD_IO', mode='auto', files=[self.name])
+        with patch.object(retrieval, '_post_retry', side_effect=AssertionError('local lookup')) as post:
+            data = self.get('search', **lookup, detail='compact')
+            self.assertEqual(data['strategy'], dict(intent='lookup', mode='fts', rerank=False))
+            self.assertEqual(self.mcp('search', **lookup, detail='compact'), (False, data))
+            scoped = self.get('evidence', query='supply voltage', files=[self.name], mode='auto')
+            self.assertEqual(scoped['strategy'], dict(intent='parameter', mode='fts', rerank=False))
+            self.assertTrue(scoped['evidence'][0]['source_verified'])
+            self.assertEqual(self.mcp('find_evidence', query='supply voltage', files=[self.name], mode='auto'),
+                             (False, scoped))
+            self.assertNotIn('strategy', self.get('evidence', query='supply voltage', files=[self.name]))
+            debug = self.get('search', **lookup, detail='debug')
+            self.assertEqual(debug['debug']['requested_mode'], 'auto')
+            self.assertEqual(debug['debug']['mode'], 'fts')
+            self.assertTrue(debug['cached'])
+            post.assert_not_called()
+
     def test_part_resolution_does_not_promote_a_similar_model(self):
         with patch.object(provider_service, 'search', side_effect=AssertionError('no provider selected')):
             part = self.get('resolve-part', query='abc123')

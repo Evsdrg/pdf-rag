@@ -69,6 +69,15 @@ class EvalTuningTest(unittest.TestCase):
                                               substring_bonus_rank=5, rerank_pool_floor=64,
                                               rerank_pool_mult=8, snippet_width=900))
 
+    def test_auto_reports_actual_route_instead_of_assuming_reranking(self):
+        with patch.object(eval_retrieval, 'load_queries', return_value=[
+                dict(query='QA812', expect=['test.pdf'], must_contain=['2.75 V'])]) as load:
+            result = self.evaluate('--mode', 'auto', '--dataset', 'custom.json', rerank=True)
+        load.assert_called_once_with(Path('custom.json'))
+        self.assertIsNone(result['rerank'])
+        self.assertEqual(result['records'][0]['strategy'], dict(intent='lookup', mode='fts', rerank=False))
+        self.assertEqual(result['degraded_queries'], 0)
+
     def test_legacy_only_changes_scoring_not_reranking_references_or_next_run(self):
         with patch.object(retrieval, '_call_reranker', return_value=[.9]) as rank:
             legacy = self.evaluate('--legacy-snippet', rerank=True)

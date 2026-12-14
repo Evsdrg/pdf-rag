@@ -7,7 +7,7 @@ import {
 import type { DataTableColumns, SelectOption } from 'naive-ui'
 import PageDrawer from '../components/PageDrawer.vue'
 import {
-  docLabel, getCategories, getExtractReport, getFiles, getOcrHealth, getSWR, pdfUrl,
+  docLabel, fileKeywordMatcher, getCategories, getExtractReport, getFiles, getOcrHealth, getSWR, pdfUrl,
   reingestFiles, type ExtractReportItem, type FileEntry, type OcrHealth,
 } from '../api'
 
@@ -104,16 +104,8 @@ function merge(list: FileEntry[], report: ExtractReportItem[]): Row[] {
 }
 
 const filtered = computed(() => {
-  const k = keyword.value.trim().toLowerCase()
-  return files.value.filter((f) => {
-    if (onlySuspect.value && !f.suspect) return false
-    if (!k) return true
-    return (
-      f.file.toLowerCase().includes(k) ||
-      (f.model_no || '').toLowerCase().includes(k) ||
-      (f.c_id || '').toLowerCase().includes(k)
-    )
-  })
+  const matches = fileKeywordMatcher(keyword.value)
+  return files.value.filter((f) => (!onlySuspect.value || f.suspect) && matches(f))
 })
 
 const suspectCount = computed(() => files.value.filter((f) => f.suspect).length)
@@ -165,7 +157,15 @@ const columns = computed<DataTableColumns<Row>>(() => [
   {
     // 型号为空时(如按系列命名的 Markdown)回退显示派生的产品/系列名
     title: '型号', key: 'model_no', width: 190,
-    render: (r) => r.model_no || r.product || '',
+    render: (r) => {
+      const model = r.model_no || r.product || ''
+      const names = [...new Set([r.manufacturer, r.current_manufacturer].filter(Boolean))].join(' → ')
+      const aliases = r.manufacturer_aliases?.join('、')
+      if (!names && !aliases) return model
+      return h('div', [model, h('div', {
+        style: 'color: #a6adc8; font-size: 12px', title: aliases ? `别名：${aliases}` : undefined,
+      }, names || aliases)])
+    },
   },
   {
     title: '文件', key: 'file', ellipsis: { tooltip: true },
@@ -211,7 +211,7 @@ const columns = computed<DataTableColumns<Row>>(() => [
         style="width: 200px"
         @update:value="load"
       />
-      <n-input v-model:value="keyword" placeholder="筛选:文件名 / 型号 / C编号" clearable style="width: 260px" />
+      <n-input v-model:value="keyword" placeholder="文件名 / 型号 / C编号 / 厂家或别名" clearable style="width: 300px" />
       <div class="flag">
         <n-switch v-model:value="onlySuspect" size="small" />
         <span>只看提取异常</span>

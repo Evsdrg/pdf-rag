@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
-import { NAlert, NButton, NCollapse, NCollapseItem, NEmpty, NInput, NPopconfirm, NSpin, NSwitch, NTag, useMessage } from 'naive-ui'
+import { NAlert, NButton, NCollapse, NCollapseItem, NEmpty, NInput, NPopconfirm, NSpin, NSwitch, NTabPane, NTabs, NTag, useMessage } from 'naive-ui'
+import ArchiveSettings from '../components/settings/ArchiveSettings.vue'
 import SettingField from '../components/settings/SettingField.vue'
 import { commonNames, matchesSetting, sectionOf, sections } from '../components/settings/catalog'
 import { useSettings } from '../composables/useSettings'
@@ -9,6 +10,9 @@ import { useSettings } from '../composables/useSettings'
 const { payload, specs, draft, loading, saving, error, dirtyNames, update, revert, load, save, reset } = useSettings()
 const message = useMessage()
 const page = ref<HTMLElement | null>(null)
+const tab = ref('general')
+const archiveDirty = ref(false)
+const hasDraft = computed(() => archiveDirty.value || !!dirtyNames.value.length)
 const active = shallowRef('common')
 const query = shallowRef('')
 const changedOnly = shallowRef(false)
@@ -79,22 +83,24 @@ function toggleVariables(value: boolean) {
   localStorage.setItem('settings_show_var', value ? '1' : '0')
 }
 function beforeUnload(event: BeforeUnloadEvent) {
-  if (!dirtyNames.value.length) return
+  if (!hasDraft.value) return
   event.preventDefault()
   event.returnValue = ''
 }
 onMounted(() => window.addEventListener('beforeunload', beforeUnload))
 onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
-onBeforeRouteLeave(() => !dirtyNames.value.length || window.confirm('有未保存的配置改动，确定离开并丢弃草稿吗？'))
+onBeforeRouteLeave(() => !hasDraft.value || window.confirm('有未保存的配置改动，确定离开并丢弃草稿吗？'))
 </script>
 
 <template>
   <div ref="page" class="settings-page">
     <header class="page-header">
       <div><h2>配置中心</h2><p>按任务查找设置，不必逐项翻阅参数。</p></div>
-      <div class="header-tools"><span>显示变量名</span><NSwitch :value="showVariables" size="small" aria-label="显示变量名" @update:value="toggleVariables" /></div>
+      <div v-if="tab === 'general'" class="header-tools"><span>显示变量名</span><NSwitch :value="showVariables" size="small" aria-label="显示变量名" @update:value="toggleVariables" /></div>
     </header>
 
+    <NTabs v-model:value="tab" type="line" pane-style="padding-top: 18px">
+    <NTabPane name="general" :tab="dirtyNames.length ? `运行参数（${dirtyNames.length} 项未保存）` : '运行参数'" display-directive="show">
     <div class="search-bar">
       <NInput v-model:value="query" clearable placeholder="搜索设置，例如：并发、OCR、模型、超时…" :input-props="{ 'aria-label': '搜索配置' }" />
       <NButton :type="changedOnly ? 'primary' : 'default'" :secondary="changedOnly" @click="toggleChanged">未保存 {{ dirtyNames.length }}</NButton>
@@ -145,6 +151,11 @@ onBeforeRouteLeave(() => !dirtyNames.value.length || window.confirm('有未保�
         <NButton type="primary" :loading="saving" :disabled="!dirtyNames.length" @click="saveDraft">保存全部改动</NButton>
       </div>
     </footer>
+    </NTabPane>
+    <NTabPane name="archive" :tab="archiveDirty ? '手册归档（未保存）' : '手册归档'" display-directive="show:lazy">
+      <ArchiveSettings @dirty="archiveDirty = $event" />
+    </NTabPane>
+    </NTabs>
   </div>
 </template>
 

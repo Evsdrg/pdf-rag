@@ -96,6 +96,9 @@ class Provider:
             names.append("import")
         if self.supports_sync:
             names.append("sync")
+        for name, method in (("catalogs", "catalogs"), ("filter", "filter_products")):
+            if callable(getattr(self, method, None)):
+                names.append(name)
         return tuple(names)
 
     def exact_product_id(self, query: str) -> str | None:

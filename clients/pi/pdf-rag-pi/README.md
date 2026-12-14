@@ -1,6 +1,6 @@
 # pdf-rag-pi
 
-pi 编码 agent 的原生接入包，注册 **16 个只读** `pdf_rag_*` 工具，与 MCP 同名。手册检索和料号解析使用 `/api/v2`，数据源列表和商品查询使用 `/api/providers`。
+pi 原生扩展，注册与 MCP 同名的 **18 个只读** `pdf_rag_*` 工具。手册查询走 `GET /api/v2/*`，商品查询走 `GET /api/providers/*`，不提供归档管理、附件预览、下载、导入或修改索引的工具。**只读不等于离线**：以下“本地”指 PDF-RAG 服务不再请求商城或模型，pi 本身仍需连接该服务。
 
 ## 安装与配置
 
@@ -10,42 +10,51 @@ export PDF_RAG_URL=http://127.0.0.1:8100
 export PDF_RAG_TIMEOUT_MS=60000
 ```
 
-`typebox` 和 pi SDK 由宿主供给，`fetch` 使用 Node 内置实现，无需安装运行依赖。此版要求支持 `/api/v2/*` 的后端，不静默回退旧响应。
+默认地址如上，超时默认 30000 毫秒。`typebox` 和 pi SDK 由宿主提供，使用 Node 内置 `fetch`，无需安装运行依赖。需配套支持以下路由的后端，不回退旧协议。
 
-## 工具
+## 手册查询怎么选
 
-### 型号和数据源
+| 目的 | 工具与下一步 |
+|---|---|
+| 找原文或符号 | `pdf_rag_grep` 查本地索引。`match_mode="literal"` 查 `AT+MODE`，`symbol` 查 `VDD_IO`（下划线与空白等价），默认 `regex` 才使用 `flex_separator`。按页聚合，匹配数含索引重复。 |
+| 确认型号、商品号与手册 | `pdf_rag_resolve_part(query=...)` 默认本地，显式指定 `provider` 才查商城。`resolution=exact` 不表示手册唯一，还要看 `manual_resolution`。核对厂商、后缀和同序的 `files`、`file_versions`。 |
+| 找少量证据 | `pdf_rag_find_evidence` 默认本地 `fts`、`rerank=false`，返回 1–5 条（默认 3）。`model_no` 是确切型号；遇 `MANUAL_AMBIGUOUS`，按 `manuals` 确认一份再用 `files` 重查。`source_verified` 仅核对版本和页号；`include_context=true` 回读命中及相邻页，比对 `snippet_match`，可能联网 OCR。 |
+| 探索问题 | `pdf_rag_search` 默认 `mixed` 并重排，返回 1–20 条（默认 5）。`detail` 三档：`compact` 省略评分、计时等诊断；`standard` 默认，含分数和计时；`debug` 另含实际模式和诊断。重排分不是正确率。 |
+| 核对原文 | `pdf_rag_read_page` 读 PDF 物理页或 Markdown 一级标题页（从 1 开始）；`pdf_rag_read_pages` 一次最多 50 页，如 `1,3-5`。`pdf_rag_get_outline` 取目录，`section_id` 交给 `pdf_rag_read_section`；无目录用 `grep`。读页和读节可能联网 OCR，整次 `max_chars=0` 用服务配置，也可传 256–12000。 |
+| 核对图表 | `pdf_rag_render_page` 本地渲染 PDF，不调 OCR，返回原生 JPEG。可传左上至右下归一化坐标 `clip=[x0,y0,x1,y1]`。 |
+| 看范围和状态 | `pdf_rag_list_categories`、`pdf_rag_list_files`、`pdf_rag_status` 查看本地类别、已索引文件和覆盖情况，不探测上游。 |
 
-- `pdf_rag_list_providers`：无参数，列出数据源、启用状态和能力，不探测上游。
-- `pdf_rag_resolve_part`：必填 `query`，可选 `limit`（1–30）和字符串 `provider`。省略 `provider` 只查本地；仅在需要在线查询时显式传 `provider="lcsc"`。有多个候选时需核实具体型号和商品编号。
-- `pdf_rag_provider_search`、`pdf_rag_provider_part`：在线搜索已启用的数据源、读取指定商品详情。
-- `pdf_rag_provider_documents`：默认查询附件和本地绑定；传 `local_only=true` 和明确的商品编号只查本地绑定。工具不自动下载或入库。
+`search` 和 `find_evidence` 都支持 `mode="fts"`（全文）、`mixed`（混合）、`vector`（向量）和 `auto`（自动）。`auto` 返回 `strategy.intent`、`strategy.mode`、`strategy.rerank`。两者默认都不启用实验性 `structured` 扩展。
 
-### 检索和核对
+- `search` 省略 `rerank` 或传 `null` 时，只有 `auto` 动态决定是否重排，其他模式仍为 `true`；显式布尔值优先。
+- `find_evidence` 即使用 `auto`，也默认不重排；传 `rerank=true` 才开启。**关闭重排不等于关闭向量请求**，`mixed`、`vector` 和 `auto` 仍可能联网。只走本地检索用 `mode="fts", rerank=false`，且不回读上下文。
+- `list_files`、`search`、`grep`、`find_evidence` 可传 `manufacturer="TI"`，按本地原厂、别名或现厂家精确匹配，与其余条件取交集。别名双向等价；A 被 B 收购后，查 B 可找到 A 的手册，查 A 不包含 B 自有产品。筛选本身不联网。`resolve_part` 不接收此参数，候选缺厂家且原厂唯一时回填 `manufacturer`。
+- `search`、`find_evidence` 和 `grep` 的 `files` 为最多 50 个精确逻辑路径，原样保留 `external/` 或 `external/@roots/<根名>/` 前缀。省略不限，`[]` 表示零命中（REST `files=`）；`search` 和 `grep` 的 `file` 是路径子串，不是精确路径。
 
-- `pdf_rag_find_evidence`：必填 `query`，可选 `model_no`、`category`、`files`、`top_k`（1–5）、布尔值 `include_context`。默认 `mode="fts"`、`rerank=false`、`structured=false`。`source_verified` 只核对原件版本和页号；`snippet_match` 默认 `not_checked`，传 `include_context=true` 才比对命中页文字。
-- `pdf_rag_search`：按问题检索候选页，保留 `mode="mixed"`、`rerank=true`、`structured=false` 的默认行为；`detail` 可选 `standard`（默认）、`compact`、`debug`。它和 `find_evidence` 均支持 `mode="fts"`（全文）、`"mixed"`（混合）、`"vector"`（向量），可独立选择重排和实验性实体扩展。
-- `pdf_rag_grep`：按页聚合匹配。`match_mode="regex"`（默认）沿用 `flex_separator`；`"literal"` 精确匹配字面串；`"symbol"` 按字面匹配但视下划线和空白为等价。
-- `pdf_rag_read_page`、`pdf_rag_read_pages`、`pdf_rag_get_outline`、`pdf_rag_read_section`：读单页、多页、目录和章节。
-- `pdf_rag_render_page`：本地渲染 PDF，返回原生图片块，不调用 OCR。查看图片需要宿主和模型支持。
-- `pdf_rag_list_categories`、`pdf_rag_list_files`、`pdf_rag_status`：查看类别、分页文件列表、本地状态和 OCR 最近真实调用，不探测上游。
+## 商城查询
 
-`resolve_part` 的 `resolution=exact` 只确认型号或编号。手册另看 `manual_resolution` 和截断前的 `manual_count`，`file_versions` 与 `files` 同序。`find_evidence` 返回 `MANUAL_AMBIGUOUS` 时不会给出证据；按 `manuals` 核对厂商和版本后，用 `files` 指定确切的一份手册重查，不要默认选第一份或跨版本组合条件和值。
+先用 `pdf_rag_list_providers()` 查看启用状态和能力，不探测上游。以下操作按需联网，`provider` 取返回的名称（例如 `lcsc`）。
 
-`search`、`find_evidence` 和 `grep` 的 `files` 是最多 50 个库内精确路径。省略表示不限定文件，`files: []` 明确表示空范围（REST `files=`），不会查全库。`search` 和 `grep` 仍可用 `file` 按路径字面子串筛选。
+1. 按型号或关键词查候选用 `pdf_rag_provider_search`，默认 30 条；`stock=true` 只看现货。
+2. 按条件选型先用 `pdf_rag_provider_catalogs`，可用 `match`、`leaf=true` 找末级分类，`limit` 1–100、默认 30。把 `catalog_id` 传给 `pdf_rag_provider_filter`，或直接传 `query`，也可两者并用。筛选默认 10 条、仅现货；`preorder=true` 包含可预订商品。
+3. 先传 `facets=true` 查看选项，再用品牌 ID `brands`、封装 `packages`、包装 `arrange` 和参数表达式 `params` 筛选。`brands`、`packages`、`params` 三个数组各最多 30 项，REST 使用重复键，保留单项中的逗号。价格上下限 `min_price`、`max_price` 传非负十进制字符串。`facets_truncated` 表示仅展示部分选项。
+4. `provider_search`、`provider_filter` 都可传 `limit` 1–30、`page` 1–150 和 `sort`：0 综合、1/2 价格升/降、6 销量、8/9 库存降/升。立创用 `has_more` 判断是否可继续翻页，`capped` 提醒总数或页数受限。条件筛选可直接比较 `stock_quantity`、`first_tier_price`、`first_tier_minimum_quantity` 和 `currency`，未知不等于零。
+5. 确认 `product_id` 后用 `pdf_rag_provider_part` 读详情；`include_price=false` 跳过额外的价格和库存请求。`pdf_rag_provider_documents` 列出附件和本地绑定，`kind` 为 `all`（默认）、`spec` 或 `cert`。传 `local_only=true` 和确切商品编号只查本地，在线来源关闭时也可用。
+
+列附件不会访问原厂或下载文件。`external=true` 只表示原厂链接，不表示禁止下载，也不保证能下载。管理员可在 Web / REST 按 `product_id` 和 `document_id` 选择「仅下载」或「下载并索引」。若原厂返回网页等非 PDF 内容，服务不保存，仍可在 Web 选择「打开原厂链接」。
 
 ## 续读与引用
 
-文本结果在 `content` 返回 JSON，结构保留在 `details`。`truncated=true` 只说明结果不完整。**仅当有非空 `next_cursor` 时**，将它作为 `cursor` 传回，其他参数不变。`search` 可能返回 `continuation.type="refine_query"`；这时应细化查询或缩小文件范围后重查，不是翻页。
+`content` 中只有一个 `schema_version=2` JSON 文本块，页图另有图片块；`details` 保留宿主使用的解析结果。检查 `warnings` 和 `degraded`。只有非空 `next_cursor` 才能作为 `cursor` 续读，其他条件保持不变。`continuation.type="refine_query"` 表示应缩小范围重查，不要构造游标。
 
-`snippet` 是候选片段，不保证包含答案。引用前核对型号、条件、单位和原文。`read_page`、`read_pages`、`read_section`、`render_page` 均可传 `expected_md5`，取同一文件的 `snippet_ref.index_md5` 或 `grep` 命中页的 `index_md5`。若返回 **HTTP 409 `SOURCE_CHANGED`**，请重索引后重新检索；不要去掉校验重试，也不能混引新旧版本。更多示例见 [技能说明](skills/pdf-rag/SKILL.md) 和 [协议说明](../../../docs/MCP-PROTOCOL.md)。
+`snippet` 仅供定位。回读或看图时，将同一文件的 `snippet_ref.index_md5` 或 `grep` 页的 `index_md5` 传给 `expected_md5`。收到 **409 `SOURCE_CHANGED`** 就停止引用，请重索引后重新检索；不要去掉校验重试。核对型号、条件、单位和原文，引用给出文件及页码。更多示例见[技能说明](skills/pdf-rag/SKILL.md)。
 
 ## 离线测试
 
-Node 24 及以上可直接用内置测试运行器；无需先安装 pi SDK 或 TypeBox，也不要从该目录运行 `pnpm test`：
+Node 24 及以上可在仓库根目录直接运行，无需先安装 pi SDK 或 TypeBox：
 
 ```bash
 node --experimental-strip-types --test clients/pi/pdf-rag-pi/tests/adapter.test.mjs
 ```
 
-测试用临时模块、TypeBox/宿主替身和 `fetch` 替身，验证 16 个只读工具的注册、参数和路由，以及空文件范围、续读提示、原件版本冲突和图片载荷。不调用模型或实际服务。
+测试使用临时模块以及宿主、TypeBox 和 `fetch` 替身，覆盖注册与路由、自动模式、重复数组、空文件范围、续读、版本冲突和图片载荷，不请求实际服务。
