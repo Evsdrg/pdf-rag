@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -670,6 +671,14 @@ class LCSCProviderTest(unittest.TestCase):
         with self.assertRaises(ProviderRequestError):
             provider.download_attachment("https://vendor.example/file.pdf", 20)
         provider.close()
+
+    def test_client_ignores_socks_proxy_env(self):
+        with patch.dict(os.environ, {"ALL_PROXY": "socks5://127.0.0.1:1080"}):
+            with LCSCClient(
+                transport=httpx.MockTransport(lambda request: httpx.Response(200, content=b"ok")),
+                retries=0,
+            ) as client:
+                self.assertEqual(client.get_bytes("https://atta.szlcsc.com/file.pdf", 20), b"ok")
 
 
 if __name__ == "__main__":

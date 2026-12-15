@@ -64,6 +64,7 @@ class LCSCClient:
         self._http_client = http_client or httpx.Client(
             timeout=self.timeout,
             follow_redirects=False,
+            trust_env=False,
             transport=transport,
             headers={"User-Agent": "pdf-rag-lcsc-provider/1.0"},
         )
