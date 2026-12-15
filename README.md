@@ -8,7 +8,7 @@
 
 ```text
 浏览器       → Web UI（Vue 3，由后端托管）
-MCP 客户端   → /mcp/（18 个只读 pdf_rag_* 工具）
+MCP 客户端   → /mcp/（20 个只读工具 + 单附件导入 pdf_rag_provider_import）
 Web / pi     → /api/v2/*（手册查询与读取）及 /api/providers（可选元器件数据源）
 管理接口     → /api/*（索引、配置、数据包和统计）
                     │
@@ -26,8 +26,10 @@ uv run run_backend.py       # http://127.0.0.1:8100
 ```
 
 1. 将 PDF/Markdown 手册放入 `pdf/`，或设置 `PDF_ROOT`。打开 Web「索引状态」，手动触发**增量索引**。
-2. 可选：立创附件默认存入 `data/external/`，也可由服务端通过 `EXTERNAL_ROOTS_JSON` 登记[命名存储根](DEPLOY.md#21-准备配置)。管理员在「配置中心 → 手册归档」设置分类和厂家目录，在「元器件数据源」选定附件，预览路径后确认导入并索引。「仅下载」只保存到本机。
+2. 可选：设 `LCSC_ENABLED=1` 后在「元器件数据源」选附件，预览或直接导入。默认存入 `data/external/`，也支持[命名存储根](DEPLOY.md#21-准备配置)。「仅下载」只保存到本机。管理员可在「配置中心 → 手册归档」更改规则。
 3. 在「检索测试」查询，或通过 MCP / REST [从型号查到可引用的原文](docs/MCP-PROTOCOL.md#1-从型号查到原文)。
+
+**手册权限**：未设置令牌时默认信任能访问服务的用户，允许导入单份附件。需要鉴权时给服务端设置 `MANUAL_TOKEN`，客户端配置一次 `X-Manual-Token` 请求头；只配了 `ADMIN_TOKEN` 的旧部署仍要求管理头。详见[升级与鉴权](docs/CONFIGURATION.md#单份手册的访问权限)。这不是全站鉴权，勿把整个服务直接暴露到公网。
 
 已有索引时，`pdf_rag_resolve_part` 默认只查本地。确认候选后把 `files` 传给 `pdf_rag_find_evidence`，默认走全文和型号子串、不重排，并核验原件。普通 `pdf_rag_search` 默认混合检索并重排，只查本地要同时指定 `mode="fts"` 和 `rerank=false`。新建索引仍需可用的嵌入服务；密钥只放在环境层，详见[配置说明](docs/CONFIGURATION.md)。
 
@@ -66,6 +68,9 @@ backend/
   main.py              应用装配、管理、统计与原文件
   agent_routes.py      手册查询与读取路由（/api/v2）
   provider_routes.py   元器件数据源只读路由（/api/providers）
+  manual_access.py     单份手册的部署策略和请求授权
+  manual_service.py    归档选项、预览和定向导入
+  manual_delegate.py   独立 MCP 跨容器时委托给唯一写入后端
   api_models.py        REST 查询响应、错误与页图的 OpenAPI 声明
   agent_api.py         共享响应、错误、诊断与参数边界
   agent_tasks.py       型号/商品号解析与原件核验

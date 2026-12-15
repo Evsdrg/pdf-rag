@@ -1,7 +1,8 @@
 import { computed, onScopeDispose, ref, shallowReactive, shallowRef, watch } from 'vue'
 import {
-  downloadProviderDocument, filterProvider, getArchive, getProviderDocuments, getProviderProduct, importProviderDocument,
-  previewProviderDocument, providerExternalUrl, searchProvider, type ArchiveChoice, type ArchivePreview,
+  downloadProviderDocument, filterProvider, getArchive, getArchiveOptions, getProviderDocuments, getProviderProduct,
+  importProviderDocument, manualPolicy, previewProviderDocument, providerExternalUrl, searchProvider,
+  type ArchiveChoice, type ArchivePreview, type ManualAccess, type ManualAuth,
   type ApiWarning, type ProviderAttachment, type ProviderConditions, type ProviderDocumentBinding,
   type ProviderDocumentKind, type ProviderDocumentsResponse, type ProviderProductPage, type ProviderSort,
   type ProviderSummary,
@@ -271,7 +272,7 @@ export function useProviderSearch(message: Messages, save = savePdf) {
     }
   })
 
-  async function importDocument(item: ProviderAttachment | ProviderDocumentBinding, adminToken: string, choice?: ArchiveChoice) {
+  async function importDocument(item: ProviderAttachment | ProviderDocumentBinding, auth: ManualAuth, choice?: ArchiveChoice) {
     const target = selected.value
     if (!target || importing.value || refreshing.value || !item.document_id) return
     // 只接受当前选择返回的对象。待索引的本地绑定即使上游清单不可用，也可以重试。
@@ -279,11 +280,10 @@ export function useProviderSearch(message: Messages, save = savePdf) {
       if (!target.documents.local_documents.includes(item) || !item.exists || item.indexed) return
       choice = undefined
     } else if (!canImportAttachment(target, item)) return
-    if (!adminToken.trim()) return message.warning('导入需要填写 ADMIN_TOKEN')
     importing.value = item.document_id
     try {
       const { provider, provider_product_id: id } = target.item
-      const status = await importProviderDocument(provider, id, item.document_id, adminToken, choice)
+      const status = await importProviderDocument(provider, id, item.document_id, auth, choice)
       if (selected.value !== target) return
       if (!status.ok) return message.error('导入失败')
       if ((status.provider && status.provider !== provider) || (status.product_id && status.product_id !== id)
@@ -301,16 +301,15 @@ export function useProviderSearch(message: Messages, save = savePdf) {
     }
   }
 
-  async function downloadDocument(item: ProviderAttachment, adminToken: string) {
+  async function downloadDocument(item: ProviderAttachment, auth: ManualAuth) {
     const target = selected.value
     if (!target || downloading.value || !item.document_id || !isCurrentAttachment(target, item)) return
-    if (!adminToken.trim()) return message.warning('仅下载需要填写 ADMIN_TOKEN')
     downloading.value = item.document_id
     const controller = new AbortController()
     download = controller
     try {
       const { provider, provider_product_id: id } = target.item
-      const file = await downloadProviderDocument(provider, id, item.document_id, adminToken, controller.signal)
+      const file = await downloadProviderDocument(provider, id, item.document_id, auth, controller.signal)
       if (selected.value !== target || target.localOnly || controller.signal.aborted) return
       save(file)
       message.success('已请求浏览器保存 PDF，未导入资料库')
@@ -328,10 +327,16 @@ export function useProviderSearch(message: Messages, save = savePdf) {
     search, clearSearch, turnPage, lookupLocal, selectProduct, importDocument, downloadDocument, refreshLocalDocuments }
 }
 
-/** 归档是立创在线附件的可选操作。管理令牌和已加载的选择项只在本页面有效。 */
+/** 手册令牌只在当前页面有效，不能从同步或规则编辑的管理令牌推导。 */
 export function useProviderArchive(search: ReturnType<typeof useProviderSearch>, message: Messages) {
   const { selected, provider, importing, refreshing } = search
-  const adminToken = ref('')
+  const manualAccess = shallowRef<ManualAccess>()
+  const manualToken = ref('')
+  const policy = computed(() => manualPolicy(manualAccess.value))
+  const manualReady = computed(() => policy.value.mode === 'trusted'
+    || (policy.value.mode === 'token' && !!manualToken.value.trim()))
+  const manualAuth = computed<ManualAuth>(() => manualAccess.value === undefined
+    ? manualToken.value : { ...manualAccess.value, token: manualToken.value })
   const location = ref<string | null>(null)
   const category = ref<string | null>(null)
   const choices = shallowRef<{
@@ -357,22 +362,26 @@ export function useProviderArchive(search: ReturnType<typeof useProviderSearch>,
     cancelPreview()
   }
 
-  watch(provider, () => { adminToken.value = '' }, { flush: 'sync' })
-  watch(adminToken, clearChoices, { flush: 'sync' })
+  watch([provider, manualAccess], () => { manualToken.value = '' }, { flush: 'sync' })
+  watch([provider, manualAuth], clearChoices, { flush: 'sync' })
   watch(selected, () => { category.value = null }, { flush: 'sync' })
   watch([selected, () => selected.value?.localOnly, location, category, refreshing, importing], cancelPreview, { flush: 'sync' })
-  onScopeDispose(clearChoices)
+  onScopeDispose(() => {
+    manualToken.value = ''
+    clearChoices()
+  })
 
   async function loadChoices() {
     if (provider.value !== 'lcsc' || loading.value || importing.value) return
-    if (!adminToken.value.trim()) return message.warning('加载归档选项需要填写 ADMIN_TOKEN')
     clearChoices()
     const request = loadRequest = new AbortController()
+    const auth = manualAuth.value
     loading.value = true
     try {
-      const data = await getArchive(adminToken.value, request.signal)
+      const rules = typeof auth === 'string'
+        ? checkArchiveConfig(await getArchive(auth, request.signal)).rules
+        : await getArchiveOptions(auth, request.signal)
       if (request.signal.aborted) return
-      const { rules } = checkArchiveConfig(data)
       const locations = locationOptions(rules)
       choices.value = { locations, categories: categoryOptions(rules),
         defaultLabel: locations.find(item => item.value === rules.default_location)?.label }
@@ -387,7 +396,6 @@ export function useProviderArchive(search: ReturnType<typeof useProviderSearch>,
     const target = selected.value
     if (!target || provider.value !== 'lcsc' || importing.value || refreshing.value || loading.value
         || !canImportAttachment(target, item)) return
-    if (!adminToken.value.trim()) return message.warning('预览归档路径需要填写 ADMIN_TOKEN')
     const choice = { location: location.value || undefined, category: category.value || undefined }
     if ((choice.location && !choices.value?.locations.some(option => option.value === choice.location))
         || (choice.category && !choices.value?.categories.some(option => option.value === choice.category))) {
@@ -398,7 +406,7 @@ export function useProviderArchive(search: ReturnType<typeof useProviderSearch>,
     previewing.value = item.document_id
     try {
       const result = await previewProviderDocument(provider.value, target.item.provider_product_id, item.document_id,
-        adminToken.value, choice, request.signal)
+        manualAuth.value, choice, request.signal)
       if (request.signal.aborted) return
       if (!relativePath(result.file)) throw new Error('未收到有效的相对路径')
       preview.value = { ...result, item, choice }
@@ -411,9 +419,9 @@ export function useProviderArchive(search: ReturnType<typeof useProviderSearch>,
 
   function confirmPreview(item: ProviderAttachment) {
     if (preview.value?.item !== item) return
-    return search.importDocument(item, adminToken.value, preview.value.choice)
+    return search.importDocument(item, manualAuth.value, preview.value.choice)
   }
 
-  return { adminToken, location, category, choices, loading, previewing, preview,
+  return { manualAccess, manualToken, policy, manualReady, manualAuth, location, category, choices, loading, previewing, preview,
     loadChoices, clearChoices, previewDocument, cancelPreview, confirmPreview }
 }

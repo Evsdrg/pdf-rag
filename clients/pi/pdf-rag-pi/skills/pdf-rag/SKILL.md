@@ -1,11 +1,11 @@
 ---
 name: pdf-rag
-description: 查阅已索引的元器件 PDF/Markdown 手册，核对引脚、参数、寄存器、封装和订购型号；按需查商城商品、库存、价格或按参数选型。
+description: 查阅已索引的元器件 PDF/Markdown 手册，核对引脚、参数、寄存器、封装和订购型号；按需查商城商品、库存、价格或按参数选型，预览归档目标并在明确授权后导入手册。
 ---
 
 # 元器件手册库检索
 
-这里的 18 个 `pdf_rag_*` 工具只读手册和商品信息，不下载或入库。**只读不等于离线**。以下“本地”指 PDF-RAG 服务不再访问外部模型或商城。查工作区代码或文档请用宿主自带的 `grep`/`read`。
+21 个 `pdf_rag_*` 工具中，20 个只读，只有 `pdf_rag_provider_import` 会下载并索引手册。**只读不等于离线**。以下“本地”指 PDF-RAG 服务不再访问外部模型或商城。查工作区代码或文档请用宿主自带的 `grep`/`read`。
 
 ## 先选工具
 
@@ -27,12 +27,20 @@ description: 查阅已索引的元器件 PDF/Markdown 手册，核对引脚、�
 
 ## 需要商品信息时
 
-1. `pdf_rag_list_providers()` 只查启用状态和能力。已知商品号且只找本地手册时，用 `pdf_rag_provider_documents(provider="lcsc", product_id="C123", local_only=true)`。其余商城查询需要联网。
+1. `pdf_rag_list_providers()` 本地查看启用状态、能力及顶层 `manual_access`。已知商品号且只找本地手册时，用 `pdf_rag_provider_documents(provider="lcsc", product_id="C123", local_only=true)`。搜索、筛选和在线列附件需要联网。
 2. 按型号找商品用 `pdf_rag_provider_search`，`stock=true` 限现货。按参数选型先用 `pdf_rag_provider_catalogs(provider="lcsc", match="电阻", leaf=true)` 获取商城分类，不要把本地手册类别当 `catalog_id`。
 3. 调 `pdf_rag_provider_filter`，至少给 `catalog_id` 或 `query` 之一，先传 `facets=true` 找选项。用返回的品牌 ID `brands`、封装 `packages`、包装 `arrange` 和 `params` 表达式筛选，如 `params=["阻值=10kΩ", "功率>=100mW"]`，以实际分面名称、单位和值为准。数组各最多 30 项，不拆开封装名内的逗号。`facets_truncated=true` 时先缩小范围。筛选默认仅现货；`preorder=true` 包含预订。价格用字符串，如 `max_price="0.10"`。
 4. 搜索和筛选用 `page`（1–150）翻页；`sort` 为 0 综合、1/2 价格升/降、6 销量、8/9 库存降/升。确认商品号后用 `pdf_rag_provider_part` 查详情，不需要价格和库存就传 `include_price=false`。`pdf_rag_provider_documents` 的 `kind` 可选 `all`、`spec`、`cert`。商品页不能替代规格书；只对确认过的已索引路径继续查证据。
 
-列附件只查商城列表和本地绑定，不访问原厂、不下载。`external=true` 只标明链接来源，不能据此判断能否下载。需要取件时，可向管理员提供 `product_id` 和 `document_id`，由其在 Web / REST 选择「仅下载」或「下载并索引」。不要承诺能从网页中提取 PDF。
+列附件只查商城列表和本地绑定，不访问原厂、不下载。`external=true` 只标明链接来源，不能据此判断能否下载。不要承诺能从网页中提取 PDF。
+
+## 用户要求预览或导入手册时
+
+1. 先看 `manual_access` 的 `mode`、`header`、`available`。`trusted` 无需令牌；`token` 模式由部署者在 pi 客户端环境配置 `PDF_RAG_MANUAL_TOKEN` 和可选的 `PDF_RAG_MANUAL_TOKEN_HEADER`（默认 `X-Manual-Token`，旧服务可用 `X-Admin-Token`）。仅归档选项、预览、导入使用此配置。不可用或鉴权失败就停止，提示检查部署，**不要索取、读取、打印或在参数里传令牌**。
+2. 从 `provider_documents` 确认商品及附件，使用原样的 `provider`、`product_id`、`document_id`（64 位小写十六进制）。不要猜 ID、传链接或使用文件路径。若已绑定可用手册，优先核对现有索引。
+3. 本地只读的 `pdf_rag_archive_options(limit=50, cursor="")` 列出目标。`limit` 范围 1–100；每页重复 `default_location` 和 `locations`，只有 `categories` 分页。按 `primary`、`secondary` 确认后取 `id`，需要续页就传非空 `next_cursor`。可选 `location` 取 `locations` 中的位置，`category` 取分类 ID，均可留空；非空限 1–48 个 ASCII 字母数字、`_` 或 `-`。不要混用商城分类或索引路径。
+4. 需要确认存放路径时用 `pdf_rag_provider_preview`，只读但可能联网。用户只要求查询或预览时不要导入。附件或位置有歧义时先核对。
+5. **仅用户明确要求入库时**调用 `pdf_rag_provider_import`，走默认归档可跳过选项和预览。这是唯一写操作，可能联网下载并启动索引，不支持仅下载或管理操作。`ingest_started` 不代表 `indexed`；`pending_indexing` 表示附件已关联但索引待重试。超时或结果不明先用 `provider_documents(local_only=true)` 核对，不自动重试。
 
 ## 从候选页到可引用的原文
 

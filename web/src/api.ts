@@ -325,10 +325,11 @@ async function post<T>(path: string, body?: unknown): Promise<T> {
   return r.json() as Promise<T>
 }
 
-async function postWithHeader<T>(path: string, header: string, value: string): Promise<T> {
-  const r = await fetch(BASE + path, { method: 'POST', headers: { [header]: value } })
-  if (!r.ok) throw await apiError(r)
-  return r.json() as Promise<T>
+// 带令牌的请求只允许访问本站固定接口，不跟随跳转，也不缓存授权结果。
+async function protectedRequest(path: string, init: RequestInit) {
+  const response = await fetch(BASE + path, { ...init, mode: 'same-origin', redirect: 'error', cache: 'no-store' })
+  if (!response.ok) throw await apiError(response)
+  return response
 }
 
 async function del<T>(path: string): Promise<T> {
@@ -529,6 +530,18 @@ export interface ArchiveRules {
 }
 
 export interface ArchiveConfig { roots: string[]; rules: ArchiveRules }
+export interface ArchiveOptions {
+  default_location: string
+  locations: string[]
+  categories: { id: string; primary: string; secondary: string }[]
+}
+interface ArchiveOptionsPage extends ArchiveOptions {
+  schema_version: 2
+  count: number
+  total: number
+  truncated: boolean
+  next_cursor: string | null
+}
 export interface ArchiveChoice { location?: string; category?: string }
 export interface ArchivePreview { file: string; warnings: string[]; reused: boolean }
 export interface ArchiveDirectories { directories: string[]; created: number }
@@ -539,10 +552,7 @@ async function archiveRequest<T>(adminToken: string, method: 'GET' | 'PUT' | 'PO
   const headers: Record<string, string> = { 'X-Admin-Token': adminToken }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   const path = method === 'POST' ? '/admin/archive/directories' : '/admin/archive'
-  const response = await fetch(BASE + path, {
-    method, headers, body: JSON.stringify(body), redirect: 'error', cache: 'no-store', signal,
-  })
-  if (!response.ok) throw await apiError(response)
+  const response = await protectedRequest(path, { method, headers, body: JSON.stringify(body), signal })
   return response.json() as Promise<T>
 }
 
@@ -689,6 +699,41 @@ export interface ProviderInfo {
   capabilities?: string[]
 }
 
+export interface ManualAccess {
+  mode: 'trusted' | 'token'
+  header: string | null
+  available: boolean
+}
+
+// 字符串只表示没有声明 manual_access 的旧服务。新服务即使指定管理头也走精简选项接口。
+export type ManualAuth = string | (ManualAccess & { token?: string })
+
+const reservedManualHeader = /^x-(?:(?:archive|forwarded|original|http|mcp)-|(?:real-ip|request-id|rewrite-url|method-override|requested-with|admin-token)$)/i
+
+export function manualPolicy(access?: ManualAccess) {
+  if (access === undefined) return { mode: 'token', header: 'X-Admin-Token' } as const
+  // 只有明确可用且格式正确的策略才能授权；空值或未知模式不能降级到管理头。
+  if (access?.available === true) {
+    const { mode, header } = access
+    if (mode === 'trusted' && header === null) return { mode, header } as const
+    if (mode === 'token' && typeof header === 'string' && (header === 'X-Admin-Token'
+        || (header.length <= 64 && /^X-[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(header) && !reservedManualHeader.test(header)))) {
+      return { mode, header } as const
+    }
+  }
+  return { mode: 'unavailable', header: null } as const
+}
+
+function manualHeaders(auth: ManualAuth): Record<string, string> {
+  const policy = manualPolicy(typeof auth === 'string' ? undefined : auth)
+  if (policy.mode === 'unavailable') throw new Error('手册访问配置错误，请联系管理员')
+  if (policy.mode === 'trusted') return {}
+  const token = typeof auth === 'string' ? auth : auth.token
+  if (!token?.trim()) throw new Error(policy.header === 'X-Admin-Token' ? '请填写 ADMIN_TOKEN' : '请填写手册访问令牌')
+  if (/[\r\n\0]/.test(token)) throw new Error('手册访问令牌格式无效')
+  return { [policy.header]: token }
+}
+
 export type ProviderSort = 0 | 1 | 2 | 6 | 8 | 9
 export type ProviderDocumentKind = 'all' | 'spec' | 'cert'
 
@@ -727,7 +772,39 @@ export interface ProviderProductPage {
   warnings?: ApiWarning[]
 }
 
-export const getProviders = () => get<{ providers: ProviderInfo[] }>('/providers')
+export const getProviders = () => get<{ providers: ProviderInfo[]; manual_access?: ManualAccess }>('/providers', undefined, 'no-store')
+
+/** 各页重复返回位置，仅分类分页。所有页成功后才发布，避免导入时误用不完整的选项。 */
+export async function getArchiveOptions(auth: ManualAuth, signal?: AbortSignal): Promise<ArchiveOptions> {
+  const headers = manualHeaders(auth)
+  const categories: ArchiveOptions['categories'] = []
+  const seen = new Set<string>()
+  let cursor = ''
+  for (;;) {
+    signal?.throwIfAborted()
+    const params = new URLSearchParams({ limit: '100' })
+    if (cursor) params.set('cursor', cursor)
+    const response = await protectedRequest('/providers/archive-options?' + params, { method: 'GET', headers, signal })
+    const page: ArchiveOptionsPage = await response.json()
+    const { default_location, locations, next_cursor } = page
+    if (page.schema_version !== 2 || !Array.isArray(locations) || !locations.includes(default_location)
+        || locations.some(id => typeof id !== 'string' || !archiveId.test(id))
+        || !Array.isArray(page.categories) || page.count !== page.categories.length
+        || page.categories.some(row => typeof row?.id !== 'string' || !archiveId.test(row.id)
+          || typeof row.primary !== 'string' || typeof row.secondary !== 'string')) {
+      throw new Error('归档选项格式无效')
+    }
+    categories.push(...page.categories)
+    if (next_cursor === null && !page.truncated && categories.length === page.total) {
+      return { default_location, locations, categories }
+    }
+    if (!page.truncated || !page.count || categories.length >= page.total || typeof next_cursor !== 'string'
+        || !next_cursor || seen.has(next_cursor)) throw new Error('归档选项分页无效，请重新加载')
+    seen.add(next_cursor)
+    cursor = next_cursor
+  }
+}
+
 export function searchProvider(provider: string, query: string, limit = 30, page = 1, sort: ProviderSort = 0, stock = false) {
   const params = new URLSearchParams({ query, limit: String(limit) })
   // 默认查询仍可交给只接受 query、limit 的旧数据源。
@@ -794,10 +871,9 @@ function attachmentName(disposition: string) {
 
 /** 只向本站提交附件标识，不携带上游 URL，也不跟随重定向转发令牌。 */
 async function requestProviderDocument(action: 'download' | 'import' | 'archive', provider: string, productId: string,
-  documentId: string, adminToken: string, signal?: AbortSignal, choice?: ArchiveChoice) {
-  if (!adminToken.trim()) throw new Error(`${action === 'download' ? '仅下载' : '导入'}需要填写 ADMIN_TOKEN`)
+  documentId: string, auth: ManualAuth, signal?: AbortSignal, choice?: ArchiveChoice) {
   if ([provider, productId, documentId].some((id) => !id.trim() || id === '.' || id === '..')) throw new Error('附件标识无效')
-  const headers: Record<string, string> = { 'X-Admin-Token': adminToken }
+  const headers = manualHeaders(auth)
   if (action !== 'download' && choice) {
     for (const [name, id] of [['X-Archive-Location', choice.location], ['X-Archive-Category', choice.category]] as const) {
       if (!id) continue
@@ -806,16 +882,12 @@ async function requestProviderDocument(action: 'download' | 'import' | 'archive'
     }
   }
   const path = `/providers/${encodeURIComponent(provider)}/products/${encodeURIComponent(productId)}/${action}/${encodeURIComponent(documentId)}`
-  const response = await fetch(BASE + path, {
-    method: action === 'archive' ? 'GET' : 'POST', headers, redirect: 'error', cache: 'no-store', signal,
-  })
-  if (!response.ok) throw await apiError(response)
-  return response
+  return protectedRequest(path, { method: action === 'archive' ? 'GET' : 'POST', headers, signal })
 }
 
 export async function downloadProviderDocument(provider: string, productId: string, documentId: string,
-  adminToken: string, signal?: AbortSignal) {
-  const response = await requestProviderDocument('download', provider, productId, documentId, adminToken, signal)
+  auth: ManualAuth, signal?: AbortSignal) {
+  const response = await requestProviderDocument('download', provider, productId, documentId, auth, signal)
   if (response.status !== 200 || !/^application\/pdf(?:\s*;|$)/i.test(response.headers.get('Content-Type') ?? '')) {
     throw new Error('未返回完整的 PDF 文件')
   }
@@ -835,17 +907,22 @@ export function providerExternalUrl(item: ProviderAttachment): string | undefine
     // 无效链接仅显示附件名。
   }
 }
-export const syncProviderDocuments = (provider: string, adminToken: string) =>
-  postWithHeader<{ ok: boolean; started: boolean }>(
-    `/providers/${encodeURIComponent(provider)}/sync`, 'X-Admin-Token', adminToken)
+export async function syncProviderDocuments(provider: string, adminToken: string) {
+  if (!adminToken.trim()) throw new Error('同步索引需要填写 ADMIN_TOKEN')
+  if (!provider.trim() || provider === '.' || provider === '..') throw new Error('数据源标识无效')
+  const response = await protectedRequest(`/providers/${encodeURIComponent(provider)}/sync`, {
+    method: 'POST', headers: { 'X-Admin-Token': adminToken },
+  })
+  return response.json() as Promise<{ ok: boolean; started: boolean }>
+}
 export async function previewProviderDocument(provider: string, productId: string, documentId: string,
-  adminToken: string, choice?: ArchiveChoice, signal?: AbortSignal) {
-  const response = await requestProviderDocument('archive', provider, productId, documentId, adminToken, signal, choice)
+  auth: ManualAuth, choice?: ArchiveChoice, signal?: AbortSignal) {
+  const response = await requestProviderDocument('archive', provider, productId, documentId, auth, signal, choice)
   return response.json() as Promise<ArchivePreview>
 }
 export async function importProviderDocument(provider: string, productId: string, documentId: string,
-  adminToken: string, choice?: ArchiveChoice) {
-  const response = await requestProviderDocument('import', provider, productId, documentId, adminToken, undefined, choice)
+  auth: ManualAuth, choice?: ArchiveChoice) {
+  const response = await requestProviderDocument('import', provider, productId, documentId, auth, undefined, choice)
   return response.json() as Promise<{
     ok: boolean; provider?: string; product_id?: string; document_id?: string
     file: string; indexed: boolean; ingest_started: boolean;

@@ -1,4 +1,4 @@
-"""只读 MCP 适配：与 REST 共用领域校验和响应，文本只发送一份 JSON。"""
+"""MCP 适配：与 REST 共用领域校验和响应，文本只发送一份 JSON。"""
 import json
 import os
 import sys
@@ -6,25 +6,26 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastmcp import FastMCP
+from fastmcp.server.dependencies import get_context, get_http_request
 from fastmcp.tools.base import ToolResult
 from fastmcp.utilities.types import Image
 from pydantic import Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from backend import agent_api, agent_images, agent_tasks
+from backend import agent_api, agent_images, agent_tasks, config, manual_access, manual_delegate, manual_service
 
-mcp = FastMCP("pdf-rag", instructions="""只读元器件手册库，不查工作区。以下工具均以 pdf_rag_ 开头：
+mcp = FastMCP("pdf-rag", instructions="""元器件手册库，不查工作区。工具均以 pdf_rag_ 开头，仅 provider_import 写库：
 已知原文或符号用 grep；型号/商品号先 resolve_part，核对 manual_resolution，歧义时确认版本再用 files 限定一份手册。找证据用 find_evidence，探索问题用 search。
 片段和分数只供定位。用 file/page 回读 read_page，图表用 render_page；把 snippet_ref.index_md5 或 grep 的 index_md5 传给 expected_md5。SOURCE_CHANGED 时停止引用，重索引后再查。引用注明文件、页码、条件和单位。
-只读不等于离线：本地检索用 mode=fts、rerank=false、不回读上下文。mixed/vector/auto 可能请求查询向量，重排和 OCR 也可能联网。auto 看 strategy 的 intent、mode、rerank。商城先查 list_providers，仅按需联网，不下载。
+只读不等于离线：本地检索用 mode=fts、rerank=false、不回读上下文。mixed/vector/auto 可能请求查询向量，重排和 OCR 也可能联网。auto 看 strategy 的 intent、mode、rerank。商城先查 list_providers，按需联网。仅在明确要求入库时用 provider_documents 的附件 ID 导入；不要索取令牌。
 结果为 schema_version=2 JSON；检查 warnings/degraded。仅有 next_cursor 时保持条件用 cursor 续读；refine_query 要缩小范围重查。""")
 
 
-def _tool(title: str, *, online: bool):
+def _tool(title: str, *, online: bool, write: bool = False):
     # openWorldHint 表示可能访问上游，而不是这次请求一定联网。
     return mcp.tool(title=title, output_schema=None,
-                    annotations={"readOnlyHint": True, "openWorldHint": online})
+                    annotations={"readOnlyHint": not write, "openWorldHint": online})
 
 
 def _arg(description: str, **constraints):
@@ -54,6 +55,9 @@ Coord = Annotated[float, Field(json_schema_extra={"minimum": 0, "maximum": 1})]
 Rect = Annotated[list[Coord], Field(json_schema_extra={"minItems": 4, "maxItems": 4})]
 Provider = Annotated[str, _arg("list_providers 返回的名称", minLength=1)]
 ProductID = Annotated[str, _arg("确切商品编号，非型号", minLength=1)]
+DocumentID = Annotated[str, _arg("provider_documents 的附件 ID", pattern="^[0-9a-f]{64}$")]
+Location = Annotated[str, _arg("位置 ID；留空用默认", pattern="^[A-Za-z0-9_-]{0,48}$")]
+ArchiveCategory = Annotated[str, _arg("预设分类 ID；留空自动", pattern="^[A-Za-z0-9_-]{0,48}$")]
 PartLimit = Annotated[int, _arg("候选数上限", minimum=1, maximum=30)]
 ProviderPage = Annotated[int, _arg("商城页码", minimum=1, maximum=150)]
 Sort = Annotated[int, _arg("0 综合，1/2 价格升/降，6 销量，8/9 库存降/升", enum=[0, 1, 2, 6, 8, 9])]
@@ -175,7 +179,7 @@ def pdf_rag_status() -> ToolResult:
 
 @_tool("元器件数据源", online=False)
 def pdf_rag_list_providers() -> ToolResult:
-    """列出数据源、启用状态和能力，不探测上游。"""
+    """列出来源、启用状态、能力和手册权限 manual_access，不探测上游。"""
     return _call(agent_api.provider_list)
 
 
@@ -202,6 +206,45 @@ def pdf_rag_provider_documents(provider: Provider, product_id: ProductID,
     """默认联网列出商城附件和本地绑定，不访问原厂、不下载。external=true 仅标明链接来源；用已索引路径查证据。"""
     return _call(agent_api.provider_documents, provider=provider, product_id=product_id,
                  local_only=local_only, kind=kind)
+
+
+def _manual(action: str, **kwargs) -> dict:
+    # 不能把 HTTP 请求上下文丢失当成 stdio，也不能让一个请求的凭据留给下一个。
+    transport = get_context().transport
+    try:
+        request = get_http_request()
+    except RuntimeError:
+        if transport not in (None, "stdio"):
+            raise manual_access.Forbidden("没有可验证的手册请求") from None
+        request = None
+    credentials = manual_access.authorize(request, stdio=transport == "stdio")
+    if config.MCP_MANUAL_BACKEND:
+        return manual_delegate.call(action, credentials, **kwargs)
+    function = {"options": manual_service.archive_options, "preview": manual_service.preview,
+                "import": manual_service.import_one}[action]
+    return function(**kwargs)
+
+
+@_tool("归档选项", online=False)
+def pdf_rag_archive_options(limit: Limit = 50, cursor: Cursor = "") -> ToolResult:
+    """列出可选位置和预设分类 ID。默认归档无需先调用。"""
+    return _call(_manual, action="options", limit=limit, cursor=cursor)
+
+
+@_tool("预览归档", online=True)
+def pdf_rag_provider_preview(provider: Provider, product_id: ProductID, document_id: DocumentID,
+                             location: Location = "", category: ArchiveCategory = "") -> ToolResult:
+    """预览选中附件的库内路径和复用情况，可能查商城，不取 PDF、不写库。"""
+    return _call(_manual, action="preview", provider=provider, product_id=product_id, document_id=document_id,
+                 location=location, category=category)
+
+
+@_tool("导入手册", online=True, write=True)
+def pdf_rag_provider_import(provider: Provider, product_id: ProductID, document_id: DocumentID,
+                            location: Location = "", category: ArchiveCategory = "") -> ToolResult:
+    """下载或复用指定 PDF，写库并按需启动索引。ingest_started 不等于 indexed；用 provider_documents 本地复查。"""
+    return _call(_manual, action="import", provider=provider, product_id=product_id, document_id=document_id,
+                 location=location, category=category)
 
 
 @_tool("商城分类", online=True)

@@ -25,7 +25,7 @@ PATTERNS = {
                       r"|/vol2/|/opt/helloworld|/home/cepvor",
     "private_key": r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
     "provider_token": r"\b(?:sk|gh[pousr])-[A-Za-z0-9_-]{16,}",
-    "literal_credential": r"(?i)(?:api[_-]?key|admin_token|password|passwd|secret)"
+    "literal_credential": r"(?i)(?:api[_-]?key|admin_token|manual_token|password|passwd|secret)"
                           r"\s*[:=]\s*[\"'][^\"'\s]{8,}[\"']",
     # 部署脚本里的 `sshpass -p <值>` / `SSHPASS='<值>'`:口令必须只走环境,
     # 不能出现在命令行或脚本正文里。

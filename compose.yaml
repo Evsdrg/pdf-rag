@@ -67,6 +67,8 @@ services:
 #      MCP_TRANSPORT: http
 #      MCP_HOST: 0.0.0.0
 #      MCP_PORT: "8101"
+#      # 两个容器不共享 PID 空间，单附件操作必须交给唯一的索引写入者。
+#      MCP_MANUAL_BACKEND: http://pdf-rag:8100
 #      TZ: Asia/Shanghai
 #    volumes:
 #      - ./.env:/app/.env:ro

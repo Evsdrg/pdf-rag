@@ -1,34 +1,31 @@
 import assert from 'node:assert/strict';
-import { readFile, writeFile, mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { readFile } from 'node:fs/promises';
+import { stripTypeScriptTypes } from 'node:module';
 import { test } from 'node:test';
 
-async function loadAdapter() {
-  const source = await readFile(new URL('../extensions/pdf-rag.ts', import.meta.url), 'utf8');
-  const directory = await mkdtemp(join(tmpdir(), 'pdfrag-pi-test-'));
-  const file = join(directory, 'adapter.ts');
-  const stub = `const Type = new Proxy({}, { get: (_, kind) => (...args) => ({ kind, args }) });`;
-  await writeFile(file, source.replace('import { Type } from "typebox";', stub));
-  try {
-    return (await import(pathToFileURL(file).href)).default;
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+const source = await readFile(new URL('../extensions/pdf-rag.ts', import.meta.url), 'utf8');
+const stub = `const Type = new Proxy({}, { get: (_, kind) => (...args) => ({ kind, args }) });`;
+const script = stripTypeScriptTypes(source.replace('import { Type } from "typebox";', stub));
+
+async function loadTools(env = {}) {
+  // Run in memory with a synthetic environment; never read or modify the host's PDF-RAG settings.
+  const body = `const process = { env: ${JSON.stringify(env)} };\n${script}\n//# sourceURL=pi-adapter-test.mjs`;
+  const { default: adapter } = await import(`data:text/javascript;base64,${Buffer.from(body).toString('base64')}`);
+  const tools = new Map();
+  adapter({ registerTool(tool) {
+    assert.ok(!tools.has(tool.name), `duplicate tool: ${tool.name}`);
+    tools.set(tool.name, tool);
+  } });
+  return tools;
 }
 
-const adapter = await loadAdapter();
-const tools = new Map();
-adapter({ registerTool(tool) {
-  assert.ok(!tools.has(tool.name), `duplicate tool: ${tool.name}`);
-  tools.set(tool.name, tool);
-} });
+const tools = await loadTools();
 
 function mockApi(t, payload) {
   const requests = [];
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     assert.equal(init?.method ?? 'GET', 'GET');
+    assert.deepEqual([...new Headers(init?.headers)], []);
     requests.push(new URL(url));
     return payload instanceof Response ? payload.clone() : Response.json(payload);
   });
@@ -46,15 +43,18 @@ function optionalArgs(field, kind) {
   return schema.args;
 }
 
-test('register the same eighteen read-only tools without duplicating descriptions in prompts', () => {
-  const names = ['search', 'grep', 'read_page', 'read_pages', 'read_section', 'get_outline', 'render_page',
-    'list_files', 'list_categories', 'status', 'provider_search', 'provider_part', 'provider_documents',
-    'provider_catalogs', 'provider_filter', 'list_providers', 'resolve_part', 'find_evidence'];
-  const local = ['grep', 'get_outline', 'render_page', 'list_files', 'list_categories', 'status', 'list_providers'];
+const readTools = ['search', 'grep', 'read_page', 'read_pages', 'read_section', 'get_outline', 'render_page',
+  'list_files', 'list_categories', 'status', 'provider_search', 'provider_part', 'provider_documents',
+  'provider_catalogs', 'provider_filter', 'list_providers', 'resolve_part', 'find_evidence'];
+const manualTools = ['archive_options', 'provider_preview', 'provider_import'];
+
+test('retain all eighteen read tools and make import the only write among 21 tools', () => {
+  const names = [...readTools, ...manualTools];
+  const local = ['grep', 'get_outline', 'render_page', 'list_files', 'list_categories', 'status', 'list_providers', 'archive_options'];
   assert.deepEqual([...tools.keys()].sort(), names.map((name) => `pdf_rag_${name}`).sort());
   for (const name of names) {
     const tool = tools.get(`pdf_rag_${name}`);
-    assert.equal(tool.annotations.readOnlyHint, true, name);
+    assert.equal(tool.annotations.readOnlyHint, name !== 'provider_import', name);
     assert.equal(tool.annotations.openWorldHint, !local.includes(name), name);
     assert.notEqual(tool.promptSnippet, tool.description);
     assert.ok(!tool.promptGuidelines?.length, name);
@@ -208,17 +208,206 @@ test('preserve v2 JSON cursor continuation', async (t) => {
 
 test('list providers without parameters and keep provider routes separate from local-only document queries', async (t) => {
   const providers = [{ name: 'lcsc', enabled: false }];
-  const requests = mockApi(t, { schema_version: 2, providers });
+  const manual_access = { mode: 'trusted', header: null, available: true };
+  const requests = mockApi(t, { schema_version: 2, providers, manual_access });
   const result = await tools.get('pdf_rag_list_providers').execute('id', {});
   assert.equal(requests[0].pathname, '/api/providers');
   assert.equal(requests[0].search, '');
   assert.deepEqual(result.details.providers, providers);
+  assert.deepEqual(result.details.manual_access, manual_access);
   const docs = tools.get('pdf_rag_provider_documents');
   for (const local_only of [true, false, undefined]) {
     await docs.execute('id', { provider: 'lcsc', product_id: 'C123', local_only });
     assert.equal(requests.at(-1).pathname, '/api/providers/lcsc/products/C123/documents');
     assert.equal(requests.at(-1).search, local_only === undefined ? '' : `?local_only=${local_only}`);
   }
+});
+
+const attachment = { provider: 'lcsc', product_id: 'C123', document_id: '0123456789abcdef'.repeat(4) };
+const destination = { location: 'docs_1', category: 'cat-01' };
+const fakeEnv = { PDF_RAG_URL: 'https://rag.invalid/', PDF_RAG_MANUAL_TOKEN: `TEST_${crypto.randomUUID().replaceAll('-', '').toUpperCase()}` };
+
+function mockManual(t, respond = () => Response.json({ schema_version: 2 })) {
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    requests.push({ url: new URL(url), ...init, headers: Object.fromEntries(new Headers(init.headers)) });
+    return respond(requests.length - 1);
+  });
+  return requests;
+}
+
+test('archive schemas only expose pagination or attachment IDs and optional destination IDs', () => {
+  for (const name of manualTools) assert.equal(tools.get(`pdf_rag_${name}`).parameters.args[1].additionalProperties, false);
+  const options = fields('archive_options');
+  assert.deepEqual(Object.keys(options), ['limit', 'cursor']);
+  range(options.limit, 1, 100, 50);
+  assert.equal(optionalArgs(options.cursor, 'String')[0].default, '');
+  for (const name of ['provider_preview', 'provider_import']) {
+    const schema = fields(name);
+    assert.deepEqual(Object.keys(schema), ['provider', 'product_id', 'document_id', 'location', 'category']);
+    for (const key of Object.keys(attachment)) assert.equal(schema[key].kind, 'String');
+    const digest = new RegExp(schema.document_id.args[0].pattern);
+    assert.ok(digest.test(attachment.document_id) && !digest.test('A'.repeat(64)) && !digest.test('0'.repeat(63)));
+    for (const key of ['location', 'category']) {
+      const [options] = optionalArgs(schema[key], 'String');
+      const id = new RegExp(options.pattern);
+      assert.ok(id.test('') && id.test('A-0_'.repeat(12)) && !id.test('a'.repeat(49)) && !id.test('some/path'));
+    }
+  }
+});
+
+test('archive options page categories only and keep repeated location metadata and opaque cursors', async (t) => {
+  const cursor = 's+/=#&extra=true';
+  const pages = [0, 1].map(i => ({
+    default_location: 'docs_1', locations: ['docs_1', 'docs_2'], count: 1, total: 2,
+    categories: [{ id: `cat-${i}`, primary: '元器件', secondary: `分类${i}` }], truncated: !i, next_cursor: i ? '' : cursor,
+  }));
+  const requests = mockManual(t, i => Response.json(pages[i] ?? { ...pages[1], categories: [], count: 0 }));
+  for (const [i, args] of [{ limit: 1 }, { limit: 1, cursor }].entries()) {
+    const result = await tools.get('pdf_rag_archive_options').execute('id', args);
+    const req = requests[i];
+    assert.equal(req.method, 'GET');
+    assert.equal(req.url.pathname, '/api/providers/archive-options');
+    assert.deepEqual([...req.url.searchParams], [...new URLSearchParams(args)]);
+    assert.deepEqual(req.headers, {});
+    assert.deepEqual(result.details, pages[i]);
+    assert.deepEqual(JSON.parse(result.content[0].text), pages[i]);
+  }
+  await tools.get('pdf_rag_archive_options').execute('id', {});
+  assert.equal(requests.at(-1).url.search, '?limit=50');
+});
+
+test('trusted preview and import share a destination but only import sends a bodyless POST', async (t) => {
+  const payload = { schema_version: 2, document_id: attachment.document_id, ...destination, warnings: [] };
+  const requests = mockManual(t, () => Response.json(payload));
+  for (const [name, action, method] of [['provider_preview', 'archive', 'GET'], ['provider_import', 'import', 'POST']]) {
+    for (const choice of [{}, { location: '', category: '' }, destination]) {
+      const args = Object.freeze({ ...attachment, ...choice });
+      const result = await tools.get(`pdf_rag_${name}`).execute('id', args);
+      const req = requests.at(-1);
+      assert.equal(req.url.href, `http://127.0.0.1:8100/api/providers/lcsc/products/C123/${action}/${attachment.document_id}`);
+      assert.equal(req.method, method);
+      assert.equal(req.body, undefined);
+      assert.equal(req.redirect, 'error');
+      assert.deepEqual(req.headers, choice === destination ? { 'x-archive-location': 'docs_1', 'x-archive-category': 'cat-01' } : {});
+      assert.deepEqual(result.details, payload);
+      assert.deepEqual(result.content, [{ type: 'text', text: JSON.stringify(payload) }]);
+    }
+  }
+  assert.equal(requests.length, 6);
+});
+
+test('manual credentials use only the configured header and never follow redirects', async (t) => {
+  const requests = mockManual(t);
+  for (const header of [undefined, 'X-Admin-Token', 'x-App2-Key', `X-${'a'.repeat(62)}`]) {
+    const client = await loadTools({ ...fakeEnv, PDF_RAG_MANUAL_TOKEN_HEADER: header });
+    for (const name of manualTools) {
+      const options = name === 'archive_options';
+      const args = options ? {} : { ...attachment, ...destination };
+      const result = await client.get(`pdf_rag_${name}`).execute('id', args);
+      const req = requests.at(-1);
+      assert.equal(req.redirect, 'error');
+      assert.equal(req.url.origin, 'https://rag.invalid');
+      assert.equal(req.url.href.includes(fakeEnv.PDF_RAG_MANUAL_TOKEN), false);
+      assert.equal(req.body, undefined);
+      assert.deepEqual(req.headers, {
+        [(header ?? 'X-Manual-Token').toLowerCase()]: fakeEnv.PDF_RAG_MANUAL_TOKEN,
+        ...options ? {} : { 'x-archive-location': 'docs_1', 'x-archive-category': 'cat-01' },
+      });
+      assert.equal(JSON.stringify(result).includes(fakeEnv.PDF_RAG_MANUAL_TOKEN), false);
+    }
+  }
+  assert.equal(requests.length, 12);
+});
+
+test('manual_access is discovery metadata; the original 18 GET tools receive no credentials', async (t) => {
+  const manual_access = { mode: 'token', header: 'X-Admin-Token', available: false };
+  const requests = mockApi(t, { schema_version: 2, manual_access });
+  const client = await loadTools(fakeEnv);
+  const { provider, product_id } = attachment;
+  const file = 'guide.pdf';
+  const query = 'test';
+  const args = {
+    search: { query }, grep: { pattern: query }, read_page: { file, page: 1 }, read_pages: { file, pages: '1-2' },
+    read_section: { file, section_id: 's' }, get_outline: { file }, render_page: { file, page: 1 },
+    provider_search: { provider, query }, provider_part: { provider, product_id }, provider_documents: { provider, product_id },
+    provider_catalogs: { provider }, provider_filter: { provider, query }, resolve_part: { query }, find_evidence: { query },
+  };
+  for (const name of readTools) {
+    const result = await client.get(`pdf_rag_${name}`).execute('id', args[name] ?? {});
+    if (name === 'list_providers') assert.deepEqual(result.details.manual_access, manual_access);
+    assert.equal(requests.at(-1).href.includes(fakeEnv.PDF_RAG_MANUAL_TOKEN), false);
+  }
+  assert.equal(requests.length, 18);
+});
+
+test('invalid inputs never reach fetch, even when called directly without schema validation', async (t) => {
+  const requests = mockManual(t);
+  const client = await loadTools(fakeEnv);
+  const options = client.get('pdf_rag_archive_options');
+  for (const args of [{ limit: 0 }, { limit: 101 }, { limit: 1.2 }, { limit: '10' }, { cursor: null },
+    { cursor: 'a'.repeat(4097) }, { category: 'x' }, { url: 'https://elsewhere.invalid' }]) {
+    await assert.rejects(() => options.execute('id', args), /参数/);
+  }
+  for (const name of ['provider_preview', 'provider_import']) {
+    const tool = client.get(`pdf_rag_${name}`);
+    const invalid = {
+      document_id: [undefined, '0'.repeat(63), '0'.repeat(65), 'A'.repeat(64), 'g'.repeat(64), [attachment.document_id]],
+      provider: ['', null, '..', '.', '../other', 'a/b', '\\path', 'a%2Fb', 'https://elsewhere.invalid', 'a?x', 'a#x', 'a\n'],
+      location: [null, 42, 'a'.repeat(49), 'a/b', 'a.b', '名', 'tag\r\nInjected: 1'],
+    };
+    invalid.product_id = invalid.provider;
+    invalid.category = invalid.location;
+    for (const key of ['url', 'file', 'headers', 'token', 'limit', 'method', 'body', 'download_only']) invalid[key] = ['x'];
+    for (const [key, values] of Object.entries(invalid)) {
+      for (const value of values) await assert.rejects(() => tool.execute('id', { ...attachment, [key]: value }), /参数/);
+    }
+  }
+  assert.equal(requests.length, 0);
+});
+
+test('reject unexpected service URLs and invalid or reserved token headers before fetch', async (t) => {
+  const requests = mockManual(t);
+  const badHeaders = ['Authorization', 'X-', 'x--a', 'X-a-', 'X-Key_Name', 'X-中文', `X-${'a'.repeat(63)}`,
+    'X-Key\r\nX-Other', 'x-ArChive-Location', 'X-Archive-Other', 'X-Forwarded-For', 'X-Original-URL', 'X-Http-Method',
+    'X-MCP-Session', 'x-real-ip', 'X-Request-Id', 'X-Rewrite-URL', 'X-Method-Override', 'X-Requested-With'];
+  for (const header of badHeaders) {
+    const client = await loadTools({ ...fakeEnv, PDF_RAG_MANUAL_TOKEN_HEADER: header });
+    await assert.rejects(() => client.get('pdf_rag_provider_import').execute('id', attachment),
+      { message: 'PDF_RAG_MANUAL_TOKEN_HEADER 配置无效' });
+  }
+  for (const token of ['test\r\nX-Other: 1', 'test\u0000value', ' test ', 'first,second']) {
+    const client = await loadTools({ ...fakeEnv, PDF_RAG_MANUAL_TOKEN: token });
+    await assert.rejects(() => client.get('pdf_rag_archive_options').execute('id', {}), { message: 'PDF_RAG_MANUAL_TOKEN 配置无效' });
+  }
+  for (const url of ['file:///tmp', 'https://name@rag.invalid', 'https://rag.invalid/path', 'https://rag.invalid?u=', 'https://rag.invalid#f']) {
+    const client = await loadTools({ ...fakeEnv, PDF_RAG_URL: url });
+    await assert.rejects(() => client.get('pdf_rag_provider_preview').execute('id', attachment), /服务地址/);
+  }
+  assert.equal(requests.length, 0);
+});
+
+test('manual errors keep only status and safe codes; do not leak headers, raw bodies or exceptions or retry writes', async (t) => {
+  const client = await loadTools(fakeEnv);
+  const secret = fakeEnv.PDF_RAG_MANUAL_TOKEN;
+  const untrusted = `untrusted ${secret} ${destination.location}`;
+  const cases = [
+    [() => Response.json({ detail: untrusted, error: { code: 'DOCUMENT_CHANGED', message: untrusted, details: { secret } } }, { status: 409 }), 'PDF-RAG HTTP 409: DOCUMENT_CHANGED'],
+    [() => Response.json({ detail: untrusted }, { status: 403 }), 'PDF-RAG HTTP 403'],
+    [() => Response.json({ error: { code: secret } }, { status: 400 }), 'PDF-RAG HTTP 400'],
+    [() => new Response(untrusted, { status: 502 }), 'PDF-RAG HTTP 502'],
+    [() => Response.redirect('https://elsewhere.invalid', 307), 'PDF-RAG HTTP 307'],
+    [() => { throw new Error(untrusted); }, 'PDF-RAG 归档请求失败；如已发起导入，请先核对本地绑定，不要自动重试。'],
+    [() => new Response(untrusted), 'PDF-RAG 归档响应无效'],
+    [() => Response.json({ schema_version: 2, echoed: secret }), 'PDF-RAG 归档响应无效'],
+    [() => new Response(`{"schema_version":2,"echoed":"\\u0054${secret.slice(1)}"}`), 'PDF-RAG 归档响应无效'],
+  ];
+  const requests = mockManual(t, i => cases[i][0]());
+  for (const [, message] of cases) {
+    await assert.rejects(() => client.get('pdf_rag_provider_import').execute('id', { ...attachment, ...destination }), { message });
+  }
+  assert.equal(requests.length, cases.length);
+  assert.ok(requests.every(req => req.redirect === 'error' && req.url.origin === 'https://rag.invalid'));
 });
 
 test('resolve locally by default, forward explicit provider on v2, preserve all candidates on both routes', async (t) => {

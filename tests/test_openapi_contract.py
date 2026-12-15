@@ -38,6 +38,7 @@ MODELS = {
     "/api/v2/categories": api_models.CategoriesResponse,
     "/api/v2/status": api_models.StatusResponse,
     PROVIDERS: api_models.ProvidersResponse,
+    PROVIDERS + "/archive-options": api_models.ArchiveOptions,
     PROVIDERS + "/{provider}/catalogs": api_models.CatalogResponse,
     PROVIDERS + "/{provider}/filter": api_models.FilterResponse,
     PRODUCT_SEARCH: api_models.ProductSearchResponse,
@@ -110,6 +111,15 @@ class OpenAPIContractTest(unittest.TestCase):
             self.assertIn("continuation", schemas[name]["properties"])
             self.assertNotIn("continuation", schemas[name]["required"])
         self.assertIn("422", self.spec["paths"]["/api/v2/page"]["get"]["responses"])
+
+    def test_archive_options_allow_only_public_fields(self):
+        with patch.multiple(config, ADMIN_TOKEN='', MANUAL_ACCESS='', MANUAL_TOKEN='', MANUAL_TOKEN_HEADER=''):
+            self.assertEqual(self.get(PROVIDERS).manual_access.mode, 'trusted')
+            page = self.get(PROVIDERS + '/archive-options', limit=1)
+        self.assertEqual(page.locations, ['default'])
+        self.assertEqual(page.count, 1)
+        self.assertEqual(set(page.categories[0].model_dump()), {'id', 'primary', 'secondary'})
+        self.assertIsNotNone(page.next_cursor)
 
     def test_manufacturer_filter_and_optional_document_metadata(self):
         for path in ("files", "search", "grep", "evidence"):

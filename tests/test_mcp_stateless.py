@@ -98,11 +98,12 @@ class StatelessHTTPTest(unittest.TestCase):
         response = self.client.post("/", json=request, headers=ACCEPT)
         self.assertEqual(response.status_code, 200, response.text)
         tools = _parse_sse(response.text)[0]["result"]["tools"]
-        self.assertEqual(len(tools), 18)
+        self.assertEqual(len(tools), 21)
         by_name = {tool["name"]: tool for tool in tools}
-        self.assertTrue({"pdf_rag_provider_catalogs", "pdf_rag_provider_filter"} <= by_name.keys())
+        self.assertTrue({"pdf_rag_provider_catalogs", "pdf_rag_provider_filter", "pdf_rag_archive_options",
+                         "pdf_rag_provider_preview", "pdf_rag_provider_import"} <= by_name.keys())
         for tool in tools:
-            self.assertIs(tool["annotations"]["readOnlyHint"], True, tool["name"])
+            self.assertIs(tool["annotations"]["readOnlyHint"], tool["name"] != "pdf_rag_provider_import", tool["name"])
             self.assertNotIn("outputSchema", tool)
 
     def test_tools_call_without_session_preserves_domain_error(self):

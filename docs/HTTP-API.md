@@ -47,26 +47,27 @@ GET /api/v2/grep?pattern=AT%2BMODE&match_mode=literal&files=A.md&files=B.pdf
 
 | 方法与路径 | 主要参数 | 用途 |
 |---|---|---|
-| `GET /api/providers` | 无 | 对应 `pdf_rag_list_providers`，列出 `name/enabled/capabilities`，不访问上游 |
+| `GET /api/providers` | 无 | 对应 `pdf_rag_list_providers`，列出 `name/enabled/capabilities` 与顶层 `manual_access`，不访问上游 |
+| `GET /api/providers/archive-options` | 手册权限；`limit` 1–100（默认 50）、`cursor` | 对应 `pdf_rag_archive_options`，每页返回 `default_location`、位置 ID 数组 `locations`，仅 `categories[{id,primary,secondary}]` 分页；不返回根、前缀、厂家、补录或规则映射 |
 | `GET /api/providers/{provider}/search` | `query`、`limit`（1–30，默认 30）、`page`、`sort`、`stock` | 按需查商品候选，不自动选第一项。兼容旧请求，默认不限现货 |
 | `GET /api/providers/{provider}/catalogs` | `match`、`leaf`、`limit`（默认 30，最大 100）、`cursor` | 商城分类、完整路径与 `catalog_id`；与本地手册类别不同 |
 | `GET /api/providers/{provider}/filter` | `catalog_id` 和/或 `query`、`page`、`limit`、`sort`、`preorder`、`brands`、`packages`、`arrange`、`params`、`min_price`、`max_price`、`facets` | 商城条件查询，默认只取现货；数组参数重复传值，封装内的逗号不拆分 |
 | `GET /api/providers/{provider}/products/{product_id}` | 商品 ID、`include_price`（默认 `true`） | 查询已选商品参数、库存与阶梯价；传 `false` 不额外查实时价格库存 |
 | `GET /api/providers/{provider}/products/{product_id}/documents` | 商品 ID、`local_only`（默认 `false`）、`kind=all/spec/cert` | 只列出商城附件与本地绑定，不访问原厂、不下载文件；`local_only=true` 时只按确切商品号查本地，即使在线来源已关闭 |
-| `GET /api/providers/{provider}/products/{product_id}/archive/{document_id}` | 管理令牌，可选归档头 | 立创附件路径预览，返回 `file/warnings/reused`，不下载 PDF、不写文件或绑定 |
-| `POST /api/providers/{provider}/products/{product_id}/download/{document_id}` | 管理令牌 | 仅返回已核验 PDF 二进制附件，不在服务器保存或启动入库 |
-| `POST /api/providers/{provider}/products/{product_id}/import/{document_id}` | 管理令牌，可选归档头 | 复用或下载指定附件、验证 PDF、持久化商品绑定并按需定向入库 |
+| `GET /api/providers/{provider}/products/{product_id}/archive/{document_id}` | 手册权限，可选归档头 | 立创附件路径预览，返回 `file/warnings/reused`，不下载 PDF、不写文件或绑定 |
+| `POST /api/providers/{provider}/products/{product_id}/download/{document_id}` | 手册权限 | 仅返回已核验 PDF 二进制附件，不在服务器保存或启动入库 |
+| `POST /api/providers/{provider}/products/{product_id}/import/{document_id}` | 手册权限，可选归档头 | 复用或下载指定附件、验证 PDF、持久化商品绑定并按需定向入库 |
 | `POST /api/providers/{provider}/sync` | 管理令牌 | 须启用来源并支持 `sync`。同步默认和所有命名外部根的新增、修改和删除，不刷新商城 |
 
-`resolve-part` 只有指定 `provider` 才额外查商城。立创需设 `LCSC_ENABLED=1` 后重启；调在线接口前检查 `enabled` 与相应 `capabilities`。附件路径预览、仅下载、导入和同步都须带 `X-Admin-Token`。入库锁已占用时，导入和同步返回 409，不影响预览和「仅下载」。
+`resolve-part` 只有指定 `provider` 才额外查商城。立创需设 `LCSC_ENABLED=1` 后重启；调在线接口前检查 `enabled` 与相应 `capabilities`。归档选项、预览、仅下载及导入遵循[手册权限](CONFIGURATION.md#单份手册的访问权限)。`GET /api/providers` 的顶层 `manual_access` 如 `{"mode":"trusted","header":null,"available":true}`；`mode=token` 时在请求头 `header` 指定的名称下发送凭据，默认 `X-Manual-Token`。`available` 不校验当前调用者。不要把令牌放到 URL 或请求体。跨站浏览器请求、错误或重复凭据返回 403，配置无效为 503；预览和导入响应为 `schema_version=2` 的 JSON，附件操作错误保留 `detail`。全量同步另需管理头。入库锁已占用时，导入和同步返回 409，不影响预览和「仅下载」。
 
 - `catalogs` 依据商城分类返回 `catalogs[].catalog_id/name/path/leaf`，`next_cursor` 非空时保持条件续读。`filter` 优先传明确的 `catalog_id`；仅给 `query` 时根据搜索首页推断分类，不代表覆盖全商城。`limit` 1–30（默认 10），`page` 1–150；`sort` 为综合 0、价格升/降 1/2、销量 6、库存降/升 8/9，默认仅现货，`preorder=true` 含预订。
 - `brands` 是品牌编号，`packages` 是封装（如 `SMD,4x4mm`），`arrange` 是包装；`params` 如 `CPU内核=RISC-V4C,STM8`、`温度精度<=±0.5℃`。同项多值 OR，不同项 AND。三类列表各最多 30 项，HTTP 中 `+`、`%` 等必须按参数值编码。`facets=true` 可取选项；留意 `facets_truncated`、`capped` 与 `warnings`，不得把分片后的首片总量当全局总量。商城属性可能未标注，终选仍应查原件。
 - 立创 `search` 和 `filter` 返回 `page/limit/total/capped/has_more`。`total=null` 表示未知；商城显示 500 时按下限处理。到约 1500 条、150 页或受限的合并请求预算时，按 `warnings` 缩小条件。`filter.candidates[]` 附列表已有的 `stock_quantity`、`first_tier_price`（十进制字符串）、`first_tier_minimum_quantity` 和 `currency`，缺项为 `null`，不额外请求每个商品。首档按数量门槛从低到高取，不是整张表的最低价格，也不是实际起购量。
 - 商品详情与价格库存分开返回。价格库存请求失败时保留 `detail`，返回 `price_stock=null` 和告警；来源不提供该能力也可为 `null`。
 - 确切商品号的在线附件请求遇到传输或响应故障，仍可返回本地绑定并告警；绑定文件不可读则保留在线附件并报 `BINDINGS_UNAVAILABLE`。商品歧义或不存在仍报错，不伪装成空附件。
-- 附件由路径中的 `product_id` 和该商品列出的 `document_id` 指定，不接受客户端 URL 或目标路径。`download` 与 `import` 两个 POST 均拒绝查询参数和请求体（包括 `{}`），否则返回 400。
-- 立创 `archive` 预览和 `import` 导入使用相同的可选请求头：`X-Archive-Location` 传 `rules.locations[].id`（省略用 `default_location`），`X-Archive-Category` 传 `rules.categories[].id`（省略自动分类）。用[管理接口](#6-管理接口)读取 ID，不传根名、目录或立创 `catalog_id`。「仅下载」不使用归档选项。
+- 附件由路径中的 `product_id` 和该商品列出的 `document_id` 指定，不接受客户端 URL 或目标路径。`archive`、`download` 与 `import` 均拒绝查询参数和请求体（包括 `{}`），否则返回 400。
+- 立创 `archive` 预览和 `import` 导入使用相同的可选请求头：`X-Archive-Location` 传位置 ID（省略用 `default_location`），`X-Archive-Category` 传预设分类 ID（省略自动分类）。用 `GET /api/providers/archive-options` 读取 ID，不传根名、目录或立创 `catalog_id`。「仅下载」不使用归档选项。
 - 预览已关联附件可直接返回 `reused=true`；新附件可能查询商城附件、商品和分类元数据。预览不预留路径；确认导入时重传相同选择，最终以响应 `file` 为准。
 - `external=true` 只标明链接来自原厂，不表示禁止下载，也不保证能下载。服务匿名请求公开的 HTTP(S) 文件，支持正常重定向，不设品牌白名单。若原厂返回网页等非 PDF 内容，服务不保存，也不解析网页寻找下载地址；Web 仍可选「打开原厂链接」。
 - 新 PDF 在所选位置下按[归档规则](CONFIGURATION.md#立创手册归档)写入，如 `external/传感器/温湿度传感器/厂商A/C123_ABC123_规格书.pdf`。相同内容可复用旧路径、普通手册或绑定多个 SKU；同名不同内容追加 SHA-256 前 12 位，仍冲突则返回 409，不覆盖或迁移原件。
@@ -122,7 +123,7 @@ GET /api/v2/grep?pattern=AT%2BMODE&match_mode=literal&files=A.md&files=B.pdf
 
 ## 6. 管理接口
 
-以下接口及 Provider 附件预览、仅下载、导入、同步都要求请求头 `X-Admin-Token` 匹配服务端 `ADMIN_TOKEN`。服务端未配置、请求缺少令牌或令牌错误均返回 403。这不是其他写接口的统一鉴权，仍应限制站点访问。
+以下接口及 Provider 外部全量同步要求请求头 `X-Admin-Token` 匹配服务端 `ADMIN_TOKEN`。服务端未配置、请求缺少令牌或令牌错误均返回 403。手册令牌不能用于这些操作。这不是配置、通用索引或数据包等其他写接口的统一鉴权，仍应限制站点访问。
 
 | 方法与路径 | 用途 |
 |---|---|

@@ -20,6 +20,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
+# stdio 客户端凭据只接受启动进程传入的值，不能由服务端 .env 自行授权。
+STDIO_MANUAL_TOKEN = os.getenv("PDF_RAG_MANUAL_TOKEN", "")
 load_dotenv(ROOT / ".env")
 
 def embedding_headers() -> dict[str, str]:
@@ -51,6 +53,13 @@ OCR_API_KEY = os.getenv("OCR_API_KEY", "")
 
 # 管理接口令牌:为空时 /api/admin/* 全部返回 403(默认关闭)
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
+
+# 单份附件的权限独立于管理操作；空模式兼容只配置 ADMIN_TOKEN 的旧部署。
+MANUAL_ACCESS = os.getenv("MANUAL_ACCESS", "").lower()
+MANUAL_TOKEN = os.getenv("MANUAL_TOKEN", "")
+MANUAL_TOKEN_HEADER = os.getenv("MANUAL_TOKEN_HEADER", "")
+# 独立 MCP 跨容器运行时，委托给唯一负责落盘、索引的后端。
+MCP_MANUAL_BACKEND = os.getenv("MCP_MANUAL_BACKEND", "")
 
 # MCP 是否挂载进后端进程(单容器单进程,省一个 Python
 # 进程的内存)。默认开启:后端启动时把 MCP 应用挂在 /mcp 路径,与 HTTP API 同端口(8100)。

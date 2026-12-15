@@ -92,7 +92,7 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(enabled["structured"], {"enabled": True, "status": "empty"})
         self.assertEqual(enabled["timings_ms"], {"total": 0.1})
         self.assertEqual(enabled["upstream"]["embedding_cache_misses"], 0)
-        self.assertEqual(len(tools), 18)
+        self.assertEqual(len(tools), 21)
         self.assertEqual(len(mcp_result.content), 1)
         self.assertIsNone(mcp_result.structured_content)
         self.assertEqual(json.loads(mcp_result.content[0].text), enabled)

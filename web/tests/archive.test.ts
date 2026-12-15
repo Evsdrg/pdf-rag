@@ -2,8 +2,9 @@ import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { effectScope } from 'vue'
 import {
-  archiveDirectories, archiveId, downloadProviderDocument, fileKeywordMatcher, getArchive, importProviderDocument,
-  previewProviderDocument, searchDocs, type ArchiveConfig, type FileEntry,
+  archiveDirectories, archiveId, downloadProviderDocument, fileKeywordMatcher, getArchive, getArchiveOptions, getProviders,
+  importProviderDocument, manualPolicy, previewProviderDocument, searchDocs, syncProviderDocuments,
+  type ArchiveConfig, type FileEntry, type ManualAccess,
 } from '../src/api.ts'
 import { archiveForm, archiveRules, checkArchiveConfig, newArchiveId } from '../src/archive.ts'
 import { useArchiveSettings } from '../src/composables/useArchiveSettings.ts'
@@ -219,7 +220,8 @@ function productSetup(t: TestContext) {
   const messages: string[] = []
   const notify = (text: string) => messages.push(text)
   const message = { info: notify, success: notify, warning: notify, error: notify }
-  const search = scope.run(() => useProviderSearch(message))!
+  const saved: string[] = []
+  const search = scope.run(() => useProviderSearch(message, ({ filename }) => saved.push(filename)))!
   const archive = scope.run(() => useProviderArchive(search, message))!
   async function select(id: string) {
     const item = { provider: 'lcsc', provider_product_id: id }
@@ -228,8 +230,8 @@ function productSetup(t: TestContext) {
     await search.selectProduct(search.candidates.value[0]!, false, ['attachments', 'import'])
     return search.selected.value!.documents.attachments[0]!
   }
-  archive.adminToken.value = token
-  return { archive, search, requests, replies, messages, select }
+  archive.manualToken.value = token
+  return { archive, search, requests, replies, messages, select, saved, scope }
 }
 
 test('only a confirmed preview imports with the same selection; default preview needs no admin config request', async t => {
@@ -241,6 +243,9 @@ test('only a confirmed preview imports with the same selection; default preview 
   assert.deepEqual(requests[2]!.init.headers, auth)
   replies.push(config)
   await archive.loadChoices()
+  assert.equal(requests[3]!.url, '/api/admin/archive')
+  assert.deepEqual(requests[3]!.init.headers, auth)
+  assert.equal(archive.choices.value?.defaultLabel, 'team · 研发/资料（默认）')
   assert.equal(archive.preview.value, undefined)
   archive.location.value = 'lab'
   archive.category.value = 'analog-1'
@@ -290,12 +295,187 @@ test('changed options, new product or token drop stale previews and selections, 
   const load = Promise.withResolvers<unknown>()
   replies.push(load.promise)
   const loading = archive.loadChoices()
-  archive.adminToken.value = 'new-test-token'
+  archive.manualToken.value = 'new-test-token'
   load.resolve(config)
   await loading
   assert.equal(archive.choices.value, undefined)
   assert.equal(archive.location.value, null)
   assert.equal(archive.loading.value, false)
+})
+
+const optionsUrl = '/api/providers/archive-options?limit=100'
+const firstPage = {
+  schema_version: 2, default_location: 'lab', locations: ['default', 'lab'],
+  categories: [{ id: 'other', primary: '其他', secondary: '' }], count: 1, total: 2, truncated: true, next_cursor: 'b+/=&',
+}
+const lastPage = {
+  ...firstPage, categories: [{ id: 'analog-1', primary: '模拟', secondary: '运放' }], truncated: false, next_cursor: null,
+}
+const trusted = { mode: 'trusted', header: null, available: true } as const
+const gated = (header: string) => ({ mode: 'token', header, available: true } as const)
+
+for (const access of [trusted, gated('X-Manual-Token'), gated('x-Team-42'), gated('X-Admin-Token')]) {
+  test(`manual access ${access.header ?? 'trusted'}: paged options, selected PDF, confirmed import and local retry stay separate from admin`, async t => {
+    const { archive, search, requests, replies, select, saved } = productSetup(t)
+    replies.push({ providers: [], manual_access: access })
+    archive.manualAccess.value = (await getProviders()).manual_access
+    assert.equal(archive.manualToken.value, '')
+    assert.equal(archive.manualReady.value, access.mode === 'trusted')
+    const item = await select('C1')
+    if (access.mode === 'token') {
+      archive.manualToken.value = '   '
+      await archive.loadChoices()
+      await archive.previewDocument(item)
+      await search.downloadDocument(item, archive.manualAuth.value)
+      await search.importDocument(item, archive.manualAuth.value)
+      assert.equal(requests.length, 3)
+    }
+    // 即使内存中有内容，可信模式也不得发出任何令牌。
+    archive.manualToken.value = 'manual-fixture'
+    assert.equal(archive.manualReady.value, true)
+    const headers = access.header ? { [access.header]: 'manual-fixture' } : {}
+    const choice = { 'X-Archive-Location': 'lab', 'X-Archive-Category': 'analog-1' }
+    replies.push(firstPage, lastPage)
+    await archive.loadChoices()
+    assert.equal(archive.choices.value?.defaultLabel, 'lab（默认）')
+    assert.deepEqual(archive.choices.value?.locations.map(row => row.value), ['default', 'lab'])
+    assert.deepEqual(archive.choices.value?.categories, [
+      { label: '其他', value: 'other' }, { label: '模拟 / 运放', value: 'analog-1' },
+    ])
+    archive.location.value = 'lab'
+    archive.category.value = 'analog-1'
+    replies.push(preview, new Response('%PDF-1.7', { headers: { 'Content-Type': 'application/pdf' } }))
+    await archive.previewDocument(item)
+    await search.downloadDocument(item, archive.manualAuth.value)
+    assert.deepEqual(saved, ['document.pdf'])
+    assert.equal(archive.preview.value?.item, item)
+    const local = { provider: 'lcsc', product_id: 'C1', local_documents: [{ document_id: 'a', exists: true, indexed: false }] }
+    replies.push({ ok: true, pending_indexing: true }, local, { ok: true, indexed: true }, local)
+    await archive.confirmPreview(item)
+    const pending = search.selected.value!.documents.local_documents[0]!
+    await search.importDocument(pending, archive.manualAuth.value, { location: 'lab' })
+    const root = '/api/providers/lcsc/products/C1'
+    assert.deepEqual(requests.slice(3).map(r => r.url), [
+      optionsUrl, optionsUrl + '&cursor=b%2B%2F%3D%26', `${root}/archive/a`, `${root}/download/a`, `${root}/import/a`,
+      `${root}/documents?local_only=true`, `${root}/import/a`, `${root}/documents?local_only=true`,
+    ])
+    assert.deepEqual(requests.slice(3).map(r => r.init.headers), [
+      headers, headers, { ...headers, ...choice }, headers, { ...headers, ...choice }, undefined, headers, undefined,
+    ])
+    for (const { init, url } of requests) {
+      assert.doesNotMatch(url, /manual-fixture/)
+      assert.equal(init.body, undefined)
+      if (!init.method) assert.equal(init.headers, undefined)
+      else {
+        assert.equal(init.method, /\/(download|import)\//.test(url) ? 'POST' : 'GET')
+        assert.equal(init.mode, 'same-origin')
+        assert.equal(init.redirect, 'error')
+        assert.equal(init.cache, 'no-store')
+      }
+    }
+    await assert.rejects(syncProviderDocuments('lcsc', ' '), /ADMIN_TOKEN/)
+    await assert.rejects(getArchive(''), /ADMIN_TOKEN/)
+    replies.push({ ok: true, started: true }, config)
+    await syncProviderDocuments('lcsc', token)
+    await getArchive(token)
+    assert.deepEqual(requests.slice(11).map(r => r.url), ['/api/providers/lcsc/sync', '/api/admin/archive'])
+    for (const { init } of requests.slice(11)) {
+      assert.deepEqual(init.headers, auth)
+      assert.equal(init.redirect, 'error')
+      assert.equal(init.mode, 'same-origin')
+    }
+  })
+}
+
+test('invalid and unavailable manual policies fail closed without affecting product or local queries', async t => {
+  const { archive, search, requests, select, replies } = productSetup(t)
+  const item = await select('C1')
+  for (const access of [null, {}, { mode: 'other', available: true }, { ...trusted, available: false },
+    { ...trusted, header: 'X-Manual-Token' }, { ...gated('X-Manual-Token'), available: false },
+    { ...gated('X-Manual-Token'), available: 'true' }, { ...gated('X-Manual-Token'), header: null }]) {
+    archive.manualAccess.value = access as ManualAccess
+    archive.manualToken.value = 'manual-fixture'
+    assert.equal(archive.manualReady.value, false)
+    assert.equal(archive.policy.value.mode, 'unavailable')
+    await archive.loadChoices()
+    await archive.previewDocument(item)
+    await search.downloadDocument(item, archive.manualAuth.value)
+    await search.importDocument(item, archive.manualAuth.value)
+  }
+  assert.equal(requests.length, 2)
+  replies.push({ provider: 'lcsc', product_id: 'C1', local_documents: [], attachments: [] })
+  await search.lookupLocal('C1')
+  assert.equal(requests.length, 3)
+  assert.equal(requests[2]!.init.headers, undefined)
+})
+
+test('custom manual headers require ASCII X- segments, respect 64 characters and exclude reserved protocol names', async t => {
+  const { requests } = setup(t)
+  const valid = `X-${'a'.repeat(62)}`
+  assert.equal(manualPolicy(gated(valid)).header, valid)
+  for (const header of ['', valid + 'a', 'Authorization', 'X-', 'X--A', 'X-A--B', 'X-A-', 'X-A B', 'X-A_B', 'X-手册',
+    'X-Key\n', 'X-Key\r\nOther: value', 'x-AdMin-ToKeN', 'X-Archive-Location', 'x-ARCHIVE-Anything', 'X-Forwarded-For',
+    'X-Original-URL', 'x-Http-Method-Override', 'X-Mcp-Session-Id', 'X-Real-IP', 'X-Request-ID', 'X-Rewrite-URL',
+    'X-Method-Override', 'X-Requested-With']) {
+    const invalid = { ...gated(header), token: 'manual-fixture' }
+    assert.equal(manualPolicy(invalid).mode, 'unavailable', header)
+    await assert.rejects(getArchiveOptions(invalid), /配置错误/)
+    await assert.rejects(importProviderDocument('lcsc', 'C1', 'a', invalid), /配置错误/)
+  }
+  await assert.rejects(getArchiveOptions({ ...gated(valid), token: 'bad\r\nvalue' }), /令牌格式/)
+  assert.equal(requests.length, 0)
+})
+
+test('failed, inconsistent or cancelled option pages never publish partial choices or retry the admin endpoint', async t => {
+  const { archive, requests, replies, messages, scope } = productSetup(t)
+  archive.manualAccess.value = gated('X-Admin-Token')
+  archive.manualToken.value = 'manual-fixture'
+  for (const second of [Response.json({ detail: '不可用' }, { status: 404 }), { ...firstPage, total: 3 },
+    { ...lastPage, total: 3 }, { ...lastPage, locations: ['/absolute'] }]) {
+    replies.push(firstPage, second)
+    await archive.loadChoices()
+    assert.equal(archive.choices.value, undefined)
+    assert.equal(archive.loading.value, false)
+    assert.match(messages.at(-1)!, /加载归档选项失败/)
+  }
+  const late = Promise.withResolvers<unknown>()
+  replies.push(late.promise)
+  const loading = archive.loadChoices()
+  const count = requests.length
+  archive.manualToken.value = 'new-fixture'
+  assert.equal(requests.at(-1)!.init.signal?.aborted, true)
+  late.resolve(firstPage)
+  await loading
+  assert.equal(requests.length, count)
+  assert.equal(messages.length, 4)
+  assert.ok(requests.every(({ url }) => url.startsWith(optionsUrl)))
+  scope.stop()
+  assert.equal(archive.manualToken.value, '')
+})
+
+test('changing manual policy or provider cancels previews even without a trusted-mode token', async t => {
+  const { archive, search, requests, replies, select } = productSetup(t)
+  archive.manualAccess.value = gated('X-Manual-Token')
+  archive.manualToken.value = 'manual-fixture'
+  const item = await select('C1')
+  const late = Promise.withResolvers<unknown>()
+  replies.push(late.promise)
+  const old = archive.previewDocument(item)
+  archive.manualAccess.value = trusted
+  assert.equal(archive.manualToken.value, '')
+  assert.equal(requests.at(-1)!.init.signal?.aborted, true)
+  late.resolve(preview)
+  await old
+  await archive.confirmPreview(item)
+  assert.equal(requests.length, 3)
+  replies.push(firstPage, lastPage, preview)
+  await archive.loadChoices()
+  await archive.previewDocument(item)
+  archive.cancelPreview()
+  await archive.confirmPreview(item)
+  assert.equal(requests.length, 6)
+  search.provider.value = 'other'
+  assert.equal(archive.choices.value, undefined)
 })
 
 test('manufacturer filter keeps exact files and special characters; file keywords support old and current names and aliases', async t => {

@@ -1,4 +1,4 @@
-/** pi 原生适配：只发 GET，手册用 /api/v2，商城用 /api/providers。 */
+/** pi 原生适配：手册用 /api/v2，商城用 /api/providers，只有导入会写入。 */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
@@ -38,6 +38,10 @@ async function request(path: string, params: Record<string, unknown>) {
 	return response;
 }
 
+function jsonResult(text: string) {
+	return { content: [{ type: "text" as const, text }], details: JSON.parse(text) };
+}
+
 const query = Type.String({ minLength: 1, maxLength: 200, description: "问题或关键词" });
 const partQuery = Type.String({ minLength: 1, maxLength: 200, description: "型号或商品编号" });
 const category = Type.Optional(Type.String({ description: "索引类别或子路径" }));
@@ -74,6 +78,109 @@ const price = (description: string) => Type.Optional(Type.String({
 	maxLength: 32, pattern: "^(?:[0-9]+(?:\\.[0-9]+)?|\\.[0-9]+)?$", description,
 }));
 
+type ManualTool = "archive_options" | "provider_preview" | "provider_import";
+const pathId = /^(?!\.{1,2}$)[A-Za-z0-9._~-]+$/;
+const documentId = /^[0-9a-f]{64}$/;
+const archiveId = /^[A-Za-z0-9_-]{0,48}$/;
+const archiveChoice = (description: string) => Type.Optional(Type.String({
+	pattern: archiveId.source, maxLength: 48, default: "", description,
+}));
+const archiveOptions = {
+	limit: limit(50),
+	cursor: Type.Optional(Type.String({ default: "", maxLength: 4096, description: "上一批归档分类的 next_cursor" })),
+};
+const archiveDocument = {
+	provider: Type.String({ pattern: pathId.source, description: "list_providers 返回的名称" }),
+	product_id: Type.String({ pattern: pathId.source, description: "确切商品编号，非型号" }),
+	document_id: Type.String({ pattern: documentId.source, description: "provider_documents 返回的 64 位小写十六进制附件 ID，不能传 URL" }),
+	location: archiveChoice("archive_options 的 locations 中的位置 ID，留空用默认位置"),
+	category: archiveChoice("archive_options 的 categories[].id，非分类名称或路径"),
+};
+
+function checkedId(value: unknown, pattern: RegExp, field: string) {
+	if (typeof value !== "string" || !pattern.test(value)) throw new Error(`PDF-RAG ${field} 参数无效`);
+	return value;
+}
+
+// 归档凭据只可用于这三个固定端点；不把工具参数整体交给通用查询串构造器。
+function manualUrl(name: ManualTool, params: Record<string, unknown>, headers: Record<string, string>) {
+	if (!/^https?:\/\/[^/\\?#@\s]+$/i.test(BASE) || !URL.canParse(BASE)) {
+		throw new Error("PDF-RAG 归档需要不含凭据、路径或查询参数的 HTTP(S) 服务地址");
+	}
+	const fields = name === "archive_options" ? archiveOptions : archiveDocument;
+	if (!params || typeof params !== "object" || Array.isArray(params) || Object.keys(params).some(key => !Object.hasOwn(fields, key))) {
+		throw new Error("PDF-RAG 不支持的归档参数");
+	}
+	if (name === "archive_options") {
+		const { limit = 50, cursor = "" } = params;
+		if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 100 ||
+			typeof cursor !== "string" || cursor.length > 4096) throw new Error("PDF-RAG 归档分页参数无效");
+		return url("/api/providers/archive-options", { limit, cursor });
+	}
+	const { location = "", category = "" } = params;
+	const source = checkedId(params.provider, pathId, "provider");
+	const product = checkedId(params.product_id, pathId, "product_id");
+	const document = checkedId(params.document_id, documentId, "document_id");
+	const target = checkedId(location, archiveId, "location");
+	const group = checkedId(category, archiveId, "category");
+	if (target) headers["X-Archive-Location"] = target;
+	if (group) headers["X-Archive-Category"] = group;
+	const action = name === "provider_import" ? "import" : "archive";
+	return `${BASE}/api/providers/${source}/products/${product}/${action}/${document}`;
+}
+
+function manualTokenHeader() {
+	// 仅显式配置时兼容旧 X-Admin-Token；不采用服务响应或工具参数指定的头。
+	const header = process.env.PDF_RAG_MANUAL_TOKEN_HEADER || "X-Manual-Token";
+	if (header.length > 64 || !/^X-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/i.test(header) ||
+		/^x-(?:archive|forwarded|original|http|mcp)-/i.test(header) ||
+		/^x-(?:real-ip|request-id|rewrite-url|method-override|requested-with)$/i.test(header)) {
+		throw new Error("PDF_RAG_MANUAL_TOKEN_HEADER 配置无效");
+	}
+	return header;
+}
+
+async function manualRequest(name: ManualTool, params: Record<string, unknown>) {
+	const headers: Record<string, string> = {};
+	const endpoint = manualUrl(name, params, headers);
+	const token = process.env.PDF_RAG_MANUAL_TOKEN;
+	if (token) {
+		if (/[^\x20-\x7e]|,/.test(token) || token.trim() !== token) throw new Error("PDF_RAG_MANUAL_TOKEN 配置无效");
+		headers[manualTokenHeader()] = token;
+	}
+	let response: Response;
+	try {
+		response = await fetch(endpoint, {
+			method: name === "provider_import" ? "POST" : "GET", headers, redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS),
+		});
+	} catch {
+		throw new Error("PDF-RAG 归档请求失败；如已发起导入，请先核对本地绑定，不要自动重试。");
+	}
+	if (!response.ok) {
+		// detail、message、details、非 JSON 错误页和传输异常都可能回显请求头。
+		let suffix = "";
+		try {
+			const code: unknown = JSON.parse(await response.text())?.error?.code;
+			if (typeof code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) &&
+				!Object.values(headers).some(value => code.includes(value))) suffix = `: ${code}`;
+		} catch {
+			// 无法读取或解析时只报告 HTTP 状态。
+		}
+		throw new Error(`PDF-RAG HTTP ${response.status}${suffix}`);
+	}
+	try {
+		const text = await response.text();
+		const result = jsonResult(text);
+		// text 和 details 都会返回给宿主，也检查 JSON 转义后的回显。
+		if (token && (text.includes(token) || JSON.stringify(result.details).includes(JSON.stringify(token).slice(1, -1)))) {
+			throw new Error();
+		}
+		return result;
+	} catch {
+		throw new Error("PDF-RAG 归档响应无效");
+	}
+}
+
 export default function pdfRagExtension(pi: ExtensionAPI) {
 	function register(name: string, label: string, description: string, path: string,
 		access: "local" | "upstream", parameters: ReturnType<typeof Type.Object>) {
@@ -90,8 +197,19 @@ export default function pdfRagExtension(pi: ExtensionAPI) {
 						{ type: "image", data, mimeType: "image/jpeg" },
 					], details: metadata };
 				}
-				const text = await response.text();
-				return { content: [{ type: "text", text }], details: JSON.parse(text) };
+				return jsonResult(await response.text());
+			},
+		});
+	}
+
+	function registerManual(name: ManualTool, label: string, description: string) {
+		const options = name === "archive_options";
+		pi.registerTool({
+			name: `pdf_rag_${name}`, label, description,
+			parameters: Type.Object(options ? archiveOptions : archiveDocument, { additionalProperties: false }),
+			annotations: { readOnlyHint: name !== "provider_import", openWorldHint: !options },
+			async execute(_id, params) {
+				return manualRequest(name, params);
 			},
 		});
 	}
@@ -166,7 +284,7 @@ export default function pdfRagExtension(pi: ExtensionAPI) {
 	register("status", "手册状态", "比较源文件和索引覆盖，查看最近 OCR 状态，不探测上游。",
 		"/api/v2/status", "local", Type.Object({}));
 
-	register("list_providers", "元器件数据源", "列出数据源、启用状态和能力，不探测上游。",
+	register("list_providers", "元器件数据源", "列出数据源、启用状态、能力和顶层 manual_access（手册访问模式、头名和可用性），不探测上游。",
 		"/api/providers", "local", Type.Object({}));
 	register("provider_search", "元器件搜索", "联网搜索商品候选，确认商品编号后用 provider_part 查详情。",
 		"/api/providers/{provider}/search", "upstream", Type.Object({
@@ -184,6 +302,9 @@ export default function pdfRagExtension(pi: ExtensionAPI) {
 				default: "all", description: "全部/规格书/证书",
 			})),
 		}));
+	registerManual("archive_options", "手册归档选项", "本地只读，列出归档位置和分类 ID。仅 categories 分页，每页重复 default_location 和 locations。");
+	registerManual("provider_preview", "手册归档预览", "只读，可能联网。按确切商品和附件 ID 预览归档目标；不会导入，不能传 URL。");
+	registerManual("provider_import", "导入商城手册", "明确要求入库时下载或复用选中手册，按需启动索引。可直接使用默认归档；ingest_started 不代表 indexed。");
 	register("provider_catalogs", "商城分类", "联网查商城分类，将 catalog_id 传给 provider_filter；本地手册分类用 list_categories。",
 		"/api/providers/{provider}/catalogs", "upstream", Type.Object({
 			provider, match: Type.Optional(Type.String({ maxLength: 200, description: "分类关键词" })),

@@ -1,12 +1,14 @@
-import { archiveId, type ArchiveConfig, type ArchiveRules } from './api.ts'
+import { archiveId, type ArchiveConfig, type ArchiveOptions, type ArchiveRules } from './api.ts'
 
-export function locationOptions(rules: ArchiveRules) {
-  return rules.locations.map(({ id, root, path }) => ({
-    label: `${root} · ${path || '根目录'}${id === rules.default_location ? '（默认）' : ''}`, value: id,
-  }))
+export function locationOptions(rules: ArchiveRules | ArchiveOptions) {
+  return rules.locations.map(row => {
+    const id = typeof row === 'string' ? row : row.id
+    const label = typeof row === 'string' ? row : `${row.root} · ${row.path || '根目录'}`
+    return { label: label + (id === rules.default_location ? '（默认）' : ''), value: id }
+  })
 }
 
-export function categoryOptions(rules: ArchiveRules) {
+export function categoryOptions(rules: ArchiveRules | ArchiveOptions) {
   return rules.categories.map(({ id, primary, secondary }) => ({
     label: [primary, secondary].filter(Boolean).join(' / '), value: id,
   }))

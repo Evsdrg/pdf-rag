@@ -1,6 +1,6 @@
 # pdf-rag-pi
 
-pi 原生扩展，注册与 MCP 同名的 **18 个只读** `pdf_rag_*` 工具。手册查询走 `GET /api/v2/*`，商品查询走 `GET /api/providers/*`，不提供归档管理、附件预览、下载、导入或修改索引的工具。**只读不等于离线**：以下“本地”指 PDF-RAG 服务不再请求商城或模型，pi 本身仍需连接该服务。
+pi 原生扩展共有 **21 个** `pdf_rag_*` 工具：保留原有 18 个只读工具，新增只读的归档选项和预览，**只有 `pdf_rag_provider_import` 会写入**（下载并索引）。不提供仅下载或管理操作。手册走 `/api/v2/*`，商品与归档走 `/api/providers/*`。**只读不等于离线**：以下“本地”指 PDF-RAG 服务不再请求商城或模型，pi 本身仍需连接该服务。
 
 ## 安装与配置
 
@@ -11,6 +11,14 @@ export PDF_RAG_TIMEOUT_MS=60000
 ```
 
 默认地址如上，超时默认 30000 毫秒。`typebox` 和 pi SDK 由宿主提供，使用 Node 内置 `fetch`，无需安装运行依赖。需配套支持以下路由的后端，不回退旧协议。
+
+### 手册归档访问
+
+`pdf_rag_list_providers()`（`GET /api/providers`）在顶层返回 `manual_access`：`mode` 为 `trusted` 或 `token`，`header` 为头名或 `null`，`available` 为服务端可用性布尔值。这个查询不发送令牌，也不校验客户端凭据。
+
+- `trusted` 无需令牌。`token` 模式由部署者在 **pi 客户端环境**注入 `PDF_RAG_MANUAL_TOKEN`。不要在对话、工具参数或 URL 中填写令牌。
+- `PDF_RAG_MANUAL_TOKEN_HEADER` 默认 `X-Manual-Token`；若服务使用旧令牌头，可显式指定 `X-Admin-Token`。头名不会随服务响应自动切换。自定义头须全匹配 `X-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*`（ASCII，不区分大小写，最多 64 字符）。保留前缀 `X-Archive-`、`X-Forwarded-`、`X-Original-`、`X-HTTP-`、`X-MCP-` 和头名 `X-Real-IP`、`X-Request-ID`、`X-Rewrite-URL`、`X-Method-Override`、`X-Requested-With` 不可用。
+- 只有下述三个归档请求使用这组环境变量，均不跟随重定向。`PDF_RAG_URL` 应直接指向可信 HTTP(S) 服务源地址，不含用户信息、路径、查询串或片段；远程部署请用 HTTPS。
 
 ## 手册查询怎么选
 
@@ -41,11 +49,23 @@ export PDF_RAG_TIMEOUT_MS=60000
 4. `provider_search`、`provider_filter` 都可传 `limit` 1–30、`page` 1–150 和 `sort`：0 综合、1/2 价格升/降、6 销量、8/9 库存降/升。立创用 `has_more` 判断是否可继续翻页，`capped` 提醒总数或页数受限。条件筛选可直接比较 `stock_quantity`、`first_tier_price`、`first_tier_minimum_quantity` 和 `currency`，未知不等于零。
 5. 确认 `product_id` 后用 `pdf_rag_provider_part` 读详情；`include_price=false` 跳过额外的价格和库存请求。`pdf_rag_provider_documents` 列出附件和本地绑定，`kind` 为 `all`（默认）、`spec` 或 `cert`。传 `local_only=true` 和确切商品编号只查本地，在线来源关闭时也可用。
 
-列附件不会访问原厂或下载文件。`external=true` 只表示原厂链接，不表示禁止下载，也不保证能下载。管理员可在 Web / REST 按 `product_id` 和 `document_id` 选择「仅下载」或「下载并索引」。若原厂返回网页等非 PDF 内容，服务不保存，仍可在 Web 选择「打开原厂链接」。
+列附件不会访问原厂或下载文件。`external=true` 只标明链接来源，不保证链接指向可用的 PDF。查询商品或找资料不要求导入。
+
+## 归档选项、预览与导入
+
+| 工具 | 请求 | 用途 |
+|---|---|---|
+| `pdf_rag_archive_options` | `GET /api/providers/archive-options` | 本地只读。`limit` 为 1–100（默认 50），`cursor` 默认 `""`。每页都返回 `default_location` 和字符串数组 `locations`。只有 `categories`（每项含 `id`、`primary`、`secondary`）按 `count`、`total`、`truncated`、`next_cursor` 分页。 |
+| `pdf_rag_provider_preview` | `GET /api/providers/{provider}/products/{product_id}/archive/{document_id}` | 只读，可能联网。预览附件与目标位置，不写入。 |
+| `pdf_rag_provider_import` | `POST /api/providers/{provider}/products/{product_id}/import/{document_id}` | **唯一写操作**，可能联网下载并索引。无请求体、无查询参数，不自动重试。 |
+
+预览和导入使用同一组参数：`provider` 取自数据源，`product_id` 是确切商品编号，`document_id` 取自该商品的 `provider_documents`，必须是 64 位小写十六进制。不要传 URL、文件路径或自定义请求头。可选 `location` 取 `locations` 中的 ID，`category` 取 `categories[].id`（不是显示名、商城分类或索引路径）。非空 ID 须匹配 `^[A-Za-z0-9_-]{1,48}$`，分别通过 `X-Archive-Location`、`X-Archive-Category` 发送；省略或留空不发对应头。
+
+**仅在用户明确要求入库时导入。** 使用默认归档时不要求先查选项或预览；位置或附件有歧义时先核对。`ingest_started` 只表示索引任务已启动，`pending_indexing` 表示已关联但需稍后重试。预览和导入保留含 `schema_version: 2` 的原始 REST 成功结果。归档失败时仅报告 HTTP 状态和可安全展示的 `error.code`，不转述 `detail`、`error.message`、`error.details` 或底层异常。若导入超时或结果不明，用 `provider_documents(local_only=true)` 核对本地绑定后再决定下一步。
 
 ## 续读与引用
 
-`content` 中只有一个 `schema_version=2` JSON 文本块，页图另有图片块；`details` 保留宿主使用的解析结果。检查 `warnings` 和 `degraded`。只有非空 `next_cursor` 才能作为 `cursor` 续读，其他条件保持不变。`continuation.type="refine_query"` 表示应缩小范围重查，不要构造游标。
+`content` 中只有一个 JSON 文本块，页图另有图片块；`details` 保留宿主使用的解析结果。检查 `warnings` 和 `degraded`。只有非空 `next_cursor` 才能作为 `cursor` 续读，其他条件保持不变。`continuation.type="refine_query"` 表示应缩小范围重查，不要构造游标。
 
 `snippet` 仅供定位。回读或看图时，将同一文件的 `snippet_ref.index_md5` 或 `grep` 页的 `index_md5` 传给 `expected_md5`。收到 **409 `SOURCE_CHANGED`** 就停止引用，请重索引后重新检索；不要去掉校验重试。核对型号、条件、单位和原文，引用给出文件及页码。更多示例见[技能说明](skills/pdf-rag/SKILL.md)。
 
@@ -57,4 +77,4 @@ Node 24 及以上可在仓库根目录直接运行，无需先安装 pi SDK 或 
 node --experimental-strip-types --test clients/pi/pdf-rag-pi/tests/adapter.test.mjs
 ```
 
-测试使用临时模块以及宿主、TypeBox 和 `fetch` 替身，覆盖注册与路由、自动模式、重复数组、空文件范围、续读、版本冲突和图片载荷，不请求实际服务。
+测试在内存中加载适配器，使用模拟环境和宿主、TypeBox、`fetch` 替身，覆盖原有查询、续读、版本与图片行为，以及归档路由、令牌隔离、输入校验、重定向与错误脱敏。不读取实际服务配置，不请求实际服务。

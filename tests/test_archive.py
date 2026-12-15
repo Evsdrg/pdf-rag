@@ -19,7 +19,7 @@ from pydantic import ValidationError
 
 import server
 from backend import (agent_api, agent_documents, agent_grep, archive_layout, archive_rules, config,
-                     doc_utils, ingest, library, main, provider_bindings, provider_service, retrieval)
+                     doc_utils, ingest, ingest_lock, library, main, provider_bindings, provider_service, retrieval)
 from backend.providers import LCSCProvider, ProductDetail, ProviderRegistry
 from backend.providers.lcsc import LCSCAttachment
 from tests.support import override_config
@@ -233,6 +233,81 @@ class ArchiveIntegrationTest(unittest.TestCase):
         bad = self.client.post(self.route('C1', 'import'), headers={**self.auth, 'X-Archive-Location': 'unsafe'})
         self.assertEqual(bad.status_code, 422)
         self.download.assert_not_called()
+
+    def test_trusted_mcp_import_retry_after_lock_race_then_verify_evidence(self):
+        self.enterContext(patch.multiple(config, ADMIN_TOKEN='', MANUAL_ACCESS='', MANUAL_TOKEN='',
+                                         MANUAL_TOKEN_HEADER='', MCP_MANUAL_BACKEND=''))
+        self.enterContext(patch.object(ingest_lock, 'LOCK_FILE', self.root / 'ingest.lock'))
+        self.enterContext(patch.object(ingest_lock, 'spawn', self.spawn))
+        self.enterContext(patch.object(ingest_lock, 'busy', return_value=''))
+        product = dict(provider='lcsc', product_id='C5219190')
+
+        async def verify():
+            async with Client(server.mcp) as client:
+                async def call(name, error=False, **kwargs):
+                    result = await client.call_tool('pdf_rag_' + name, kwargs, raise_on_error=False)
+                    self.assertEqual(result.is_error, error, result.content)
+                    return json.loads(result.content[0].text)
+
+                doc, = (await call('provider_documents', **product))['attachments']
+                args = {**product, 'document_id': doc['document_id']}
+                preview = await call('provider_preview', **args)
+                self.assertFalse(preview['reused'])
+                self.assertEqual(list((self.root / 'external').iterdir()), [])
+                self.assertFalse(provider_bindings.list_bindings())
+                with patch.object(ingest_lock, 'busy', return_value='123'):
+                    error = await call('provider_import', error=True, **args)
+                    self.assertEqual(error['error']['code'], 'INGEST_BUSY')
+                self.download.assert_not_called()
+                self.spawn.assert_not_called()
+                with patch.object(ingest_lock, 'spawn', side_effect=ingest_lock.IngestBusy(123)):
+                    pending = await call('provider_import', **args)
+                self.assertTrue(pending['stored'] and pending['pending_indexing'])
+                self.assertFalse(pending['ingest_started'] or pending['indexed'])
+                self.assertEqual(pending['file'], preview['file'])
+                with LCSCProvider(enabled=False) as disabled, patch.object(
+                        provider_service, '_REGISTRY', ProviderRegistry([disabled])):
+                    self.assertTrue((await call('provider_preview', **args))['reused'])
+                    started = await call('provider_import', **args)
+                    self.assertFalse(started['stored'] or started['indexed'])
+                    self.assertTrue(started['ingest_started'])
+                    again = await call('provider_import', **args)
+                    self.assertTrue(again['indexed'])
+                    self.assertFalse(again['stored'] or again['ingest_started'])
+                    local, = (await call('provider_documents', **product, local_only=True))['local_documents']
+                    self.assertTrue(local['exists'] and local['indexed'])
+                    self.assertEqual(local['file'], preview['file'])
+                self.spawn.assert_called_once_with(['--only', preview['file']])
+                self.download.assert_called_once()
+                evidence = await call('find_evidence', query='supply', files=[local['file']])
+                hit = evidence['evidence'][0]
+                self.assertEqual(hit['file'], preview['file'])
+                page = await call('read_page', file=hit['file'], page=1,
+                                  expected_md5=hashlib.md5(self.bodies['C5219190']).hexdigest())
+                self.assertIn('TPS631000DRLR VDD supply', page['text'])
+
+        asyncio.run(verify())
+
+    def test_token_manual_requests_use_saved_choices_and_keep_admin_separate(self):
+        self.save(locations=[dict(id='default'), dict(id='lab', root='lab', path='硬件')])
+        self.enterContext(patch.multiple(config, MANUAL_TOKEN=secrets.token_hex(16), MANUAL_TOKEN_HEADER='X-Lab-Key'))
+        headers = {'X-Lab-Key': config.MANUAL_TOKEN}
+        selection = {**headers, 'X-Archive-Location': 'lab', 'X-Archive-Category': 'mcu'}
+        doc = self.route('C1', 'archive')
+        self.assertEqual(self.client.get(doc, headers=self.auth).status_code, 403)
+        self.assertEqual(self.client.get(self.settings, headers=headers).status_code, 403)
+        planned = self.client.get(doc, headers=selection).json()['file']
+        self.assertTrue(planned.startswith('external/@roots/lab/硬件/MCU与SoC/'))
+        self.download.assert_not_called()
+        r = self.client.post(doc.replace('/archive/', '/download/'), headers=headers)
+        self.assertEqual(r.content, self.bodies['C1'])
+        self.assertFalse(list(self.lab.iterdir()))
+        self.spawn.assert_not_called()
+        result = self.client.post(doc.replace('/archive/', '/import/'), headers=selection).json()
+        self.assertEqual(result['file'], planned)
+        self.spawn.assert_called_once_with(['--only', planned])
+        self.assertNotIn(config.MANUAL_TOKEN, str(self.download.call_args_list))
+        self.assertNotIn(config.MANUAL_TOKEN, str(provider_bindings.list_bindings()))
 
     def test_real_bindings_aliases_rest_mcp_and_metadata_refresh(self):
         self.save(classification='preset', ownership='current', manufacturers=BRANDS)

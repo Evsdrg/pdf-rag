@@ -10,7 +10,9 @@
 | 仓库 + Docker Compose | 单容器部署 Web、REST 和 MCP | `docker compose up -d --build` |
 | 交付包 | 将源码、索引和可选手册一起迁移到另一台机器 | 解压后按包内布局启动 |
 
-三种方式共用 `.env` 和 `data/settings.json` 的配置语义。裸机默认监听 `127.0.0.1:8100`，Compose 已设容器内监听 `0.0.0.0:8100`。重启、关闭、归档规则读写、目录预建、附件路径预览、下载、导入和外部同步都要求 `X-Admin-Token` 匹配 `ADMIN_TOKEN`，未配置时禁用。这不是全站访问控制。
+三种方式共用 `.env` 和 `data/settings.json` 的配置语义。裸机默认监听 `127.0.0.1:8100`，Compose 已设容器内监听 `0.0.0.0:8100`。
+
+**升级注意：未配置任何令牌时，单份手册由默认拒绝变为默认允许。** 这适合只有可信用户能访问的实例。立创在线访问仍需 `LCSC_ENABLED=1`。如需限制取件，请在升级前设置 `MANUAL_ACCESS=token` 并通过部署环境注入 `MANUAL_TOKEN`；只配置了 `ADMIN_TOKEN` 的旧部署仍需原管理头。重启、关闭、归档规则、目录预建和外部全量同步仍要求 `ADMIN_TOKEN`，未配置则禁用。两种令牌都不是全站鉴权，配置、索引维护和数据包等路由仍需从网络或反向代理限制访问。
 
 ## 2. 仓库部署
 
@@ -99,11 +101,17 @@ python -c "import tarfile,zstandard as z; f=open('pdf-rag-<日期>.tar.zst','rb'
 
 ## 4. 接入 MCP
 
-系统提供 18 个 `pdf_rag_*` 工具，全部只读。默认与后端同进程、同端口挂载在 `/mcp`；也可独立以 stdio 运行，按需选择一种。
+系统提供 21 个 `pdf_rag_*` 工具，20 个只读，只有 `pdf_rag_provider_import` 会写库。默认与后端同进程、同端口挂载在 `/mcp`；也可独立以 stdio 运行，按需选择一种。
 
 接入后可用 `pdf_rag_status` 看本地覆盖，再用 `pdf_rag_resolve_part` 查型号，把确认的 `files` 交给 `pdf_rag_find_evidence`。这条路径默认不访问商城或模型。普通 `pdf_rag_search` 默认混合检索并重排，只查本地需同时传 `mode="fts"`、`rerank=false`。读页和补上下文可能触发 OCR。
 
-可选数据源用 `pdf_rag_list_providers` 查看能力和启用状态，不发起探测。立创默认关闭；按需设置 `LCSC_ENABLED=1` 后重启。即使在线查询关闭，仍可在 Web「元器件数据源」按完整商品号仅查本地，或给 `pdf_rag_provider_documents` 传 `local_only=true`。从「仅查本地」转到「检索关联手册」时，首次检索限定到关联文件，使用全文检索且关闭重排；可在检索页手动更改。归档管理、附件预览、下载、导入和同步只走 Web / REST 管理接口，不是 MCP 工具。
+可选数据源用 `pdf_rag_list_providers` 查看能力和启用状态，不发起探测。立创默认关闭；按需设置 `LCSC_ENABLED=1` 后重启。即使在线查询关闭，仍可在 Web「元器件数据源」按完整商品号仅查本地，或给 `pdf_rag_provider_documents` 传 `local_only=true`。从「仅查本地」转到「检索关联手册」时，首次检索限定到关联文件，使用全文检索且关闭重排；可在检索页手动更改。按 `pdf_rag_provider_documents` 给出的商品和附件 ID，可用 `pdf_rag_provider_preview` 预览，或直接 `pdf_rag_provider_import` 按默认规则导入；指定位置和分类时用 `pdf_rag_archive_options` 查 ID。仅下载 PDF、修改归档规则及全量同步留给 Web / REST。
+
+#### 手册操作鉴权
+
+- **可信自用**：不配置令牌即可使用下方 HTTP 或 stdio 示例。已配置 `ADMIN_TOKEN` 却想单独开放手册时，显式设 `MANUAL_ACCESS=trusted`。
+- **按头鉴权**：服务端设置 `MANUAL_ACCESS=token`、注入独立 `MANUAL_TOKEN` 并重启。HTTP MCP 客户端在该连接的 `headers` 里配置 `X-Manual-Token`，值由客户端的密钥管理功能注入。若服务端另设 `MANUAL_TOKEN_HEADER=X-Lab-Key`，则改用 `X-Lab-Key`。只配置旧管理员令牌的服务仍用 `X-Admin-Token`；推荐分配独立手册令牌，不向 Agent 分发管理员凭据。
+- `pdf_rag_list_providers` 的 `manual_access` 说明模式、所需头名和配置可用性，不返回密钥。客户端不要把密钥放入工具参数、URL 或对话。Web 只在需要时显示输入框；命令行客户端见下文。完整优先级见[配置说明](docs/CONFIGURATION.md#单份手册的访问权限)。
 
 ### 4.1 Streamable HTTP
 
@@ -114,6 +122,8 @@ python -c "import tarfile,zstandard as z; f=open('pdf-rag-<日期>.tar.zst','rb'
   "timeoutMs": 60000
 }
 ```
+
+令牌模式下，为上面的连接添加请求头配置，例如 `"headers": {"X-Manual-Token": "<客户端注入的密钥引用>"}`。占位符不是真实值，引用语法取决于所用客户端。只向受信的服务发送，远程用 HTTPS。反向代理需保留真实 Host、协议和专用头，不记录头值。浏览器调用手册接口仅允许同源及开发来源 `http://localhost:5173`、`http://127.0.0.1:5173`，不依赖 CORS 阻止跨站写入。
 
 Streamable HTTP 按无状态运行，服务更新后不要求因旧 `Mcp-Session-Id` 重新 initialize 或重连。
 客户端地址应保留尾斜杠；`/mcp` 只会收到到 `/mcp/` 的 `307` 重定向，不跟随重定向的客户端会失败。
@@ -130,7 +140,11 @@ Streamable HTTP 按无状态运行，服务更新后不要求因旧 `Mcp-Session
 }
 ```
 
-Windows 将 Python 路径改为 `.venv\\Scripts\\python.exe`。`cwd` 必须是项目根目录，以便读取 `.env`、语料和索引。独立进程仍与后端共享同一套领域逻辑，但不应同时执行多个索引写任务。
+Windows 将 Python 路径改为 `.venv\\Scripts\\python.exe`。`cwd` 必须是项目根目录，以便读取 `.env`、语料和索引。stdio 无 HTTP 请求头；令牌模式由**启动客户端的进程环境**提供 `PDF_RAG_MANUAL_TOKEN`，不从项目 `.env` 自动授权。pi 使用同名客户端变量，另可设置 `PDF_RAG_MANUAL_TOKEN_HEADER`。可信模式均无需这些客户端变量。
+
+### 4.3 独立 HTTP / 跨容器
+
+同一项目目录、同一 PID 空间下可以共享 `ingest.lock`。不同容器不能用这个 PID 锁协调入库，**升级旧双容器部署时，在独立 MCP 容器设置 `MCP_MANUAL_BACKEND=http://pdf-rag:8100`**（见 `compose.yaml` 注释示例），将手册操作委托给同库唯一写入后端；两端保持手册权限配置一致。地址只接受固定 HTTP(S) 源，不带凭据、路径、查询或片段。委托不跟随跳转，失败不回退本地写入。未配置委托时 `server.py` 直接使用所在目录的本地服务逻辑。
 
 工具清单、返回字段和调用顺序见[MCP/Agent 协议](docs/MCP-PROTOCOL.md)，HTTP 对照见[API 参考](docs/HTTP-API.md)。pi 的原生接入包见[客户端说明](clients/pi/pdf-rag-pi/README.md)。
 

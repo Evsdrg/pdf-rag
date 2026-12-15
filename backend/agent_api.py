@@ -234,8 +234,8 @@ def search(query: str, category: str = "", top_k: int = 5, file: str = "",
 
 
 def provider_list() -> dict:
-    from . import provider_service
-    return response(**provider_service.list_providers())
+    from . import manual_access, provider_service
+    return response(**provider_service.list_providers(), manual_access=manual_access.policy().public())
 
 
 def _bounded(payload: dict, hint: str) -> dict:

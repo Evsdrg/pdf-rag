@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onScopeDispose, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { NAlert, NButton, NCard, NCheckbox, NCollapse, NCollapseItem, NDescriptions, NDescriptionsItem,
   NEmpty, NInput, NSelect, NSpace, NSpin, NTable, NTag, useMessage } from 'naive-ui'
@@ -19,8 +19,11 @@ const providers = computed(() => sources.value.map(({ name, enabled }) => ({
 const products = useProviderSearch(message)
 const { provider, result, candidates, hasMore, selected, localQuery, searching, selecting, importing, downloading, refreshing,
   search, clearSearch, turnPage, lookupLocal, selectProduct, importDocument, downloadDocument, refreshLocalDocuments } = products
-const { adminToken, location, category, choices, loading: loadingChoices, previewing, preview,
-  loadChoices, clearChoices, previewDocument, cancelPreview, confirmPreview } = useProviderArchive(products, message)
+const { manualAccess, manualToken, policy, manualReady, manualAuth, location, category, choices, loading: loadingChoices,
+  previewing, preview, loadChoices, clearChoices, previewDocument, cancelPreview, confirmPreview } = useProviderArchive(products, message)
+const adminToken = ref('')
+watch(provider, () => { adminToken.value = '' }, { flush: 'sync' })
+onScopeDispose(() => { adminToken.value = '' })
 const source = computed(() => sources.value.find((item) => item.name === provider.value))
 const supports = (action: string) => !!source.value && (source.value.capabilities?.includes(action) ?? true)
 const canImport = computed(() => supports('import') && source.value?.enabled)
@@ -97,6 +100,7 @@ async function viewProduct(item: ProviderSummary, localOnly = false) {
 async function loadProviders() {
   try {
     const result = await getProviders()
+    manualAccess.value = result.manual_access
     sources.value = result.providers
     const preferred = sources.value.find((item) => item.enabled) ?? sources.value[0]
     if (!source.value?.enabled && preferred) provider.value = preferred.name
@@ -107,7 +111,7 @@ async function loadProviders() {
 loadProviders()
 
 async function syncDocuments() {
-  if (!adminToken.value) return message.warning('同步索引需要填写 ADMIN_TOKEN')
+  if (!adminToken.value.trim()) return message.warning('同步索引需要填写 ADMIN_TOKEN')
   const source = provider.value
   try {
     await syncProviderDocuments(source, adminToken.value)
@@ -147,11 +151,28 @@ function searchLocal() {
         <n-button type="primary" :loading="searching" @click="submit">{{ filtering ? '按条件查询' : '在线查询' }}</n-button>
         <n-button v-if="filtering" @click="resetFilter">重置条件</n-button>
       </n-space>
-      <n-space v-if="supports('import') || supports('sync') || online('download')">
-        <n-input v-model:value="adminToken" type="password" show-password-on="click" placeholder="下载、导入或同步时需要 ADMIN_TOKEN"
-          :input-props="{ autocomplete: 'off', 'aria-label': '数据源管理令牌' }" style="width: 340px" />
-        <n-button v-if="supports('sync')" secondary :disabled="!source?.enabled" @click="syncDocuments">同步外部手册索引</n-button>
-      </n-space>
+      <template v-if="supports('import') || online('download')">
+        <n-alert v-if="policy.mode === 'unavailable'" type="warning">
+          服务端手册访问配置错误，暂时无法下载、预览归档、导入或重试索引。查询不受影响，请联系管理员。
+        </n-alert>
+        <n-space v-else-if="policy.mode === 'token'" align="center" wrap>
+          <span>手册访问令牌</span>
+          <n-input v-model:value="manualToken" type="password" show-password-on="click" clearable
+            :placeholder="policy.header === 'X-Admin-Token' ? '兼容模式：填写 ADMIN_TOKEN' : '下载、预览、导入或重试时填写'"
+            :input-props="{ autocomplete: 'off', 'aria-label': '手册访问令牌' }" style="width: 310px" />
+          <span class="access-note">仅当前页面使用，不用于同步</span>
+        </n-space>
+        <span v-else class="access-note">手册访问：已信任，无需填写令牌</span>
+      </template>
+      <n-collapse v-if="supports('sync')">
+        <n-collapse-item title="管理员操作 · 同步外部手册索引" name="sync">
+          <n-space align="center" wrap>
+            <n-input v-model:value="adminToken" type="password" show-password-on="click" clearable placeholder="同步专用 ADMIN_TOKEN"
+              :input-props="{ autocomplete: 'off', 'aria-label': '同步管理令牌' }" style="width: 310px" />
+            <n-button secondary :disabled="!source?.enabled || !adminToken.trim()" @click="syncDocuments">同步外部手册索引</n-button>
+          </n-space>
+        </n-collapse-item>
+      </n-collapse>
       <n-alert v-if="result?.warnings?.length" type="warning">
         {{ result.warnings.map(warning => warning.message).join('；') }}
       </n-alert>
@@ -259,7 +280,7 @@ function searchLocal() {
                   </template>
                   <template v-else>
                     <span>按默认规则归档</span>
-                    <n-button size="small" secondary :loading="loadingChoices" :disabled="!!importing" @click="loadChoices">选择位置和分类</n-button>
+                    <n-button size="small" secondary :loading="loadingChoices" :disabled="!manualReady || !!importing" @click="loadChoices">选择位置和分类</n-button>
                   </template>
                 </n-space>
                 <div v-for="{ item, href } in attachments" :key="item.document_id">
@@ -270,16 +291,16 @@ function searchLocal() {
                     <template v-else>
                       <n-button v-if="href" size="small" tag="a" :href="href" target="_blank" rel="noopener noreferrer">打开原厂链接</n-button>
                       <n-button v-if="online('download')" size="small" :loading="downloading === item.document_id"
-                        :disabled="!!downloading" title="保存 PDF 到本机，不导入资料库" @click="downloadDocument(item, adminToken)">仅下载</n-button>
+                        :disabled="!manualReady || !!downloading" title="保存 PDF 到本机，不导入资料库" @click="downloadDocument(item, manualAuth)">仅下载</n-button>
                       <n-tag v-if="item.already_imported" type="info" size="small">已关联</n-tag>
                       <template v-else-if="canImport">
                         <n-button v-if="canArchive" size="small"
                           :loading="previewing === item.document_id || (!!choices && importing === item.document_id)"
-                          :disabled="!!importing || refreshing || loadingChoices" @click="previewDocument(item)">
+                          :disabled="!manualReady || !!importing || refreshing || loadingChoices" @click="previewDocument(item)">
                           {{ preview?.item === item ? '重新预览' : choices ? '预览后导入' : '预览路径' }}
                         </n-button>
                         <n-button v-if="!choices && preview?.item !== item" size="small" :loading="importing === item.document_id"
-                          :disabled="!!importing || refreshing || loadingChoices || !!previewing" @click="importDocument(item, adminToken)">下载并索引</n-button>
+                          :disabled="!manualReady || !!importing || refreshing || loadingChoices || !!previewing" @click="importDocument(item, manualAuth)">下载并索引</n-button>
                       </template>
                     </template>
                   </n-space>
@@ -287,7 +308,7 @@ function searchLocal() {
                     <strong>{{ preview.reused ? '复用已有手册' : '将导入到' }}</strong> · <code>{{ preview.file }}</code>
                     <div v-for="(warning, i) in preview.warnings" :key="i">{{ warning }}</div>
                     <n-space size="small" style="margin-top: 8px">
-                      <n-button type="primary" size="small" :disabled="!!importing || refreshing" @click="confirmPreview(item)">确认导入并索引</n-button>
+                      <n-button type="primary" size="small" :disabled="!manualReady || !!importing || refreshing" @click="confirmPreview(item)">确认导入并索引</n-button>
                       <n-button size="small" @click="cancelPreview">取消</n-button>
                     </n-space>
                   </n-alert>
@@ -298,7 +319,7 @@ function searchLocal() {
                   <n-tag v-if="!item.exists" size="small" type="error">原件缺失</n-tag>
                   <n-tag v-else size="small" :type="item.indexed ? 'success' : 'warning'">{{ item.indexed ? '已索引' : '待索引' }}</n-tag>
                   <n-button v-if="supports('import') && item.exists && !item.indexed" size="tiny" :loading="importing === item.document_id"
-                    :disabled="!!importing || refreshing" @click="importDocument(item, adminToken)">重试索引</n-button>
+                    :disabled="!manualReady || !!importing || refreshing" @click="importDocument(item, manualAuth)">重试索引</n-button>
                 </div>
               </n-space>
             </n-collapse-item>
@@ -314,5 +335,5 @@ function searchLocal() {
 .parameters { max-height: 360px; overflow: auto; font-size: 12px; white-space: pre-wrap; }
 .archive-bar { padding: 10px; color: #a6adc8; font-size: 13px; background: #181825; }
 .archive-preview { margin-top: 8px; overflow-wrap: anywhere; }
-.local-doc { color: #a6adc8; font-size: 12px; }
+.access-note, .local-doc { color: #a6adc8; font-size: 12px; }
 </style>

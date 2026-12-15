@@ -1,6 +1,6 @@
 # MCP / Agent 返回协议
 
-MCP 提供 **18 个只读工具**，与 REST 共用手册查询、原件读取和 Provider 查询逻辑。只读指不改手册、索引或配置，不等于每次都离线。文本工具返回单份 JSON 文本（`schema_version: 2`），不在 `structuredContent` 里重复；页图另带图片块。路径和请求参数见 [HTTP API 参考](HTTP-API.md)。
+MCP 提供 **21 个工具，20 个只读，只有 `pdf_rag_provider_import` 写库**。与 REST 共用手册查询、原件读取和单附件导入逻辑。只读指不改手册、索引或配置，不等于每次都离线。文本工具返回单份 JSON 文本（`schema_version: 2`），不在 `structuredContent` 里重复；页图另带图片块。路径和请求参数见 [HTTP API 参考](HTTP-API.md)。
 
 ## 1. 从型号查到原文
 
@@ -45,8 +45,18 @@ MCP 提供 **18 个只读工具**，与 REST 共用手册查询、原件读取�
 - 参数选型：`pdf_rag_provider_catalogs(provider="lcsc", match="温湿度", leaf=true)` 找商城分类编号；再用 `pdf_rag_provider_filter(provider="lcsc", catalog_id=922, facets=true, limit=3)` 确认可选项，最后加 `params=["温度精度<=±0.5℃", "湿度精度<=±3%RH"]` 重查。实际编号与参数以当次分面为准。默认仅现货，`preorder=true` 含预订；`capped`、`has_more`、`facets_truncated` 与 `warnings` 分别提示总数封顶、可能有下一页、选项不完整与其他限制。
 - 比较候选：立创 `provider_search` 和 `provider_filter` 都返回 `page/limit/total/has_more/capped`。下一页依据 `has_more`，不要用本页条数推断；`total=null` 表示未知。关键词接口的零值不可信，因此不把它当成库存。条件筛选直接返回 `stock_quantity` 和首档的 `first_tier_price/first_tier_minimum_quantity/currency`，未知为 `null`；首档不是最低单价，完整阶梯价和采购条件以 `provider_part` 为准。
 - `pdf_rag_provider_documents` 默认只读商城附件列表和本地绑定，不访问原厂、不下载附件。已知确切商品号（如 `C123`）时传 `local_only=true`，即使在线开关关闭也只读 `local_documents`，`attachments` 为空。分别看 `exists` 和 `indexed`，不能拿型号代替商品号。
-- `attachments` 中的 `external=true` 只表示原厂链接，不保证能下载。管理员可在 Web / REST 按 `product_id` 和 `document_id` 预览路径、仅下载或导入。归档规则、目录预建、附件预览、下载、导入和外部同步都不是 MCP 工具。
+- `attachments` 中的 `external=true` 只表示原厂链接，不保证能下载。仅下载 PDF 留给 Web / REST，MCP 不返回大文件，也不提供归档规则编辑、批量建目录、外部同步或进程管理。
 - Agent 根据用户需求拆解任务、选择候选并判断需要核对哪些原文。商品信息不替代手册证据。
+
+### 单份手册归档与入库
+
+`pdf_rag_list_providers` 顶层的 `manual_access` 只声明服务策略，不代表本次请求已认证。`trusted` 无需头；`token` 由客户端在传输层发送 `header` 指定的请求头。`available=false` 表示服务配置无效。不要向模型提供密钥，也不要把密钥写进调用参数。接入方式见[部署指南](../DEPLOY.md#4-接入-mcp)。
+
+- `pdf_rag_archive_options(limit=50, cursor="")`：本地只读。每页都有 `default_location` 和位置 ID 数组 `locations`。仅 `categories` 按 `next_cursor` 续读，`limit` 1–100，每项含 `id/primary/secondary`。
+- `pdf_rag_provider_preview(provider, product_id, document_id, location="", category="")`：只读，可能查商城元数据。返回逻辑路径 `file`、`reused` 和 `warnings`；不下载 PDF、不预留路径。可选 `location` 是位置 ID，`category` 是预设分类 ID，不是搜索路径或商城编号。
+- `pdf_rag_provider_import`：参数与预览相同。**仅在明确要求入库时**传确切商品编号与该商品 `provider_documents` 返回的 64 位小写十六进制 `document_id`。不接收 URL、任意目录或文件。默认归档可直接导入，不强制先查选项或预览。可能下载、写入手册及绑定并启动定向索引，索引可能使用所配置的模型服务。
+
+`stored` 指新写入原件，`ingest_started` 只表示任务已启动，`indexed` 才表示当前内容已在库。入口繁忙返回 `INGEST_BUSY`；已关联后启动失败返回 `pending_indexing=true`，不是排队。可按原标识重试，来源关闭后仍可复用通过校验的本地附件。超时先用 `provider_documents(local_only=true)` 核对绑定和索引状态，确认后再按 `files` 查证。
 
 ### 示例：单节锂电池供电，输出 3.8 V，要求高效和可开关
 
@@ -182,6 +192,10 @@ MCP 提供 **18 个只读工具**，与 REST 共用手册查询、原件读取�
 | 400 `INDEX_NOT_FOUND` / 404 `FILE_NOT_FOUND` | 区分缺索引与缺原件，分别检查索引和来源目录 |
 | 409 `SOURCE_CHANGED` | 原件与指定摘要不符。确认版本、补回原件或重索引后再查，不要去掉摘要拼接两版内容 |
 | 409 `SEARCH_INVALIDATED` | 检索期间索引或配置重置，重新发起查询，不沿用旧候选 |
+| 403 `MANUAL_FORBIDDEN` | 由客户端检查手册请求头、重复凭据或浏览器来源，不把凭据交给模型 |
+| 503 `MANUAL_ACCESS_UNAVAILABLE` | 部署端修正手册模式、密钥或头名后重启；普通查询不受影响 |
+| 409 `INGEST_BUSY` | 本次导入尚未取件，等待当前索引任务结束再试 |
+| 502 `MANUAL_BACKEND_ERROR` | 独立 MCP 委托失败，先查本地绑定，切勿自动重复导入 |
 | 500 `INTERNAL_ERROR` | 响应仅含安全摘要，细节看服务日志 |
 
 Web 与 pi 使用统一协议，不猜测旧数组响应。pi 安装与工具说明见[客户端文档](../clients/pi/pdf-rag-pi/README.md)。
@@ -194,4 +208,4 @@ Web 与 pi 使用统一协议，不猜测旧数组响应。pi 安装与工具说
 
 ## 7. 离线验收
 
-`tests/test_mcp_stateless.py` 核对无状态传输、工具数量和只读声明；`tests/test_query_experience.py` 对照 REST 与 MCP 的本地查询，`tests/test_source_versions.py` 验证原件变更与越界，`tests/test_openapi_contract.py` 核对实际载荷和 OpenAPI。测试用临时文档和确定性替身，不以协议通过宣称检索准确率提升。质量评测方法见 [BENCHMARKS.md](BENCHMARKS.md)。
+`tests/test_manual_access.py` 覆盖手册权限、HTTP 并发、独立 MCP 委托和真实 stdio 子进程；`tests/test_archive.py` 对合成 PDF 执行预览、入库、重试与原文查证。`tests/test_mcp_stateless.py` 核对无状态传输、工具数量和读写声明；`tests/test_query_experience.py` 对照 REST 与 MCP 的本地查询，`tests/test_source_versions.py` 验证原件变更与越界，`tests/test_openapi_contract.py` 核对实际载荷和 OpenAPI。测试用临时文档和确定性替身，不以协议通过宣称检索准确率提升。质量评测方法见 [BENCHMARKS.md](BENCHMARKS.md)。

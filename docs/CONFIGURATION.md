@@ -17,7 +17,7 @@
 - 恢复默认会清除对应覆盖，回到环境初值或内置默认值（进程环境优先于 `.env`）。`POST /api/config/reset` 不带请求体或传 `{}` 才是重置全部；指定 `names` 时须为非空的有效名称数组。
 - 保存、重置和导入配置会重置本进程的检索客户端与缓存；独立 stdio 进程不会自动重读覆盖文件。
 
-`EMBED_API_KEY`、`OCR_API_KEY`、`ADMIN_TOKEN` **只在环境层**，不进入 `config.SPECS`、设置快照、数据包或前端。测试必须重定向 `SETTINGS_FILE`，不能写穿实际运行配置。
+`EMBED_API_KEY`、`OCR_API_KEY`、`ADMIN_TOKEN`、`MANUAL_TOKEN` **只在环境层**，不进入 `config.SPECS`、设置快照、数据包或前端。测试必须重定向 `SETTINGS_FILE`，不能写穿实际运行配置。
 
 ## 2. 常用环境变量
 
@@ -39,12 +39,30 @@
 | `EMBED_INPUT_TYPE_DOC` / `EMBED_INPUT_TYPE_QUERY` | 建库/查询输入类型，Cohere 等模型需要成对配置 |
 | `RERANKER_MODEL` | 重排模型，不改变向量空间 |
 | `OCR_API_KEY` | 远程 OCR 凭据，只在环境层 |
-| `ADMIN_TOKEN` | `/api/admin/*`（含归档规则和预建目录）与 Provider 路径预览、仅下载、导入、同步要求 `X-Admin-Token`；未配置或令牌不符返回 403。不是全站鉴权 |
+| `MANUAL_ACCESS` | 留空自动选择或显式 `trusted` / `token`，见下表。仅用于归档选项、预览、仅下载和单附件导入（含重试） |
+| `MANUAL_TOKEN` / `MANUAL_TOKEN_HEADER` | 独立手册令牌和可选专用头名，默认 `X-Manual-Token`；配置后重启 |
+| `ADMIN_TOKEN` | `/api/admin/*`（含归档规则和预建目录）与 Provider 全量同步要求 `X-Admin-Token`；未配置或令牌不符返回 403。不是全站鉴权 |
+| `MCP_MANUAL_BACKEND` | 只用于独立 MCP 的手册委托。跨容器指定唯一后端服务源地址，如 `http://pdf-rag:8100`，不含路径、凭据、查询或片段 |
 | `MCP_INPROC` / `MCP_PATH` | 默认 `1`，与后端同进程挂载 `/mcp`；设 `0` 只取消挂载，不自动拉起独立服务 |
 | `MCP_TRANSPORT` / `MCP_HOST` / `MCP_PORT` | 独立 `server.py` 默认 `stdio`；选择 `http` 时默认监听 `0.0.0.0:8101` |
 | `BACKEND_HOST` / `BACKEND_PORT` | 监听地址和端口，默认 `127.0.0.1:8100` |
 
 `.env.example` 是示例，不是所有部署都应照抄的服务契约。完整可调项及范围以 Web 配置中心和 `backend/config.py` 注册表为准。
+
+### 单份手册的访问权限
+
+| 配置 | 手册权限 |
+|---|---|
+| 全部留空 | `trusted`，不发送令牌。**从旧版升级后，原本因未配管理员令牌被拒绝的单附件操作会开放** |
+| 仅设置 `ADMIN_TOKEN`，未配置手册策略 | 兼容模式，仍以 `X-Admin-Token` 校验管理员令牌 |
+| 显式 `MANUAL_ACCESS=trusted`，手册令牌和头名留空 | 即便启用管理员令牌，手册操作也免令牌 |
+| 设置独立 `MANUAL_TOKEN`，模式留空或设为 `token` | 客户端发送一次配置的 `X-Manual-Token`（或自定义头），不再用管理头替代 |
+
+非可信部署建议显式指定 `MANUAL_ACCESS=token`，并用部署密钥注入 `MANUAL_TOKEN`，这样遗漏密钥也不会退回可信模式。请使用独立高熵随机值（如 32 字节随机数的十六进制串），限非空可打印 ASCII，不含首尾空白或逗号。若头名与默认值不同，通过 `MANUAL_TOKEN_HEADER` 设置，最长 64 个字符，须匹配 `X-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*`，不区分大小写。不可用 `X-Admin-Token`、`X-Real-IP`、`X-Request-ID`、`X-Rewrite-URL`、`X-Method-Override`、`X-Requested-With` 或以 `X-Archive-`、`X-Forwarded-`、`X-Original-`、`X-HTTP-`、`X-MCP-` 开头的名称。
+
+未知模式、`trusted` 同时配置手册凭据、只设头名、显式 `token` 缺密钥、两种令牌设为相同值或其他格式错误时，仅手册操作不可用（503）。普通查询和 `GET /api/providers` 不要求令牌；顶层 `manual_access` 的 `available` 仅说明策略配置有效，不代表调用者已认证。手册接口拒绝错误、重复或混用的凭据（403），不尝试其他头、不降级。Web 仅在当前页面内存中保存输入；HTTP MCP、stdio 和 pi 见[接入说明](../DEPLOY.md#4-接入-mcp)。
+
+可信模式不检查内网地址，**所有能访问实例的原生客户端均能导入**，索引可能调用已配置的模型。只在可信网络内使用或在入口限制访问；手册和管理员令牌都不保护通用配置、索引维护、数据包等全部写接口。
 
 ### 立创手册归档
 

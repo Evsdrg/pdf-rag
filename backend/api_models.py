@@ -362,8 +362,27 @@ class ProviderInfo(_Model):
     capabilities: list[str] = Field(default_factory=list)
 
 
+class ManualAccess(_Model):
+    mode: Literal["trusted", "token"]
+    header: str | None
+    available: bool
+
+
 class ProvidersResponse(_Response):
     providers: list[ProviderInfo]
+    manual_access: ManualAccess
+
+
+class ArchiveCategory(_Model):
+    id: str
+    primary: str
+    secondary: str
+
+
+class ArchiveOptions(_BatchResponse):
+    default_location: str
+    locations: list[str]
+    categories: list[ArchiveCategory]
 
 
 class Catalog(_Model):

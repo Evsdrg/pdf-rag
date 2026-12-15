@@ -33,7 +33,7 @@ class ManufacturerTest(unittest.TestCase):
         for req in requests:
             self.assertEqual(req.method, 'GET')
             self.assertEqual(req.extensions['sni_hostname'], req.headers['host'])
-            self.assertFalse({'cookie', 'authorization', 'x-admin-token', 'referer'}.intersection(req.headers))
+            self.assertFalse({'cookie', 'authorization', 'x-admin-token', 'x-manual-token', 'referer'}.intersection(req.headers))
 
     def test_public_http_upgrade(self):
         self.send.side_effect = [httpx.Response(301, headers={'location': self.url}),

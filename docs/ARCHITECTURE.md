@@ -21,7 +21,9 @@ Web / MCP / REST 三种入口对外提供**同一套**能力。
 
 `backend/providers/` 显式注册来源。适配器负责商品号规范化、在线查询和数据归一；`capabilities` 描述实现了哪些操作，`enabled` 单独控制在线访问。`provider_service.py` 管理客户端生命周期、错误与响应转换。`document_import.py` 处理所选附件的校验、落盘与绑定，入库仍走现有任务锁。立创默认关闭，不扫描环境中的任意 Python 插件。
 
-列附件与取件分开。MCP 和 REST 只读查询列出商城附件与本地绑定，不访问原厂、不下载文件。`external=true` 只标明链接来源，不表示禁止下载。管理员通过 Web / REST 按商品 ID 和附件 ID 显式选择「仅下载」或「下载并索引」。两者均拒绝请求体和查询参数，服务按路径中的 ID 查找附件，不接受任意 URL。`providers/manufacturer.py` 匿名请求公开的 HTTP(S) 文件，支持正常重定向，不设品牌白名单。非 PDF 不保存，Web 保留「打开原厂链接」。
+列附件与取件分开。MCP 和 REST 只读查询列出商城附件与本地绑定，不访问原厂、不下载文件。`external=true` 只标明链接来源，不表示禁止下载。Web / REST 支持「仅下载」和「下载并索引」；MCP / pi 只提供后者，按商品 ID 和附件 ID 显式导入。REST 取件拒绝请求体和查询参数，各入口都不接受任意 URL。`providers/manufacturer.py` 匿名请求公开的 HTTP(S) 文件，支持正常重定向，不设品牌白名单。非 PDF 不保存，Web 保留「打开原厂链接」。
+
+`manual_access.py` 在读取选项、预览、下载和导入前按请求授权。`manual_service.py` 共用精简分类分页、预览和单附件导入；`ingest_lock.py` 在同一 PID 空间内保留子进程并启动 `--only`。独立 MCP 跨容器时使用 `manual_delegate.py` 把这三个工具的请求交给固定后端，再由后端验证、持锁和调度。不会把所有 HTTP 头转交给后端，不向外部来源透传凭据，也不在委托失败时自行写库。
 
 `agent_tasks.py` 把查询组合成两个只读任务：`resolve_part` 默认只查本地，先保留精确匹配再判断歧义；`find_evidence` 默认本地全文和型号子串、不重排，逐条核验原件版本与页号。可选上下文由读页器补充，不用商城参数替代手册原文。任务拆解和决策由 Agent 负责。
 
@@ -265,7 +267,7 @@ query
 
 `config.py` 的两层配置之外，`data/archive_rules.json` 单独保存位置、分类、厂家关系和补录，只引用已登记的根名，不保存部署路径。管理端按整份规则校验、原子替换，不随可调参数重置。
 
-**密钥只存在于环境层**：`EMBED_API_KEY` / `OCR_API_KEY` / `ADMIN_TOKEN` 绝不写入
+**密钥只存在于环境层**：`EMBED_API_KEY` / `OCR_API_KEY` / `ADMIN_TOKEN` / `MANUAL_TOKEN` 绝不写入
 配置文件、数据包、或返回给前端。这条边界在 `config.py` 里体现为环境类常量与
 `Spec` 注册表两类，前者不进 `snapshot()`。
 

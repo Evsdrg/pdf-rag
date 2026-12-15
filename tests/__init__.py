@@ -20,4 +20,7 @@ from backend import config
 
 _TEST_DATA_DIR = Path(tempfile.mkdtemp(prefix="pdfrag_test_data_"))
 config.SETTINGS_FILE = _TEST_DATA_DIR / "settings.json"
+# 手册访问测试按用例注入策略，不继承本机的授权或独立后端地址。
+config.MANUAL_ACCESS = config.MANUAL_TOKEN = config.MANUAL_TOKEN_HEADER = ""
+config.STDIO_MANUAL_TOKEN = config.MCP_MANUAL_BACKEND = ""
 atexit.register(shutil.rmtree, _TEST_DATA_DIR, True)

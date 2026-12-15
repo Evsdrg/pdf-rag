@@ -11,9 +11,11 @@ import server
 from backend import agent_api, agent_images, agent_tasks, library
 
 
-LOCAL = {"grep", "get_outline", "render_page", "list_files", "list_categories", "status", "list_providers"}
+LOCAL = {"grep", "get_outline", "render_page", "list_files", "list_categories", "status", "list_providers",
+         "archive_options"}
 MAY_USE_UPSTREAM = {"search", "find_evidence", "resolve_part", "read_page", "read_pages", "read_section",
-                    "provider_search", "provider_part", "provider_documents", "provider_catalogs", "provider_filter"}
+                    "provider_search", "provider_part", "provider_documents", "provider_catalogs", "provider_filter",
+                    "provider_preview", "provider_import"}
 
 
 def wire(result):
@@ -37,7 +39,12 @@ class MCPDiscoveryTest(unittest.IsolatedAsyncioTestCase):
         async with Client(server.mcp) as client:
             listing = await client.list_tools_mcp()
         # 计入完整的 schema、注解和 SDK 元数据；这是 UTF-8 字节预算，不是 token 数。
-        self.assertLessEqual(len(wire(listing)), 18_000)
+        # 原 18 项保留 18 KB 上限，单独限制三个手册工具（锁定 SDK 实测约 2.37 KB）。
+        additions = {"pdf_rag_archive_options", "pdf_rag_provider_preview", "pdf_rag_provider_import"}
+        manual_bytes = sum(len(wire(t)) + 1 for t in listing.tools if t.name in additions)
+        self.assertLessEqual(manual_bytes, 2_500)
+        self.assertLessEqual(len(wire(listing)) - manual_bytes, 18_000)
+        self.assertLessEqual(len(wire(listing)), 20_000)
         self.assertLessEqual(sum(len(t.description.encode()) for t in listing.tools), 2300)
         instructions = server.mcp.instructions
         self.assertLessEqual(len(instructions.encode()), 1200)
@@ -49,7 +56,7 @@ class MCPDiscoveryTest(unittest.IsolatedAsyncioTestCase):
         for item in listing.tools:
             tool = item.model_dump(by_alias=True, exclude_none=True)
             with self.subTest(tool=item.name):
-                self.assertIs(tool["annotations"]["readOnlyHint"], True)
+                self.assertIs(tool["annotations"]["readOnlyHint"], item.name != "pdf_rag_provider_import")
                 self.assertIs(tool["annotations"]["openWorldHint"], item.name.removeprefix("pdf_rag_") in MAY_USE_UPSTREAM)
                 self.assertNotIn("outputSchema", tool)
                 self.assertTrue(tool["description"])
@@ -98,8 +105,16 @@ class MCPDiscoveryTest(unittest.IsolatedAsyncioTestCase):
         check("get_outline", "max_level", [1, 6], [0, 7])
         check("render_page", "clip", [None, [0, 0.25, 1, 1]], [[0, 1], [0, 0, 1.1, 1]])
         check("render_page", "max_size", [256, 2400], [255, 2401])
-        for name in ("get_outline", "list_files", "provider_catalogs"):
+        for name in ("get_outline", "list_files", "provider_catalogs", "archive_options"):
             check(name, "limit", [1, 100], [0, 101])
+        self.assertEqual(set(schemas["archive_options"]["properties"]), {"limit", "cursor"})
+        for name in ("provider_preview", "provider_import"):
+            self.assertEqual(set(schemas[name]["required"]), {"provider", "product_id", "document_id"})
+            self.assertEqual(set(schemas[name]["properties"]),
+                             {"provider", "product_id", "document_id", "location", "category"})
+            check(name, "document_id", ["a1" * 32], ["", "a" * 63, "g" * 64, "https://example.invalid/a.pdf"])
+            for key in ("category", "location"):
+                check(name, key, ["", "lab-1", "A_2"], ["../lab", "a" * 49, "/root"])
         for name in ("provider_search", "provider_filter"):
             check(name, "sort", [0, 1, 2, 6, 8, 9], [3, 4, 5, 7, "1"])
             check(name, "page", [1, 150], [0, 151])

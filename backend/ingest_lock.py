@@ -1,9 +1,15 @@
 """Ingest PID reservation shared by API launches and direct CLI runs."""
 import os
+import subprocess
+import sys
+import threading
 from pathlib import Path
 from typing import Callable
 
 from .file_guard import file_guard
+
+_ROOT = Path(__file__).resolve().parents[1]
+LOCK_FILE = _ROOT / 'ingest.lock'
 
 
 class IngestBusy(Exception):
@@ -57,6 +63,21 @@ def claim(path: Path, launch: Callable[[], int] | None = None) -> None:
         with path.open("w", encoding="ascii") as handle:
             owner = os.getpid() if launch is None else launch()
             handle.write(str(owner))
+
+
+def spawn(extra_args: list[str], *, module: str = "backend.ingest", path: Path | None = None) -> None:
+    """API 和 MCP 共用 PID 预留。子进程不读写 stdio MCP 的协议流。"""
+    def launch() -> int:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        env = os.environ.copy()
+        env.pop('PDF_RAG_MANUAL_TOKEN', None)
+        process = subprocess.Popen([sys.executable, "-m", module, *extra_args], cwd=str(_ROOT), env=env,
+                                   creationflags=flags, stdin=subprocess.DEVNULL, stdout=sys.stderr or subprocess.DEVNULL)
+        # 及时回收异常退出的子进程，否则僵尸 PID 会让下次 busy 检查误判。
+        threading.Thread(target=process.wait, daemon=True).start()
+        return process.pid
+
+    claim(path or LOCK_FILE, launch)
 
 
 def release(path: Path) -> None:

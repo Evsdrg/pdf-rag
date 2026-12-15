@@ -1,9 +1,9 @@
 """REST endpoints for optional product data providers."""
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
 
-from . import agent_api, api_models as models
+from . import agent_api, api_models as models, manual_access, manual_service
 from .agent_routes import _call
 
 router = APIRouter(prefix="/api/providers", tags=["product providers"], responses=models.ERROR_RESPONSES)
@@ -16,6 +16,21 @@ Options = Annotated[list[str] | None, Query(max_length=30)]
 def providers():
     """列出能力和启用状态，不访问商城。"""
     return _call(agent_api.provider_list)
+
+
+@router.get("/archive-options", response_model=models.ArchiveOptions, responses={
+    403: {"model": models.ErrorResponse}, 503: {"model": models.ErrorResponse},
+})
+def archive_options(request: Request, limit: int = 50, cursor: str = ""):
+    """手册权限：仅列出逻辑位置和预设分类，不读取管理员配置接口。"""
+    def read():
+        manual_access.authorize(request)
+        manual_access.check_request(request, query_keys={"limit", "cursor"})
+        return manual_service.archive_options(limit, cursor)
+
+    result = _call(read)
+    result.headers["Cache-Control"] = "no-store"
+    return result
 
 
 @router.get("/{provider}/search", response_model=models.ProductSearchResponse)

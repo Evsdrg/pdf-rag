@@ -13,18 +13,19 @@ from urllib.parse import quote
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from . import (agent_routes, archive_layout, archive_rules, bundle, config, doc_utils, document_import, ingest_lock, library, log_filters,
-               provider_routes, provider_service, retrieval, vecstore)
+from . import (agent_api, agent_routes, archive_layout, archive_rules, bundle, config, doc_utils, document_import,
+               ingest_lock, library, log_filters, manual_access, manual_service, provider_routes, provider_service,
+               retrieval, vecstore)
 from .file_guard import data_guard
 
 ROOT = Path(__file__).resolve().parent
 
 STATE_FILE = ROOT.parent / "run_state.json"
-LOCK_FILE = ROOT.parent / "ingest.lock"
+LOCK_FILE = ingest_lock.LOCK_FILE
 
 # MCP 可选内嵌:与 HTTP API 同进程同端口(见 config.MCP_INPROC),省一个 Python
 # 进程的内存(lancedb/pyarrow/fitz 各加载一份是大头)。设 MCP_INPROC=0 则退回
@@ -34,7 +35,7 @@ if config.MCP_INPROC:
     try:
         sys.path.insert(0, str(ROOT.parent))
         from server import mcp as _mcp          # noqa: E402
-        # stateless_http:只读工具都不接收 Context,不使用 sampling/elicit/进度/订阅,
+        # stateless_http:手册授权逐次读取当前请求，不使用 sampling/elicit/进度/订阅,
         # 分页游标本身也是 HMAC 自包含的(见 agent_paging)。有状态会话不承载任何
         # 业务语义,只会让进程重启后客户端拿着旧 Mcp-Session-Id 收到 "Session not found"。
         # 关掉后每个 POST 自包含,重启/重连/多副本都不需要重新 initialize。
@@ -101,7 +102,7 @@ if _mcp_subapp is not None:
         return RedirectResponse(config.MCP_PATH + "/", status_code=307)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=manual_access.DEV_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -208,15 +209,7 @@ def _ingest_busy() -> str:
 
 
 def _spawn_ingest(extra_args: list[str], *, module: str = "backend.ingest") -> None:
-    def launch() -> int:
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-        process = subprocess.Popen([sys.executable, "-m", module, *extra_args],
-                                   cwd=str(ROOT.parent), creationflags=flags)
-        # 及时回收异常退出的子进程,否则僵尸 PID 会让下次 busy 检查误判。
-        threading.Thread(target=process.wait, daemon=True).start()
-        return process.pid
-
-    ingest_lock.claim(LOCK_FILE, launch)
+    ingest_lock.spawn(extra_args, module=module, path=LOCK_FILE)
 
 
 @app.post("/api/ingest")
@@ -539,11 +532,32 @@ def sync_provider_documents(provider: str,
     return {"ok": True, "provider": provider, "started": True}
 
 
-def _require_attachment_request(token: str, request: Request | None) -> None:
-    _require_admin(token)
-    if request is not None and (request.query_params or request.headers.get("transfer-encoding")
-                                or request.headers.get("content-length", "0") != "0"):
-        raise HTTPException(400, "仅接受商品和附件标识，不接受查询参数或请求体")
+class ManualHTTPError(HTTPException):
+    def __init__(self, error: library.LibraryError):
+        super().__init__(error.status, str(error))
+        self.payload = agent_api.error_payload(error)
+
+
+@app.exception_handler(ManualHTTPError)
+async def _manual_error(request: Request, exc: ManualHTTPError):
+    # 老 Web 仍读取 detail，MCP 委托和新客户端可按领域错误码处理。
+    return JSONResponse({**exc.payload, "detail": exc.detail}, status_code=exc.status_code,
+                        headers={"Cache-Control": "no-store"})
+
+
+@contextmanager
+def _attachment_request(token: str, request: Request | None):
+    try:
+        manual_access.authorize(request, legacy_token=token)
+        if request is not None:
+            manual_access.check_request(request)
+        yield
+    except library.LibraryError as exc:
+        raise ManualHTTPError(exc) from None
+
+
+# FastAPI 用于公布部署时的头名。实际校验从 Request 取所有同名值，不采用合并后的单值。
+ManualHeader = Annotated[str, Header(alias=manual_access.policy().header or 'X-Manual-Token')]
 
 
 @app.get('/api/admin/archive')
@@ -596,52 +610,42 @@ def archive_directories(payload: ArchiveDirectories, x_admin_token: Annotated[st
 
 @app.get('/api/providers/{provider}/products/{product_id}/archive/{document_id}')
 def preview_provider_archive(provider: str, product_id: str, document_id: str,
-                             x_admin_token: Annotated[str, Header()] = '',
+                             x_admin_token: ManualHeader = '',
                              x_archive_location: Annotated[str, Header()] = '',
-                             x_archive_category: Annotated[str, Header()] = '') -> dict:
+                             x_archive_category: Annotated[str, Header()] = '',
+                             request: Request = None, response: Response = None) -> dict:
     """预览已选附件的归档位置，不下载 PDF，不更新绑定。"""
-    _require_admin(x_admin_token)
-    try:
-        return document_import.preview_document(provider, product_id, document_id,
-                                                location=x_archive_location, category=x_archive_category)
-    except library.LibraryError as exc:
-        raise HTTPException(exc.status, '无法获取商品归档信息' if exc.code.startswith('PROVIDER_') else str(exc)) from None
-    except (OSError, ValueError):
-        raise HTTPException(409, '无法预览归档位置，请检查目录及配置') from None
+    with _attachment_request(x_admin_token, request):
+        if response is not None:
+            response.headers['Cache-Control'] = 'no-store'
+        return manual_service.preview(provider, product_id, document_id,
+                                      location=x_archive_location, category=x_archive_category)
 
 
 @app.post("/api/providers/{provider}/products/{product_id}/import/{document_id}")
 def import_provider_document(provider: str, product_id: str, document_id: str,
-                             x_admin_token: Annotated[str, Header()] = "", request: Request = None,
+                             x_admin_token: ManualHeader = "", request: Request = None,
                              x_archive_location: Annotated[str, Header()] = '',
                              x_archive_category: Annotated[str, Header()] = '') -> dict:
     """导入已列出的商品附件，仅对目标文档发起索引任务。"""
-    _require_attachment_request(x_admin_token, request)
-    if _ingest_busy():
-        raise HTTPException(409, "ingest 已在运行,请稍后重试")
-    try:
-        return document_import.import_document(provider, product_id, document_id, spawn=_spawn_ingest,
-                                               location=x_archive_location, category=x_archive_category)
-    except library.LibraryError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+    with _attachment_request(x_admin_token, request):
+        return manual_service.import_one(provider, product_id, document_id, busy=_ingest_busy, spawn=_spawn_ingest,
+                                         location=x_archive_location, category=x_archive_category)
 
 
 @app.post("/api/providers/{provider}/products/{product_id}/download/{document_id}",
           response_class=Response, responses={
               200: {"content": {"application/pdf": {"schema": {"type": "string", "format": "binary"}}},
                     "headers": {"Content-Disposition": {"schema": {"type": "string"}}}},
-              403: {"description": "管理令牌无效"}, 404: {"description": "数据源不可用或附件已失效"},
+              403: {"description": "手册操作未获授权"}, 404: {"description": "数据源不可用或附件已失效"},
               413: {"description": "附件超过大小上限"}, 422: {"description": "链接不可用或未返回有效 PDF"},
               503: {"description": "下载繁忙，请稍后重试"},
           })
 def download_provider_document(provider: str, product_id: str, document_id: str,
-                               x_admin_token: Annotated[str, Header()] = "", request: Request = None) -> Response:
+                               x_admin_token: ManualHeader = "", request: Request = None) -> Response:
     """仅下载已核验的商品 PDF，既不落盘也不入库；不受索引任务占用影响。"""
-    _require_attachment_request(x_admin_token, request)
-    try:
+    with _attachment_request(x_admin_token, request):
         data, filename = document_import.download_document(provider, product_id, document_id)
-    except library.LibraryError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
     fallback = filename if filename.isascii() else f"document-{document_id[:12]}.pdf"
     return Response(data, media_type="application/pdf", headers={
         "Content-Disposition": f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}",
