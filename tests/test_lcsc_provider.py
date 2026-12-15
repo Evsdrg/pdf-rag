@@ -680,6 +680,21 @@ class LCSCProviderTest(unittest.TestCase):
             ) as client:
                 self.assertEqual(client.get_bytes("https://atta.szlcsc.com/file.pdf", 20), b"ok")
 
+    def test_search_accepts_null_product_list_as_empty(self):
+        with self.provider(
+            lambda request: httpx.Response(200, json=_success({"productList": None}))
+        ) as provider:
+            res = provider.search("NSi83085")
+            self.assertEqual(res.candidates, ())
+
+        for invalid in ({}, {"productList": "invalid"}):
+            with self.subTest(invalid=invalid):
+                with self.provider(
+                    lambda request, body=invalid: httpx.Response(200, json=_success(body))
+                ) as provider:
+                    with self.assertRaises(ProviderResponseError):
+                        provider.search("NSi83085")
+
 
 if __name__ == "__main__":
     unittest.main()

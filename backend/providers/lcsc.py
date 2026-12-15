@@ -240,6 +240,8 @@ def _parse_search_candidate(obj: Any) -> LCSCCandidate:
 
 
 def _product_rows(result: dict, operation: str) -> list[dict]:
+    if operation == "search" and "productList" in result and result["productList"] is None:
+        return []
     rows = result.get("productList")
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise ProviderResponseError(f"LCSC {operation} result.productList must be a list of objects")
