@@ -61,7 +61,9 @@ export PDF_RAG_TIMEOUT_MS=60000
 
 预览和导入使用同一组参数：`provider` 取自数据源，`product_id` 是确切商品编号，`document_id` 取自该商品的 `provider_documents`，必须是 64 位小写十六进制。不要传 URL、文件路径或自定义请求头。可选 `location` 取 `locations` 中的 ID，`category` 取 `categories[].id`（不是显示名、商城分类或索引路径）。非空 ID 须匹配 `^[A-Za-z0-9_-]{1,48}$`，分别通过 `X-Archive-Location`、`X-Archive-Category` 发送；省略或留空不发对应头。
 
-**仅在用户明确要求入库时导入。** 使用默认归档时不要求先查选项或预览；位置或附件有歧义时先核对。`ingest_started` 只表示索引任务已启动，`pending_indexing` 表示已关联但需稍后重试。预览和导入保留含 `schema_version: 2` 的原始 REST 成功结果。归档失败时仅报告 HTTP 状态和可安全展示的 `error.code`，不转述 `detail`、`error.message`、`error.details` 或底层异常。若导入超时或结果不明，用 `provider_documents(local_only=true)` 核对本地绑定后再决定下一步。
+**仅在用户明确要求入库时导入。** 使用默认归档时不要求先查选项或预览；位置或附件有歧义时先核对。适配器校验 `schema_version: 2`、字段类型、分页边界和导入的来源、商品号、附件 ID，立创商品号允许 `c123` 与 `C123` 的规范化差异。复用原件的导入结果可以省略 `pages` 和 `warnings`。`ingest_started` 表示索引已启动，`pending_indexing` 表示已关联但需要重试，二者互斥。内容已经在库但关联信息待更新时，`indexed` 和 `pending_indexing` 可同时为真。
+
+归档 HTTP 失败只报告状态和已知错误码（如 `INGEST_BUSY`、`ARCHIVE_RULES_UNAVAILABLE`），不转述远端错误正文或底层异常。导入超时或结果不明时，先用 `provider_documents(local_only=true)` 核对绑定。`PENDING_UNAVAILABLE` 表示无法确认待索引状态，不能据此重复导入。
 
 ## 续读与引用
 
@@ -77,4 +79,4 @@ Node 24 及以上可在仓库根目录直接运行，无需先安装 pi SDK 或 
 node --experimental-strip-types --test clients/pi/pdf-rag-pi/tests/adapter.test.mjs
 ```
 
-测试在内存中加载适配器，使用模拟环境和宿主、TypeBox、`fetch` 替身，覆盖原有查询、续读、版本与图片行为，以及归档路由、令牌隔离、输入校验、重定向与错误脱敏。不读取实际服务配置，不请求实际服务。
+测试在内存中加载适配器，使用模拟环境和宿主、TypeBox、`fetch` 替身，覆盖原有查询、续读、版本与图片行为，以及归档真实返回夹具、响应校验、身份规范化、令牌隔离、输入校验、重定向与错误脱敏。不读取实际服务配置，不请求实际服务。

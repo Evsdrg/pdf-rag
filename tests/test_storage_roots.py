@@ -243,6 +243,25 @@ class StorageRootsTest(unittest.TestCase):
             self.assertEqual({b["file"]: b["archive_category"] for b in provider_bindings.list_bindings()},
                              {legacy: "", named: "芯片"})
 
+    def test_external_sync_detects_changed_archive_category_without_repeated_work(self):
+        rel = 'external/team/芯片/接口/manual.pdf'
+        path = Path(doc_utils.resolve_source(rel))
+        path.parent.mkdir(parents=True)
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((72, 72), 'Fixture manual')
+            doc.save(path)
+        md5, sha, _ = provider_bindings.document_hashes(path)
+        binding = dict(file=rel, provider='lcsc', external_id='C1', document_id='a' * 64,
+                       md5=md5, sha256=sha, model_no='ABC123')
+        for category in ('芯片', '接口'):
+            provider_bindings.bind_document(**binding, archive_category=category)
+            ingest.run_external_sync()
+            self.assertEqual(self.rows()[rel]['category'], category)
+            self.assertFalse(provider_bindings.indexed_identity_changed(rel, md5, sha))
+            self.embed.reset_mock()
+            ingest.run_external_sync()
+            self.embed.assert_not_called()
+
     def test_unconfigured_unreadable_missing_and_empty_mount_preserve_all_rows(self):
         self.put(self.lab, "manual.md", "named")
         self.put(self.default, "manual.md", "default")

@@ -40,7 +40,8 @@ description: 查阅已索引的元器件 PDF/Markdown 手册，核对引脚、�
 2. 从 `provider_documents` 确认商品及附件，使用原样的 `provider`、`product_id`、`document_id`（64 位小写十六进制）。不要猜 ID、传链接或使用文件路径。若已绑定可用手册，优先核对现有索引。
 3. 本地只读的 `pdf_rag_archive_options(limit=50, cursor="")` 列出目标。`limit` 范围 1–100；每页重复 `default_location` 和 `locations`，只有 `categories` 分页。按 `primary`、`secondary` 确认后取 `id`，需要续页就传非空 `next_cursor`。可选 `location` 取 `locations` 中的位置，`category` 取分类 ID，均可留空；非空限 1–48 个 ASCII 字母数字、`_` 或 `-`。不要混用商城分类或索引路径。
 4. 需要确认存放路径时用 `pdf_rag_provider_preview`，只读但可能联网。用户只要求查询或预览时不要导入。附件或位置有歧义时先核对。
-5. **仅用户明确要求入库时**调用 `pdf_rag_provider_import`，走默认归档可跳过选项和预览。这是唯一写操作，可能联网下载并启动索引，不支持仅下载或管理操作。`ingest_started` 不代表 `indexed`；`pending_indexing` 表示附件已关联但索引待重试。超时或结果不明先用 `provider_documents(local_only=true)` 核对，不自动重试。
+5. **仅用户明确要求入库时**调用 `pdf_rag_provider_import`，走默认归档可跳过选项和预览。这是唯一写操作，可能联网下载并启动索引，不支持仅下载或管理操作。`ingest_started` 不代表 `indexed`；`pending_indexing` 表示附件已关联但索引待重试，两者不能同时为真，但 `indexed` 可与 `pending_indexing` 同时为真。适配器会核对 `schema_version: 2`、字段类型及返回的 `provider`、`product_id`、`document_id` 与本次请求一致（立创商品号不区分大小写）；校验失败就停止。超时或结果不明先用 `provider_documents(local_only=true)` 核对，不自动重试。
+6. 归档失败时按 HTTP 状态和已知错误码判断。`INGEST_BUSY` 表示入口已忙，`ARCHIVE_RULES_UNAVAILABLE` 需要检查服务端归档配置。查本地绑定时出现 `BINDINGS_UNAVAILABLE` 或 `PENDING_UNAVAILABLE`，先等状态可读再决定是否需要重试。
 
 ## 从候选页到可引用的原文
 

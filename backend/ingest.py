@@ -1028,7 +1028,7 @@ def _plan_work(files: dict, known: dict, args, state: dict, retry: set[str]) -> 
             continue
         previous = known.get(rel)
         if (not force_all and rel not in forced and previous and previous["md5"] == md5
-                and (identity is None or all(previous.get(k) == identity[k] for k in ("model_no", "c_id")))):
+                and (identity is None or all(previous.get(key) == value for key, value in identity.items()))):
             continue
         todo.append((rel, full, md5, identity))
     state["total_files"] += len(todo)
@@ -1313,7 +1313,7 @@ def _sync_inventory(db, table, args, pending, state):
     outside = r"(file LIKE 'external/%' OR file LIKE 'external\\%')"
     where = None if args.rebuild else (outside if external else "NOT " + outside)
     # external_sync 还要识别新增/冲突绑定，不能只因文件内容未变就跳过旧的型号。
-    columns = ["file", "md5", "model_no", "c_id"] if external else ["file", "md5"]
+    columns = ["file", "md5", "model_no", "c_id", "category"] if external else ["file", "md5"]
     pairs = library.scan_arrow(table, columns, where=where).to_pylist() if table is not None else []
     known = {row["file"]: row for row in pairs}
     part = vecstore.open_partition(db, vecstore.current_slug())

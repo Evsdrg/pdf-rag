@@ -22,8 +22,15 @@ const config: ArchiveConfig = {
   },
 }
 const preview = { file: '模拟/运放/A123.pdf', warnings: ['首发日期未知'], reused: true }
+const versionedPreview = { schema_version: 2, ...preview }
 const token = 'test-only'
 const auth = { 'X-Admin-Token': token }
+const legacyImport = (status: Record<string, unknown> = {}) => ({
+  ok: true, file: preview.file, indexed: false, ingest_started: false, bytes: 123, sha256: 'b'.repeat(64), ...status,
+})
+const versionedImport = (status: Record<string, unknown> = {}) => ({
+  schema_version: 2, ...legacyImport(status), provider: 'lcsc', product_id: 'C1', document_id: 'a', stored: true,
+})
 
 function setup(t: TestContext) {
   const requests: { url: string; init: RequestInit }[] = []
@@ -196,7 +203,7 @@ test('catalog directory preview accepts explicitly chosen LCSC ids and invalidat
 test('preview and import are ID-only, skip empty headers and never affect download', async t => {
   const { requests, replies } = setup(t)
   const args = ['lcsc', 'C/1', 'doc/1', token] as const
-  replies.push(preview, {}, new Response('%PDF-1.7', { headers: { 'Content-Type': 'application/pdf' } }))
+  replies.push(preview, legacyImport(), new Response('%PDF-1.7', { headers: { 'Content-Type': 'application/pdf' } }))
   await previewProviderDocument(...args, { location: '', category: 'analog-1' })
   await importProviderDocument(...args, { location: 'lab', category: '' })
   await downloadProviderDocument(...args)
@@ -256,7 +263,7 @@ test('only a confirmed preview imports with the same selection; default preview 
   assert.equal(archive.preview.value?.file, preview.file)
   await archive.confirmPreview({ ...item })
   assert.equal(requests.length, 5)
-  replies.push({ ok: true, indexed: true }, { provider: 'lcsc', product_id: 'C1', local_documents: [] })
+  replies.push(legacyImport({ indexed: true }), { provider: 'lcsc', product_id: 'C1', local_documents: [] })
   await archive.confirmPreview(item)
   await archive.confirmPreview(item)
   assert.equal(requests.length, 7)
@@ -344,13 +351,13 @@ for (const access of [trusted, gated('X-Manual-Token'), gated('x-Team-42'), gate
     ])
     archive.location.value = 'lab'
     archive.category.value = 'analog-1'
-    replies.push(preview, new Response('%PDF-1.7', { headers: { 'Content-Type': 'application/pdf' } }))
+    replies.push(versionedPreview, new Response('%PDF-1.7', { headers: { 'Content-Type': 'application/pdf' } }))
     await archive.previewDocument(item)
     await search.downloadDocument(item, archive.manualAuth.value)
     assert.deepEqual(saved, ['document.pdf'])
     assert.equal(archive.preview.value?.item, item)
     const local = { provider: 'lcsc', product_id: 'C1', local_documents: [{ document_id: 'a', exists: true, indexed: false }] }
-    replies.push({ ok: true, pending_indexing: true }, local, { ok: true, indexed: true }, local)
+    replies.push(versionedImport({ pending_indexing: true }), local, versionedImport({ indexed: true }), local)
     await archive.confirmPreview(item)
     const pending = search.selected.value!.documents.local_documents[0]!
     await search.importDocument(pending, archive.manualAuth.value, { location: 'lab' })
@@ -402,6 +409,13 @@ test('invalid and unavailable manual policies fail closed without affecting prod
     await search.downloadDocument(item, archive.manualAuth.value)
     await search.importDocument(item, archive.manualAuth.value)
   }
+  assert.equal(requests.length, 2)
+  archive.manualAccess.value = gated('X-Manual-Token')
+  archive.manualToken.value = 'bad,token'
+  assert.equal(archive.manualReady.value, false)
+  await archive.loadChoices()
+  await archive.previewDocument(item)
+  await search.importDocument(item, archive.manualAuth.value)
   assert.equal(requests.length, 2)
   replies.push({ provider: 'lcsc', product_id: 'C1', local_documents: [], attachments: [] })
   await search.lookupLocal('C1')
@@ -468,7 +482,7 @@ test('changing manual policy or provider cancels previews even without a trusted
   await old
   await archive.confirmPreview(item)
   assert.equal(requests.length, 3)
-  replies.push(firstPage, lastPage, preview)
+  replies.push(firstPage, lastPage, versionedPreview)
   await archive.loadChoices()
   await archive.previewDocument(item)
   archive.cancelPreview()
@@ -476,6 +490,163 @@ test('changing manual policy or provider cancels previews even without a trusted
   assert.equal(requests.length, 6)
   search.provider.value = 'other'
   assert.equal(archive.choices.value, undefined)
+})
+
+test('option pages reject conflicting metadata, duplicate IDs, invalid bounds and oversized cursors', async (t) => {
+  const { requests, replies } = setup(t)
+  const auth = { ...gated('X-Manual-Token'), token: 'manual-fixture' }
+  const category = { id: 'other', primary: '其他', secondary: '' }
+  const base = { ...firstPage, categories: [category] }
+  const cases: unknown[] = [
+    null, [], { ...base, schema_version: 1 }, { ...base, default_location: 'missing' },
+    { ...base, locations: ['lab', 'lab'] }, { ...base, locations: [] }, { ...base, locations: Array.from({ length: 101 }, (_, i) => `loc-${i}`) },
+    { ...base, categories: [category, category] }, { ...base, count: 2 }, { ...base, count: 101 },
+    { ...base, total: 2001 }, { ...base, total: 1.5 }, { ...base, truncated: 'true' },
+    { ...base, next_cursor: 'a'.repeat(4097) }, { ...base, next_cursor: '' }, { ...base, truncated: false, next_cursor: 'next' },
+    { ...base, continuation: { type: 'refine_query' } },
+    { ...base, total: 1, truncated: false, next_cursor: null, continuation: { type: 'cursor' } },
+  ]
+  for (const page of cases) {
+    replies.push(page)
+    await assert.rejects(getArchiveOptions(auth), /归档选项/)
+  }
+  const changing = [
+    { ...lastPage, default_location: 'default' }, { ...lastPage, locations: ['lab', 'default'] },
+    { ...lastPage, total: 3 }, { ...lastPage, categories: [category] },
+  ]
+  for (const page of changing) {
+    replies.push(firstPage, page)
+    await assert.rejects(getArchiveOptions(auth), /归档选项/)
+  }
+  const oversized = { ...firstPage, categories: Array.from({ length: 100 }, (_, i) => ({ ...category, id: `cat-${i}` })), count: 100, total: 101 }
+  const overflow = { ...oversized, categories: [...oversized.categories, { ...category, id: 'extra' }], count: 101 }
+  replies.push(overflow)
+  await assert.rejects(getArchiveOptions(auth), /归档选项/)
+  assert.equal(requests.length, cases.length + changing.length * 2 + 1)
+})
+
+test('manual tokens use pi printable ASCII rules and never appear in errors or echoed responses', async (t) => {
+  const { requests } = setup(t)
+  const secret = `Manual-${crypto.randomUUID()}`
+  for (const value of ['', ' ', ' leading', 'trailing ', 'a,b', '中文', 'a\tb', 'a\nb', 'a\u007fb', 'a\u0000b']) {
+    const auth = { ...gated('X-Manual-Token'), token: value }
+    await assert.rejects(getArchiveOptions(auth), /令牌/)
+    await assert.rejects(importProviderDocument('lcsc', 'C1', 'a', auth), /令牌/)
+  }
+  for (const value of [secret, 'schema', 'locations', 'printable !#$%&\'()*+-./:;<=>?@[\\]^_`{|}~']) {
+    const mock = t.mock.method(globalThis, 'fetch', async () => Response.json({ schema_version: 2, default_location: 'lab', locations: ['lab'],
+      categories: [], count: 0, total: 0, truncated: false, next_cursor: null }))
+    await getArchiveOptions({ ...gated('X-Manual-Token'), token: value })
+    assert.equal(new Headers(mock.mock.calls[0]!.arguments[1]?.headers).get('X-Manual-Token'), value)
+    mock.mock.restore()
+  }
+  const auth = { ...gated('X-Manual-Token'), token: secret }
+  for (const response of [
+    Response.json({ detail: `bad ${secret}` }, { status: 403 }),
+    Response.json({ error: { code: 'BAD', message: secret } }, { status: 400 }),
+    new Response(secret, { status: 502 }),
+  ]) {
+    const mock = t.mock.method(globalThis, 'fetch', async () => response)
+    await assert.rejects(getArchiveOptions(auth), (error: Error) => !error.message.includes(secret))
+    mock.mock.restore()
+  }
+  for (const response of [
+    Response.json({ ...lastPage, total: 1, [secret]: 'unexpected' }),
+    Response.json({ ...lastPage, total: 1, echoed: secret }),
+    new Response(JSON.stringify({ ...lastPage, total: 1,
+      categories: [{ id: 'other', primary: `echo ${secret}`, secondary: '' }] })
+      .replace(secret, `\\u${secret.charCodeAt(0).toString(16).padStart(4, '0')}${secret.slice(1)}`)),
+  ]) {
+    const mock = t.mock.method(globalThis, 'fetch', async () => response)
+    await assert.rejects(getArchiveOptions(auth), (error: Error) => !error.message.includes(secret))
+    mock.mock.restore()
+  }
+  assert.equal(requests.length, 0)
+})
+
+test('manual failures show recognized codes and local guidance without remote text', async t => {
+  const { replies, requests } = setup(t)
+  const args = ['lcsc', 'C1', 'a', trusted] as const
+  const message = 'remote-only detail'
+  for (const [status, code, expected] of [
+    [409, 'INGEST_BUSY', /HTTP 409: INGEST_BUSY/],
+    [422, 'DOCUMENT_IMPORT_FAILED', /原厂链接/],
+    [503, 'ARCHIVE_RULES_UNAVAILABLE', /ARCHIVE_RULES_UNAVAILABLE/],
+    [400, 'OTHER_SERVER_TEXT', /^HTTP 400$/],
+  ] as const) {
+    replies.push(Response.json({ schema_version: 2, detail: message, error: { code, message } }, { status }))
+    await assert.rejects(importProviderDocument(...args), (err: Error) => expected.test(err.message) && !err.message.includes(message))
+  }
+  assert.equal(requests.length, 4)
+})
+
+test('reused LCSC imports allow normalized product numbers without optional pages or warnings', async t => {
+  const { replies } = setup(t)
+  const reused = versionedImport({ indexed: true })
+  replies.push({ ...reused, stored: false })
+  assert.equal((await importProviderDocument('lcsc', 'c1', 'a', trusted)).stored, false)
+})
+
+test('new-service previews and imports require complete versioned identities and consistent status', async (t) => {
+  const { requests, replies } = setup(t)
+  const args = ['lcsc', 'C/1', 'a'.repeat(64)] as const
+  const auth = { ...gated('X-Manual-Token'), token: 'manual-fixture' }
+  const validImport = {
+    schema_version: 2, ok: true, provider: 'lcsc', product_id: 'C/1', document_id: 'a'.repeat(64),
+    file: '模拟/运放/C1.pdf', stored: true, indexed: false, ingest_started: true,
+    sha256: 'b'.repeat(64), bytes: 123, pages: 2, warnings: [],
+  }
+  replies.push({ schema_version: 2, file: '模拟/运放/C1.pdf', warnings: [], reused: false }, validImport,
+    { ...validImport, stored: false, indexed: true, ingest_started: false, pending_indexing: true })
+  const preview = await previewProviderDocument(...args, auth)
+  assert.equal(preview.schema_version, 2)
+  assert.equal((await importProviderDocument(...args, auth)).stored, true)
+  assert.equal((await importProviderDocument(...args, auth)).indexed, true)
+  const invalidPreviews = [null, {}, { file: 'a.pdf', warnings: [], reused: false },
+    { schema_version: 1, file: 'a.pdf', warnings: [], reused: false },
+    { schema_version: 2, file: '../other.pdf', warnings: [], reused: false },
+    { schema_version: 2, file: 'not-a-pdf.txt', warnings: [], reused: false },
+    { schema_version: 2, file: '', warnings: [], reused: false }, { schema_version: 2, file: 'a.pdf', warnings: [1], reused: false },
+    { schema_version: 2, file: 'a.pdf', warnings: [], reused: 'false' }, { schema_version: 2, error: { code: 'BAD' }, file: 'a.pdf', warnings: [], reused: false }]
+  for (const value of invalidPreviews) {
+    replies.push(value)
+    await assert.rejects(previewProviderDocument(...args, auth), /预览响应无效/)
+  }
+  const invalidImports = [null, {}, { ...validImport, ok: false }, { ...validImport, schema_version: 1 },
+    { ...validImport, provider: 'other' }, { ...validImport, product_id: 'C2' }, { ...validImport, document_id: 'b'.repeat(64) },
+    { ...validImport, stored: undefined }, { ...validImport, indexed: 'false' }, { ...validImport, ingest_started: 1 },
+    { ...validImport, file: '/host/file.pdf' }, { ...validImport, bytes: 0 },
+    { ...validImport, sha256: 'B'.repeat(64) }, { ...validImport, bytes: 1.5 }, { ...validImport, bytes: -1 },
+    { ...validImport, pages: 0 }, { ...validImport, warnings: [1] }, { ...validImport, pending_indexing: true },
+    { schema_version: 2, error: { code: 'BAD' }, ...validImport },
+  ]
+  for (const value of invalidImports) {
+    replies.push(value)
+    await assert.rejects(importProviderDocument(...args, auth), /导入响应无效/)
+  }
+  // 旧服务仅在 manual_access 缺省时接受原先的无 schema_version/身份响应。
+  replies.push({ file: '模拟/运放/C1.pdf', warnings: [], reused: false },
+    { ok: true, file: '模拟/运放/C1.pdf', indexed: false, ingest_started: false, bytes: 123, sha256: 'b'.repeat(64) })
+  assert.equal((await previewProviderDocument(...args, token)).file, '模拟/运放/C1.pdf')
+  assert.equal((await importProviderDocument(...args, token)).indexed, false)
+  assert.equal(requests.length, 3 + invalidPreviews.length + invalidImports.length + 2)
+  assert.ok(requests.every(({ init }) => init.method === 'GET' || init.method === 'POST'))
+})
+
+test('malformed 200 import responses are not reported as success or automatically retried', async (t) => {
+  const { archive, search, requests, replies, messages, select } = productSetup(t)
+  const item = await select('C1')
+  const count = requests.length
+  replies.push({ schema_version: 2, ok: true, provider: 'lcsc', product_id: 'C2', document_id: 'a', file: 'wrong.pdf',
+    stored: true, indexed: false, ingest_started: false, sha256: 'b'.repeat(64), bytes: 1 })
+  await search.importDocument(item, archive.manualAuth.value)
+  assert.equal(requests.length, count + 1)
+  assert.equal(search.selected.value?.documents.attachments[0]?.already_imported, undefined)
+  assert.match(messages.at(-1)!, /导入失败/)
+  assert.ok(messages.every(text => !text.includes('manual-fixture')))
+  replies.push({ schema_version: 2, file: 'a.pdf', warnings: [], reused: false })
+  await archive.previewDocument(item)
+  assert.equal(archive.preview.value?.file, 'a.pdf')
 })
 
 test('manufacturer filter keeps exact files and special characters; file keywords support old and current names and aliases', async t => {

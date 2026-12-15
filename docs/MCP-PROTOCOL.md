@@ -58,6 +58,8 @@ MCP 提供 **21 个工具，20 个只读，只有 `pdf_rag_provider_import` 写�
 
 `stored` 指新写入原件，`ingest_started` 只表示任务已启动，`indexed` 才表示当前内容已在库。入口繁忙返回 `INGEST_BUSY`；已关联后启动失败返回 `pending_indexing=true`，不是排队。可按原标识重试，来源关闭后仍可复用通过校验的本地附件。超时先用 `provider_documents(local_only=true)` 核对绑定和索引状态，确认后再按 `files` 查证。
 
+`ingest_started` 与 `pending_indexing` 互斥；内容已在库、关联信息仍待更新时，`indexed` 可能与其中之一同时为真。复用导入可能没有 `pages` 或 `warnings`。若绑定查询返回 `BINDINGS_UNAVAILABLE` 或 `PENDING_UNAVAILABLE`，本次状态未知，不据此重试导入。
+
 ### 示例：单节锂电池供电，输出 3.8 V，要求高效和可开关
 
 1. 先明确电池电压范围和负载。若输入是 3.0–4.2 V，会跨过 3.8 V，优先查可调升降压，不只搜固定值 `3.8V`。先问 `provider_catalogs(match="DC-DC", leaf=true, provider="lcsc")`，以实际 `catalog_id` 查询 `provider_filter` 的分面。
@@ -191,11 +193,12 @@ MCP 提供 **21 个工具，20 个只读，只有 `pdf_rag_provider_import` 写�
 | 400 `INVALID_CURSOR` / `STALE_CURSOR` | 游标不属于本请求，或数据、提取配置已变。重读首批，章节标识失效则重新取目录 |
 | 400 `INDEX_NOT_FOUND` / 404 `FILE_NOT_FOUND` | 区分缺索引与缺原件，分别检查索引和来源目录 |
 | 409 `SOURCE_CHANGED` | 原件与指定摘要不符。确认版本、补回原件或重索引后再查，不要去掉摘要拼接两版内容 |
-| 409 `SEARCH_INVALIDATED` | 检索期间索引或配置重置，重新发起查询，不沿用旧候选 |
+| 409 `SEARCH_INVALIDATED` | 范围筛选与召回期间索引清单或配置发生变化；按原范围重新查询，不沿用旧候选 |
 | 403 `MANUAL_FORBIDDEN` | 由客户端检查手册请求头、重复凭据或浏览器来源，不把凭据交给模型 |
 | 503 `MANUAL_ACCESS_UNAVAILABLE` | 部署端修正手册模式、密钥或头名后重启；普通查询不受影响 |
 | 409 `INGEST_BUSY` | 本次导入尚未取件，等待当前索引任务结束再试 |
-| 502 `MANUAL_BACKEND_ERROR` | 独立 MCP 委托失败，先查本地绑定，切勿自动重复导入 |
+| 503 `ARCHIVE_RULES_UNAVAILABLE` | 归档规则不可读，请管理员核对配置；不改用其他归档位置 |
+| 502 `MANUAL_BACKEND_ERROR` | 独立 MCP 委托失败、响应不完整或来源、商品号、附件 ID 不匹配。不会回退到本地写入；先查绑定，切勿自动重复导入 |
 | 500 `INTERNAL_ERROR` | 响应仅含安全摘要，细节看服务日志 |
 
 Web 与 pi 使用统一协议，不猜测旧数组响应。pi 安装与工具说明见[客户端文档](../clients/pi/pdf-rag-pi/README.md)。

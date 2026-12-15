@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from . import (agent_api, agent_routes, archive_layout, archive_rules, bundle, config, doc_utils, document_import,
+from . import (agent_api, agent_routes, api_models, archive_layout, archive_rules, bundle, config, doc_utils, document_import,
                ingest_lock, library, log_filters, manual_access, manual_service, provider_routes, provider_service,
                retrieval, vecstore)
 from .file_guard import data_guard
@@ -25,7 +25,6 @@ from .file_guard import data_guard
 ROOT = Path(__file__).resolve().parent
 
 STATE_FILE = ROOT.parent / "run_state.json"
-LOCK_FILE = ingest_lock.LOCK_FILE
 
 # MCP 可选内嵌:与 HTTP API 同进程同端口(见 config.MCP_INPROC),省一个 Python
 # 进程的内存(lancedb/pyarrow/fitz 各加载一份是大头)。设 MCP_INPROC=0 则退回
@@ -203,21 +202,12 @@ def get_history() -> list[dict]:
     return library.read_ingest_history()
 
 
-def _ingest_busy() -> str:
-    """快速拒绝已有任务的请求;最终是否启动由 claim 在跨进程锁内决定。"""
-    return ingest_lock.busy(LOCK_FILE)
-
-
-def _spawn_ingest(extra_args: list[str], *, module: str = "backend.ingest") -> None:
-    ingest_lock.spawn(extra_args, module=module, path=LOCK_FILE)
-
-
 @app.post("/api/ingest")
 def trigger_ingest(
     rebuild: Annotated[bool, Query(description="全量重建")] = False,
 ) -> dict:
     try:
-        _spawn_ingest(["--rebuild"] if rebuild else [])
+        ingest_lock.spawn(["--rebuild"] if rebuild else [])
     except ingest_lock.IngestBusy as exc:
         return {"ok": False, "error": str(exc)}
     return {"ok": True, "rebuild": rebuild}
@@ -233,7 +223,7 @@ def reingest_files(payload: dict) -> dict:
     files = [f for f in (payload or {}).get("files", []) if isinstance(f, str)]
     if not files:
         return {"ok": False, "error": "未选择文件"}
-    busy = _ingest_busy()
+    busy = ingest_lock.busy(ingest_lock.LOCK_FILE)
     if busy:
         return {"ok": False, "error": f"ingest 已在运行 (PID {busy})"}
     # 指定重索引的文件清单同样来自客户端:既要防穿越,也不能收绝对路径。
@@ -249,7 +239,7 @@ def reingest_files(payload: dict) -> dict:
     if missing:
         return {"ok": False, "error": f"文件不存在或路径越界: {missing[0]}"}
     try:
-        _spawn_ingest(["--only", *files])
+        ingest_lock.spawn(["--only", *files])
     except ingest_lock.IngestBusy as exc:
         return {"ok": False, "error": str(exc)}
     return {"ok": True, "count": len(files), "files": files}
@@ -450,14 +440,14 @@ def _bundle_write_guard():
     """导入导出共用索引任务锁;同时防止配置与文档绑定在批次中途改变。"""
     try:
         # 此处是新任务,不能把同 API 进程的另一请求误认成继承预约的子进程。
-        ingest_lock.claim(LOCK_FILE, os.getpid)
+        ingest_lock.claim(ingest_lock.LOCK_FILE, os.getpid)
     except ingest_lock.IngestBusy as exc:
         raise HTTPException(409, str(exc)) from exc
     try:
         with data_guard():
             yield
     finally:
-        ingest_lock.release(LOCK_FILE)
+        ingest_lock.release(ingest_lock.LOCK_FILE)
 
 
 @app.post("/api/import/bundle")
@@ -524,7 +514,7 @@ def sync_provider_documents(provider: str,
     _require_admin(x_admin_token)
     try:
         document_import.require_capability(provider, "sync")
-        _spawn_ingest([], module="backend.external_ingest")
+        ingest_lock.spawn([], module="backend.external_ingest")
     except library.LibraryError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
     except ingest_lock.IngestBusy as exc:
@@ -608,7 +598,8 @@ def archive_directories(payload: ArchiveDirectories, x_admin_token: Annotated[st
         raise HTTPException(409, '目标目录不可用，请检查存储位置和权限') from None
 
 
-@app.get('/api/providers/{provider}/products/{product_id}/archive/{document_id}')
+@app.get('/api/providers/{provider}/products/{product_id}/archive/{document_id}',
+         response_model=api_models.ArchivePreview, responses=api_models.MANUAL_ERRORS)
 def preview_provider_archive(provider: str, product_id: str, document_id: str,
                              x_admin_token: ManualHeader = '',
                              x_archive_location: Annotated[str, Header()] = '',
@@ -622,14 +613,15 @@ def preview_provider_archive(provider: str, product_id: str, document_id: str,
                                       location=x_archive_location, category=x_archive_category)
 
 
-@app.post("/api/providers/{provider}/products/{product_id}/import/{document_id}")
+@app.post("/api/providers/{provider}/products/{product_id}/import/{document_id}",
+          response_model=api_models.DocumentImport, response_model_exclude_unset=True, responses=api_models.MANUAL_ERRORS)
 def import_provider_document(provider: str, product_id: str, document_id: str,
                              x_admin_token: ManualHeader = "", request: Request = None,
                              x_archive_location: Annotated[str, Header()] = '',
                              x_archive_category: Annotated[str, Header()] = '') -> dict:
     """导入已列出的商品附件，仅对目标文档发起索引任务。"""
     with _attachment_request(x_admin_token, request):
-        return manual_service.import_one(provider, product_id, document_id, busy=_ingest_busy, spawn=_spawn_ingest,
+        return manual_service.import_one(provider, product_id, document_id,
                                          location=x_archive_location, category=x_archive_category)
 
 

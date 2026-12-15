@@ -231,6 +231,9 @@ function searchLocal() {
           <n-alert v-if="selected.detailError" type="warning" class="notice">{{ selected.detailError }}</n-alert>
           <n-alert v-if="selected.documentsError" type="warning" class="notice">{{ selected.documentsError }}</n-alert>
           <n-alert v-if="selected.localError" type="warning" class="notice">{{ selected.localError }}</n-alert>
+          <n-alert v-if="selected.localStateUnknown" type="warning" class="notice">
+            本地索引状态未知，已保留原有绑定；请刷新确认状态后再重试。
+          </n-alert>
           <n-alert v-if="selected.warnings.length" type="warning" class="notice">
             {{ selected.warnings.map((warning) => warning.message).join('；') }}
           </n-alert>
@@ -296,11 +299,11 @@ function searchLocal() {
                       <template v-else-if="canImport">
                         <n-button v-if="canArchive" size="small"
                           :loading="previewing === item.document_id || (!!choices && importing === item.document_id)"
-                          :disabled="!manualReady || !!importing || refreshing || loadingChoices" @click="previewDocument(item)">
+                          :disabled="!manualReady || selected.localStateUnknown || !!importing || refreshing || loadingChoices" @click="previewDocument(item)">
                           {{ preview?.item === item ? '重新预览' : choices ? '预览后导入' : '预览路径' }}
                         </n-button>
                         <n-button v-if="!choices && preview?.item !== item" size="small" :loading="importing === item.document_id"
-                          :disabled="!manualReady || !!importing || refreshing || loadingChoices || !!previewing" @click="importDocument(item, manualAuth)">下载并索引</n-button>
+                          :disabled="!manualReady || selected.localStateUnknown || !!importing || refreshing || loadingChoices || !!previewing" @click="importDocument(item, manualAuth)">下载并索引</n-button>
                       </template>
                     </template>
                   </n-space>
@@ -308,7 +311,7 @@ function searchLocal() {
                     <strong>{{ preview.reused ? '复用已有手册' : '将导入到' }}</strong> · <code>{{ preview.file }}</code>
                     <div v-for="(warning, i) in preview.warnings" :key="i">{{ warning }}</div>
                     <n-space size="small" style="margin-top: 8px">
-                      <n-button type="primary" size="small" :disabled="!manualReady || !!importing || refreshing" @click="confirmPreview(item)">确认导入并索引</n-button>
+                      <n-button type="primary" size="small" :disabled="!manualReady || selected.localStateUnknown || !!importing || refreshing" @click="confirmPreview(item)">确认导入并索引</n-button>
                       <n-button size="small" @click="cancelPreview">取消</n-button>
                     </n-space>
                   </n-alert>
@@ -316,10 +319,13 @@ function searchLocal() {
                 <div v-for="item in selected.documents.local_documents" :key="item.document_id" class="local-doc">
                   <n-tag size="small">{{ kindLabel(item.kind) }}</n-tag>
                   {{ item.file }}
-                  <n-tag v-if="!item.exists" size="small" type="error">原件缺失</n-tag>
-                  <n-tag v-else size="small" :type="item.indexed ? 'success' : 'warning'">{{ item.indexed ? '已索引' : '待索引' }}</n-tag>
-                  <n-button v-if="supports('import') && item.exists && !item.indexed" size="tiny" :loading="importing === item.document_id"
-                    :disabled="!manualReady || !!importing || refreshing" @click="importDocument(item, manualAuth)">重试索引</n-button>
+                  <n-tag v-if="selected.localStateUnknown" size="small" type="warning">状态未知</n-tag>
+                  <template v-else>
+                    <n-tag v-if="!item.exists" size="small" type="error">原件缺失</n-tag>
+                    <n-tag v-else size="small" :type="item.indexed ? 'success' : 'warning'">{{ item.indexed ? '已索引' : '待索引' }}</n-tag>
+                    <n-button v-if="supports('import') && item.exists && !item.indexed" size="tiny" :loading="importing === item.document_id"
+                      :disabled="!manualReady || !!importing || refreshing" @click="importDocument(item, manualAuth)">重试索引</n-button>
+                  </template>
                 </div>
               </n-space>
             </n-collapse-item>

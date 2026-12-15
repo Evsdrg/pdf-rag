@@ -17,7 +17,7 @@ import pymupdf as fitz
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from backend import (bundle, config, doc_utils, document_import, ingest, library, main,
+from backend import (bundle, config, doc_utils, document_import, ingest, ingest_lock, library, main,
                      provider_bindings, provider_service, scope, vecstore)
 from backend.providers.base import safe_external_name
 from backend.providers import LCSCProvider, ProductAttachment, ProductDetail, Provider, ProviderRegistry
@@ -41,7 +41,7 @@ class ExternalSourceTest(unittest.TestCase):
             patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")),
             patch.object(config, "DB_PATH", str(self.root / "index.lance")),
             patch.object(ingest, "STATE_FILE", str(self.root / "run_state.json")),
-            patch.object(main, "LOCK_FILE", self.root / "ingest.lock"),
+            patch.object(ingest_lock, "LOCK_FILE", self.root / "ingest.lock"),
             patch.object(config, "PDF_ROOT", str(self.internal)),
             patch.object(config, "EXTERNAL_ROOT", str(self.external)),
             patch.object(config, "SETTINGS_FILE", self.settings),
@@ -221,8 +221,8 @@ class ExternalSourceTest(unittest.TestCase):
         detail = {"provider_product_id": "C123", "manufacturer_part_number": "ABC123",
                   "attributes": {"catalog_name": "MCU"}}
         with patch.object(library, "get_table", return_value=None), \
-             patch.object(main, "_ingest_busy", return_value=""), \
-             patch.object(main, "_spawn_ingest") as spawn, \
+             patch.object(ingest_lock, "busy", return_value=""), \
+             patch.object(ingest_lock, "spawn") as spawn, \
              patch.object(main.provider_service, "attachment_by_id", return_value=attachment), \
              patch.object(main.provider_service, "product", return_value={"detail": detail}), \
              patch.object(main.provider_service, "download_attachment", return_value=body):
@@ -335,7 +335,7 @@ class ExternalSourceTest(unittest.TestCase):
              patch.object(provider_service, "product", return_value={"detail": detail}), \
              patch.object(provider_service, "download_attachment", return_value=data) as download, \
              patch.object(ingest, "iter_pdfs", side_effect=AssertionError("--only must not scan")), \
-             patch.object(main, "_spawn_ingest", side_effect=lambda args: ingest._run_only(args[1:])) as spawn:
+             patch.object(ingest_lock, "spawn", side_effect=lambda args: ingest._run_only(args[1:])) as spawn:
             result = main.import_provider_document("lcsc", "c123", "a" * 64, "secret-token")
             rel = result["file"]
             self.assertEqual(rel, f'external/模拟_IC/C123_ABC123_X_Y+Z#R_规格书_{sha[:12]}.pdf')
@@ -423,7 +423,7 @@ class ExternalSourceTest(unittest.TestCase):
         with override_config(embed_model='different'):
             self.assertTrue(indexed())
         with patch.object(document_import, '_download', side_effect=AssertionError('no download')), \
-                patch.object(main, '_spawn_ingest', side_effect=lambda args: ingest._run_only(args[1:])) as spawn:
+                patch.object(ingest_lock, 'spawn', side_effect=lambda args: ingest._run_only(args[1:])) as spawn:
             first = main.import_provider_document('lcsc', 'C1', 'a' * 64, 'secret-token')
             self.assertTrue(first['ingest_started'])
             self.assertFalse(first['indexed'])
@@ -445,7 +445,7 @@ class ExternalSourceTest(unittest.TestCase):
         Path(doc_utils.resolve_source(old)).rename(path)
         ingest.run_external_sync()
         with patch.object(document_import, '_download', side_effect=AssertionError('no download')), \
-                patch.object(main, '_spawn_ingest', side_effect=lambda args: ingest._run_only(args[1:])) as spawn:
+                patch.object(ingest_lock, 'spawn', side_effect=lambda args: ingest._run_only(args[1:])) as spawn:
             result = main.import_provider_document('lcsc', 'C1', 'b' * 64, 'secret-token')
             self.assertEqual(result['file'], new)
             spawn.assert_called_once_with(['--only', new])
@@ -492,7 +492,7 @@ class ExternalSourceTest(unittest.TestCase):
         with patch.object(provider_service, "attachment_by_id", return_value={"url": "https://atta.szlcsc.com/a"}), \
              patch.object(provider_service, "product", side_effect=product), \
              patch.object(provider_service, "download_attachment", return_value=data) as download, \
-             patch.object(main, "_spawn_ingest", side_effect=lambda args: ingest._run_only(args[1:])) as spawn:
+             patch.object(ingest_lock, "spawn", side_effect=lambda args: ingest._run_only(args[1:])) as spawn:
             for code, expected in (("C1", ("AB123_A", "C1")), ("C2", ("AB123_A", "")), ("C3", ("", ""))):
                 result = main.import_provider_document("lcsc", code, "b" * 64, "secret-token")
                 if code == "C1":
@@ -537,8 +537,8 @@ class ExternalSourceTest(unittest.TestCase):
         client, path = self._download_client(lambda request: httpx.Response(200, content=data),
                                              name='../dir\\元件_规格书\r\n".PDF')
         before = set(self.root.rglob("*"))
-        with patch.object(main, "_ingest_busy", side_effect=AssertionError("no ingest lock")), \
-             patch.object(main, "_spawn_ingest", side_effect=AssertionError("no ingest job")), \
+        with patch.object(ingest_lock, "busy", side_effect=AssertionError("no ingest lock")), \
+             patch.object(ingest_lock, "spawn", side_effect=AssertionError("no ingest job")), \
              patch.object(library, "get_table", side_effect=AssertionError("no local index")), \
              patch.object(provider_bindings, "list_bindings", side_effect=AssertionError("no bindings")):
             response = client.post(path, headers={"X-Admin-Token": "secret-token"})
@@ -597,7 +597,7 @@ class ExternalSourceTest(unittest.TestCase):
             return httpx.Response(status, content=body, headers={"location": "https://other.invalid/x.pdf"})
 
         client, path = self._download_client(transfer)
-        with patch.object(config, "EXTERNAL_MAX_BYTES", 4096), patch.object(main, "_spawn_ingest") as spawn:
+        with patch.object(config, "EXTERNAL_MAX_BYTES", 4096), patch.object(ingest_lock, "spawn") as spawn:
             for status, body, expected in statuses:
                 for op in ("download", "import"):
                     with self.subTest(op=op, status=status, expected=expected):
@@ -625,8 +625,8 @@ class ExternalSourceTest(unittest.TestCase):
         table = SimpleNamespace(version=1)
         with patch.object(library, "get_table", return_value=table), \
              patch.object(library, "scan_columns", return_value=rows) as scan, \
-             patch.object(main, "_ingest_busy", return_value=""), \
-             patch.object(main, "_spawn_ingest") as spawn, \
+             patch.object(ingest_lock, "busy", return_value=""), \
+             patch.object(ingest_lock, "spawn") as spawn, \
              patch.object(provider_service, "attachment_by_id", return_value=attachment), \
              patch.object(provider_service, "product", return_value={"detail": {"provider_product_id": "C123"}}), \
              patch.object(provider_service, "download_attachment", return_value=body) as download:
@@ -653,8 +653,8 @@ class ExternalSourceTest(unittest.TestCase):
     def test_pending_when_another_task_claims_the_lock_during_download(self):
         attachment = {"url": "https://atta.szlcsc.com/d.pdf", "name": "d.pdf"}
         with patch.object(library, "get_table", return_value=None), \
-             patch.object(main, "_ingest_busy", return_value=""), \
-             patch.object(main, "_spawn_ingest", side_effect=main.ingest_lock.IngestBusy(123)), \
+             patch.object(ingest_lock, "busy", return_value=""), \
+             patch.object(ingest_lock, "spawn", side_effect=main.ingest_lock.IngestBusy(123)), \
              patch.object(provider_service, "attachment_by_id", return_value=attachment), \
              patch.object(provider_service, "product", return_value={"detail": {"provider_product_id": "C123"}}), \
              patch.object(provider_service, "download_attachment", return_value=self._pdf_bytes()):
@@ -700,12 +700,12 @@ class ExternalSourceTest(unittest.TestCase):
         provider.import_paths = lambda code, model, digest: (first_path, f"external/OEM/{code}/{digest}.pdf")
         self.enterContext(patch.object(provider_service, "_REGISTRY", ProviderRegistry([provider])))
         self.enterContext(patch.object(library, "get_table", return_value=None))
-        self.enterContext(patch.object(main, "_ingest_busy", return_value=""))
+        self.enterContext(patch.object(ingest_lock, "busy", return_value=""))
         return provider_service.attachments("oem", "p-42")["attachments"][0]["document_id"]
 
     def test_administrator_can_import_and_sync_by_capability_without_lcsc_conventions(self):
         document = self._other_provider()
-        with patch.object(main, "_spawn_ingest") as spawn:
+        with patch.object(ingest_lock, "spawn") as spawn:
             result = main.import_provider_document("oem", "p-42", document, "secret-token")
             self.assertEqual(result["file"], "external/OEM/p-42/guide.pdf")
             self.assertEqual(result["product_id"], "p-42")
@@ -718,7 +718,7 @@ class ExternalSourceTest(unittest.TestCase):
 
     def test_provider_path_must_be_an_external_pdf(self):
         for name in ("guide.pdf", "external/../guide.pdf", "external/foo/guide.txt", "external//guide.pdf"):
-            with self.subTest(path=name), patch.object(main, "_spawn_ingest") as spawn:
+            with self.subTest(path=name), patch.object(ingest_lock, "spawn") as spawn:
                 document = self._other_provider(name)
                 with self.assertRaises(HTTPException) as error:
                     main.import_provider_document("oem", "p-42", document, "secret-token")
@@ -731,7 +731,7 @@ class ExternalSourceTest(unittest.TestCase):
         registry = ProviderRegistry([Provider("catalog", enabled=True)])
         with patch.object(provider_service, "_REGISTRY", registry), \
              patch.object(provider_service, "attachment_by_id") as lookup, \
-             patch.object(main, "_ingest_busy", return_value=""):
+             patch.object(ingest_lock, "busy", return_value=""):
             with self.assertRaises(HTTPException) as error:
                 main.import_provider_document("catalog", "X123", "d" * 64, "secret-token")
             self.assertEqual(error.exception.status_code, 501)
@@ -749,7 +749,7 @@ class ExternalSourceTest(unittest.TestCase):
             LCSCAttachment(f'https://vendor.example/get?file={name}', name, 'spec', external=True)
             for name in ('first.pdf', 'second.pdf'))
         self.enterContext(patch.object(provider_service, '_REGISTRY', ProviderRegistry([source])))
-        self.enterContext(patch.object(main, '_ingest_busy', return_value=''))
+        self.enterContext(patch.object(ingest_lock, 'busy', return_value=''))
         client = self.enterContext(TestClient(main.app))
         prefix = '/api/providers/lcsc/products/C123'
         with patch.object(manufacturer, 'download', side_effect=AssertionError('listing must not download')):
@@ -764,7 +764,7 @@ class ExternalSourceTest(unittest.TestCase):
         body = self._pdf_bytes()
         headers = {'X-Admin-Token': config.ADMIN_TOKEN}
         with patch.object(manufacturer, 'download', return_value=body) as fetch, \
-                patch.object(main, '_spawn_ingest', side_effect=lambda args: ingest._run_only(args[1:])) as spawn:
+                patch.object(ingest_lock, 'spawn', side_effect=lambda args: ingest._run_only(args[1:])) as spawn:
             self.assertEqual(client.post(path).status_code, 403)
             fetch.assert_not_called()
             r = client.post(path, headers=headers)
@@ -787,7 +787,7 @@ class ExternalSourceTest(unittest.TestCase):
     def test_external_non_pdf_response_never_creates_binding_or_starts_ingest(self):
         client, path, _ = self._manufacturer_client()
         headers = {'X-Admin-Token': config.ADMIN_TOKEN}
-        with patch.object(main, '_spawn_ingest') as spawn, patch.object(manufacturer, 'download') as fetch:
+        with patch.object(ingest_lock, 'spawn') as spawn, patch.object(manufacturer, 'download') as fetch:
             for body in (b'<html>login</html>', '{"code":1,"message":"请刷新页面后再重试!"}'.encode(),
                          b'%PDF-broken', None):
                 fetch.return_value = body
@@ -808,7 +808,7 @@ class ExternalSourceTest(unittest.TestCase):
                  (200, {'Content-Length': str(config.EXTERNAL_MAX_BYTES + 1)}, 413),
                  (None, {}, 503)]
         answers = [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('1.1.1.1', 443))]
-        with patch.object(main, '_spawn_ingest') as spawn, patch.object(socket, 'getaddrinfo', return_value=answers), \
+        with patch.object(ingest_lock, 'spawn') as spawn, patch.object(socket, 'getaddrinfo', return_value=answers), \
                 patch.object(httpx.HTTPTransport, 'handle_request') as send:
             for status, response_headers, expected in cases:
                 for action in ('download', 'import'):
@@ -828,7 +828,7 @@ class ExternalSourceTest(unittest.TestCase):
         self.assertEqual(provider_bindings.list_bindings(), [])
 
     def test_import_refuses_active_ingest_before_network_or_file_write(self):
-        with patch.object(main, "_ingest_busy", return_value="123"), \
+        with patch.object(ingest_lock, "busy", return_value="123"), \
              patch.object(main.provider_service, "attachment_by_id") as attachment:
             with self.assertRaises(HTTPException) as caught:
                 main.import_provider_document("lcsc", "C123", "a" * 64, "secret-token")

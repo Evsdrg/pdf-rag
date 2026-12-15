@@ -140,6 +140,71 @@ function manualTokenHeader() {
 	return header;
 }
 
+const manualErrors = new Set([
+	"MANUAL_FORBIDDEN", "MANUAL_ACCESS_UNAVAILABLE", "ARCHIVE_RULES_UNAVAILABLE", "INGEST_BUSY",
+	"DOCUMENT_IMPORT_FAILED", "INVALID_ARGUMENT", "INVALID_CURSOR", "STALE_CURSOR", "RESPONSE_TOO_LARGE",
+]);
+
+const manualFields: Record<ManualTool, readonly string[]> = {
+	archive_options: ["schema_version", "default_location", "locations", "categories", "id", "primary", "secondary",
+		"count", "total", "truncated", "next_cursor", "continuation", "type"],
+	provider_preview: ["schema_version", "file", "warnings", "reused"],
+	provider_import: ["schema_version", "ok", "provider", "product_id", "document_id", "file", "stored", "indexed",
+		"ingest_started", "sha256", "bytes", "pages", "warnings", "pending_indexing"],
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	typeof value === "object" && value !== null && !Array.isArray(value);
+const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+const isTexts = (value: unknown): value is string[] => Array.isArray(value) && value.every(item => typeof item === "string");
+const isInteger = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value);
+const isBoolean = (value: unknown): value is boolean => typeof value === "boolean";
+const isSha256 = (value: unknown): value is string => typeof value === "string" && documentId.test(value);
+const isArchiveId = (value: unknown): value is string => isText(value) && archiveId.test(value);
+
+function validOptions(body: Record<string, unknown>, limit: number) {
+	const { categories, locations, count, total, truncated, next_cursor, continuation } = body;
+	if (!isArchiveId(body.default_location) || !Array.isArray(locations) || locations.length > 100 ||
+		!locations.every(isArchiveId) || new Set(locations).size !== locations.length || !locations.includes(body.default_location)) return false;
+	if (!Array.isArray(categories) || categories.length > limit || count !== categories.length ||
+		!isInteger(total) || total < categories.length || total > 2000 || !isBoolean(truncated)) return false;
+	const ids = new Set<string>();
+	for (const item of categories) {
+		if (!isRecord(item) || !isArchiveId(item.id) || ids.has(item.id) ||
+			typeof item.primary !== "string" || typeof item.secondary !== "string") return false;
+		ids.add(item.id);
+	}
+	if (!truncated) return next_cursor === null && continuation == null;
+	return categories.length > 0 && categories.length < total && isText(next_cursor) && next_cursor.length <= 4096 &&
+		(continuation == null || (isRecord(continuation) && continuation.type === "cursor"));
+}
+
+function validManualResponse(name: ManualTool, body: unknown, params: Record<string, unknown>): boolean {
+	if (!isRecord(body) || body.schema_version !== 2 || Object.hasOwn(body, "error")) return false;
+	if (name === "archive_options") return validOptions(body, Number(params.limit ?? 50));
+	if (!isText(body.file) || Array.from(body.file).length > 1024 || !/\.pdf$/i.test(body.file) || /[:\\\0]/.test(body.file) ||
+		body.file.split("/").some(part => !part || part === "." || part === "..")) return false;
+	if (name === "provider_preview") return isBoolean(body.reused) && isTexts(body.warnings);
+	// 导入结果必须对应本次请求；立创商品号按服务端约定大写规范化。
+	const product = (value: unknown) => typeof value === "string" && typeof params.product_id === "string" &&
+		(params.provider === "lcsc" ? value.toUpperCase() === params.product_id.toUpperCase() : value === params.product_id);
+	return body.ok === true && body.provider === params.provider && product(body.product_id) &&
+		body.document_id === params.document_id && isBoolean(body.stored) && isBoolean(body.indexed) &&
+		isBoolean(body.ingest_started) && isSha256(body.sha256) && isInteger(body.bytes) && body.bytes > 0 &&
+		(body.pages === undefined || (isInteger(body.pages) && body.pages > 0)) &&
+		(body.warnings === undefined || isTexts(body.warnings)) &&
+		(body.pending_indexing === undefined || isBoolean(body.pending_indexing)) &&
+		!(body.pending_indexing === true && body.ingest_started);
+}
+
+function hasCredentialEcho(value: unknown, token: string, known: ReadonlySet<string>): boolean {
+	if (typeof value === "string") return value.includes(token);
+	if (Array.isArray(value)) return value.some(item => hasCredentialEcho(item, token, known));
+	if (isRecord(value)) return Object.entries(value).some(([key, item]) =>
+		(known.has(key) ? false : key.includes(token)) || hasCredentialEcho(item, token, known));
+	return false;
+}
+
 async function manualRequest(name: ManualTool, params: Record<string, unknown>) {
 	const headers: Record<string, string> = {};
 	const endpoint = manualUrl(name, params, headers);
@@ -156,25 +221,21 @@ async function manualRequest(name: ManualTool, params: Record<string, unknown>) 
 	} catch {
 		throw new Error("PDF-RAG 归档请求失败；如已发起导入，请先核对本地绑定，不要自动重试。");
 	}
-	if (!response.ok) {
-		// detail、message、details、非 JSON 错误页和传输异常都可能回显请求头。
-		let suffix = "";
+	if (response.status !== 200) {
+		let code = "";
 		try {
-			const code: unknown = JSON.parse(await response.text())?.error?.code;
-			if (typeof code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) &&
-				!Object.values(headers).some(value => code.includes(value))) suffix = `: ${code}`;
-		} catch {
-			// 无法读取或解析时只报告 HTTP 状态。
-		}
-		throw new Error(`PDF-RAG HTTP ${response.status}${suffix}`);
+			const body: unknown = await response.json();
+			const candidate = isRecord(body) && isRecord(body.error) ? body.error.code : undefined;
+			if (isText(candidate) && manualErrors.has(candidate) && (!token || !candidate.includes(token))) code = candidate;
+		} catch { /* 仅保留已知错误码，不向宿主转述远端正文。 */ }
+		throw new Error(`PDF-RAG HTTP ${response.status}${code ? `: ${code}` : ""}`);
 	}
 	try {
 		const text = await response.text();
 		const result = jsonResult(text);
-		// text 和 details 都会返回给宿主，也检查 JSON 转义后的回显。
-		if (token && (text.includes(token) || JSON.stringify(result.details).includes(JSON.stringify(token).slice(1, -1)))) {
-			throw new Error();
-		}
+		if (!validManualResponse(name, result.details, params)) throw new Error();
+		// 跳过已知固定字段名，只检查字符串值及未知字段；JSON 解析同时处理转义回显。
+		if (token && hasCredentialEcho(result.details, token, new Set(manualFields[name]))) throw new Error();
 		return result;
 	} catch {
 		throw new Error("PDF-RAG 归档响应无效");

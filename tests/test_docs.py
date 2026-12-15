@@ -25,13 +25,25 @@ class DocumentationContractTest(unittest.TestCase):
 
     def test_mcp_documentation_covers_new_tools(self):
         text = (ROOT / "DEPLOY.md").read_text(encoding="utf-8")
-        async def count_tools():
+        async def list_tools():
             async with Client(server.mcp) as client:
-                return len(await client.list_tools())
-        self.assertIn(f"系统提供 {asyncio.run(count_tools())} 个 `pdf_rag_*` 工具", text)
-        for name in ("pdf_rag_read_section", "pdf_rag_render_page"):
-            self.assertIn(name, (ROOT / "docs" / "HTTP-API.md").read_text(encoding="utf-8")
-                          + (ROOT / "docs" / "MCP-PROTOCOL.md").read_text(encoding="utf-8"))
+                return await client.list_tools()
+
+        tools = asyncio.run(list_tools())
+        self.assertIn(f"系统提供 {len(tools)} 个 `pdf_rag_*` 工具", text)
+        writes = [tool.name for tool in tools if not (tool.annotations and tool.annotations.read_only_hint)]
+        self.assertEqual(writes, ["pdf_rag_provider_import"])
+        architecture = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
+        self.assertIn(f"MCP 只有 `{writes[0]}` 写库", architecture)
+        http = (ROOT / "docs" / "HTTP-API.md").read_text(encoding="utf-8")
+        protocol = (ROOT / "docs" / "MCP-PROTOCOL.md").read_text(encoding="utf-8")
+        for name in ("pdf_rag_read_section", "pdf_rag_render_page", "pdf_rag_archive_options",
+                     "pdf_rag_provider_preview", "pdf_rag_provider_import"):
+            self.assertIn(name, http + protocol)
+        for code in ("INGEST_BUSY", "ARCHIVE_RULES_UNAVAILABLE", "PENDING_UNAVAILABLE", "SEARCH_INVALIDATED"):
+            self.assertIn(code, http)
+            self.assertIn(code, protocol)
+        self.assertIn("MANUAL_BACKEND_ERROR", protocol)
 
 
 if __name__ == "__main__":

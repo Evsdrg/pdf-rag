@@ -226,8 +226,23 @@ test('list providers without parameters and keep provider routes separate from l
 const attachment = { provider: 'lcsc', product_id: 'C123', document_id: '0123456789abcdef'.repeat(4) };
 const destination = { location: 'docs_1', category: 'cat-01' };
 const fakeEnv = { PDF_RAG_URL: 'https://rag.invalid/', PDF_RAG_MANUAL_TOKEN: `TEST_${crypto.randomUUID().replaceAll('-', '').toUpperCase()}` };
+const manualFile = 'external/lcsc/C123/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.pdf';
+const fixtures = {
+  archive_options: {
+    schema_version: 2, default_location: 'docs_1', locations: ['docs_1', 'docs_2'],
+    categories: [{ id: 'cat-01', primary: '元器件', secondary: '数据手册' }],
+    count: 1, total: 2, truncated: true, next_cursor: 's+/=#&extra=true', continuation: { type: 'cursor' },
+  },
+  provider_preview: { schema_version: 2, file: manualFile, warnings: [], reused: false },
+  provider_import: {
+    schema_version: 2, ok: true, provider: 'lcsc', product_id: 'C123', document_id: attachment.document_id,
+    file: manualFile, stored: true, indexed: false, ingest_started: true, sha256: 'b'.repeat(64), bytes: 123456,
+    pages: 12, warnings: [], pending_indexing: false,
+  },
+};
+const manualArgs = name => name === 'archive_options' ? {} : { ...attachment, ...destination };
 
-function mockManual(t, respond = () => Response.json({ schema_version: 2 })) {
+function mockManual(t, respond = i => Response.json(fixtures[manualTools[i % manualTools.length]])) {
   const requests = [];
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     requests.push({ url: new URL(url), ...init, headers: Object.fromEntries(new Headers(init.headers)) });
@@ -258,11 +273,11 @@ test('archive schemas only expose pagination or attachment IDs and optional dest
 
 test('archive options page categories only and keep repeated location metadata and opaque cursors', async (t) => {
   const cursor = 's+/=#&extra=true';
-  const pages = [0, 1].map(i => ({
-    default_location: 'docs_1', locations: ['docs_1', 'docs_2'], count: 1, total: 2,
-    categories: [{ id: `cat-${i}`, primary: '元器件', secondary: `分类${i}` }], truncated: !i, next_cursor: i ? '' : cursor,
+  const pages = [0, 1].map(i => ({ ...fixtures.archive_options,
+    categories: [{ id: `cat-${i}`, primary: '元器件', secondary: `分类${i}` }],
+    truncated: !i, next_cursor: i ? null : cursor, continuation: i ? null : { type: 'cursor' },
   }));
-  const requests = mockManual(t, i => Response.json(pages[i] ?? { ...pages[1], categories: [], count: 0 }));
+  const requests = mockManual(t, i => Response.json(pages[i] ?? { ...pages[1], count: 0, categories: [] }));
   for (const [i, args] of [{ limit: 1 }, { limit: 1, cursor }].entries()) {
     const result = await tools.get('pdf_rag_archive_options').execute('id', args);
     const req = requests[i];
@@ -278,9 +293,10 @@ test('archive options page categories only and keep repeated location metadata a
 });
 
 test('trusted preview and import share a destination but only import sends a bodyless POST', async (t) => {
-  const payload = { schema_version: 2, document_id: attachment.document_id, ...destination, warnings: [] };
+  let payload;
   const requests = mockManual(t, () => Response.json(payload));
   for (const [name, action, method] of [['provider_preview', 'archive', 'GET'], ['provider_import', 'import', 'POST']]) {
+    payload = fixtures[name];
     for (const choice of [{}, { location: '', category: '' }, destination]) {
       const args = Object.freeze({ ...attachment, ...choice });
       const result = await tools.get(`pdf_rag_${name}`).execute('id', args);
@@ -341,6 +357,85 @@ test('manual_access is discovery metadata; the original 18 GET tools receive no 
   assert.equal(requests.length, 18);
 });
 
+test('manual responses must match the operation schema instead of accepting any 200 JSON', async (t) => {
+  const cases = [
+    ['archive_options', {}], ['archive_options', []], ['archive_options', { ...fixtures.archive_options, schema_version: 1 }],
+    ['archive_options', { ...fixtures.archive_options, total: 2001 }],
+    ['archive_options', { ...fixtures.archive_options, locations: 'docs_1' }],
+    ['archive_options', { ...fixtures.archive_options, locations: ['unrelated'] }],
+    ['archive_options', { ...fixtures.archive_options, next_cursor: null }],
+    ['archive_options', { ...fixtures.archive_options, count: 2, categories: Array(2).fill(fixtures.archive_options.categories[0]) }],
+    ['archive_options', { ...fixtures.archive_options, categories: [{ id: 'cat-01', primary: 1, secondary: null }] }],
+    ['archive_options', { ...fixtures.archive_options, count: 2 }],
+    ['archive_options', { ...fixtures.archive_options, count: 1.5 }],
+    ['archive_options', { ...fixtures.archive_options, truncated: 'true' }],
+    ['archive_options', { ...fixtures.archive_options, next_cursor: 12 }],
+    ['archive_options', { ...fixtures.archive_options, continuation: { type: 'refine_query' } }],
+    ['archive_options', { ...fixtures.archive_options, locations: Array(101).fill('docs_1') }],
+    ['archive_options', { ...fixtures.archive_options, categories: Array(101).fill(fixtures.archive_options.categories[0]), count: 101 }],
+    ['provider_preview', { ...fixtures.provider_preview, file: null }],
+    ['provider_preview', { ...fixtures.provider_preview, file: '/host/other.pdf' }],
+    ['provider_preview', { ...fixtures.provider_preview, error: { code: 'OTHER' } }],
+    ['provider_preview', { ...fixtures.provider_preview, warnings: 'warning' }],
+    ['provider_preview', { ...fixtures.provider_preview, warnings: [1] }],
+    ['provider_preview', { ...fixtures.provider_preview, reused: 0 }],
+    ['provider_preview', { schema_version: 2 }], ['provider_preview', 'ok'],
+    ['provider_import', { ...fixtures.provider_import, ok: false }],
+    ['provider_import', { ...fixtures.provider_import, provider: 'other' }],
+    ['provider_import', { ...fixtures.provider_import, product_id: 'C999' }],
+    ['provider_import', { ...fixtures.provider_import, document_id: '0'.repeat(64) }],
+    ['provider_import', { ...fixtures.provider_import, stored: 'true' }],
+    ['provider_import', { ...fixtures.provider_import, indexed: null }],
+    ['provider_import', { ...fixtures.provider_import, pending_indexing: true }],
+    ['provider_import', { ...fixtures.provider_import, sha256: 'xyz' }],
+    ['provider_import', { ...fixtures.provider_import, bytes: -1 }],
+    ['provider_import', { ...fixtures.provider_import, bytes: 0 }],
+    ['provider_import', { ...fixtures.provider_import, pages: 0 }],
+    ['provider_import', { ...fixtures.provider_import, file: 'docs/../wrong.pdf' }],
+    ['provider_import', { ...fixtures.provider_import, pages: 1.5 }],
+    ['provider_import', { ...fixtures.provider_import, warnings: [false] }],
+    ['provider_import', { ...fixtures.provider_import, pending_indexing: 'false' }],
+    ['provider_import', { schema_version: 2, ok: true }],
+  ];
+  const requests = mockManual(t, i => Response.json(cases[i][1]));
+  for (const [name, payload] of cases) {
+    await assert.rejects(() => tools.get(`pdf_rag_${name}`).execute('id', manualArgs(name)),
+      /响应无效/, `${name}: ${JSON.stringify(payload)}`);
+  }
+  assert.equal(requests.length, cases.length);
+});
+
+test('accept complete options pages, pending imports and normalized LCSC product identity', async (t) => {
+  const client = await loadTools(fakeEnv);
+  const requests = mockManual(t, () => Response.json(fixtures.archive_options));
+  const result = await client.get('pdf_rag_archive_options').execute('id', {});
+  assert.deepEqual(result.details, fixtures.archive_options);
+  const { warnings: _warnings, pages: _pages, ...reused } = fixtures.provider_import;
+  for (const payload of [
+    { ...reused, stored: false, indexed: true, ingest_started: false },
+    { ...fixtures.provider_import, stored: true, indexed: false, ingest_started: false, pending_indexing: true },
+    { ...fixtures.provider_import, indexed: true, pending_indexing: true, ingest_started: false },
+    { ...fixtures.provider_import, product_id: 'c123', indexed: true },
+    { ...fixtures.provider_import, ingest_started: false, indexed: true, pending_indexing: false },
+  ]) {
+    const writes = mockManual(t, () => Response.json(payload));
+    const imported = await client.get('pdf_rag_provider_import').execute('id', { ...attachment, product_id: 'c123' });
+    assert.deepEqual(imported.details, payload);
+    assert.equal(writes.length, 1);
+  }
+});
+
+test('credential checks ignore fixed field names and their fragments but reject echoed values and unknown fields', async (t) => {
+  for (const [name, token] of [['archive_options', 'file'], ['provider_import', 'pending'], ['provider_preview', 'schema']]) {
+    const client = await loadTools({ ...fakeEnv, PDF_RAG_MANUAL_TOKEN: token });
+    mockManual(t, () => Response.json(fixtures[name]));
+    const result = await client.get(`pdf_rag_${name}`).execute('id', manualArgs(name));
+    assert.deepEqual(result.details, fixtures[name]);
+    mockManual(t, () => Response.json({ ...fixtures[name], unexpected: `echo ${token}` }));
+    await assert.rejects(() => client.get(`pdf_rag_${name}`).execute('id', manualArgs(name)), /响应无效/);
+  }
+});
+
 test('invalid inputs never reach fetch, even when called directly without schema validation', async (t) => {
   const requests = mockManual(t);
   const client = await loadTools(fakeEnv);
@@ -392,15 +487,20 @@ test('manual errors keep only status and safe codes; do not leak headers, raw bo
   const secret = fakeEnv.PDF_RAG_MANUAL_TOKEN;
   const untrusted = `untrusted ${secret} ${destination.location}`;
   const cases = [
-    [() => Response.json({ detail: untrusted, error: { code: 'DOCUMENT_CHANGED', message: untrusted, details: { secret } } }, { status: 409 }), 'PDF-RAG HTTP 409: DOCUMENT_CHANGED'],
+    [() => Response.json({ error: { code: 'INGEST_BUSY', message: untrusted } }, { status: 409 }), 'PDF-RAG HTTP 409: INGEST_BUSY'],
+    [() => Response.json({ error: { code: 'ARCHIVE_RULES_UNAVAILABLE' } }, { status: 503 }), 'PDF-RAG HTTP 503: ARCHIVE_RULES_UNAVAILABLE'],
+    [() => Response.json({ error: { code: 'DOCUMENT_IMPORT_FAILED' } }, { status: 422 }), 'PDF-RAG HTTP 422: DOCUMENT_IMPORT_FAILED'],
+    [() => Response.json({ detail: untrusted, error: { code: 'DOCUMENT_CHANGED', message: untrusted, details: { secret } } }, { status: 409 }), 'PDF-RAG HTTP 409'],
     [() => Response.json({ detail: untrusted }, { status: 403 }), 'PDF-RAG HTTP 403'],
     [() => Response.json({ error: { code: secret } }, { status: 400 }), 'PDF-RAG HTTP 400'],
     [() => new Response(untrusted, { status: 502 }), 'PDF-RAG HTTP 502'],
     [() => Response.redirect('https://elsewhere.invalid', 307), 'PDF-RAG HTTP 307'],
     [() => { throw new Error(untrusted); }, 'PDF-RAG 归档请求失败；如已发起导入，请先核对本地绑定，不要自动重试。'],
     [() => new Response(untrusted), 'PDF-RAG 归档响应无效'],
-    [() => Response.json({ schema_version: 2, echoed: secret }), 'PDF-RAG 归档响应无效'],
-    [() => new Response(`{"schema_version":2,"echoed":"\\u0054${secret.slice(1)}"}`), 'PDF-RAG 归档响应无效'],
+    [() => Response.json({ ...fixtures.provider_import, echoed: secret }), 'PDF-RAG 归档响应无效'],
+    [() => new Response(JSON.stringify({ ...fixtures.provider_import, unexpected: secret })
+      .replace(secret, `\\u0054${secret.slice(1)}`)), 'PDF-RAG 归档响应无效'],
+    [() => Response.json({ ...fixtures.provider_import, unexpected: `echo ${secret}` }), 'PDF-RAG 归档响应无效'],
   ];
   const requests = mockManual(t, i => cases[i][0]());
   for (const [, message] of cases) {

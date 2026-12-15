@@ -112,6 +112,16 @@ class OpenAPIContractTest(unittest.TestCase):
             self.assertNotIn("continuation", schemas[name]["required"])
         self.assertIn("422", self.spec["paths"]["/api/v2/page"]["get"]["responses"])
 
+    def test_manual_preview_and_import_declare_the_actual_rest_contract(self):
+        from backend import main
+        paths = main.app.openapi()['paths']
+        for method, action, model in [('get', 'archive', 'ArchivePreview'), ('post', 'import', 'DocumentImport')]:
+            route = paths[PRODUCT + '/' + action + '/{document_id}'][method]
+            self.assertNotIn('requestBody', route)
+            for status, schema_name in [('200', model), ('403', 'ManualError'), ('503', 'ManualError')]:
+                schema = route['responses'][status]['content']['application/json']['schema']
+                self.assertEqual(schema['$ref'], '#/components/schemas/' + schema_name)
+
     def test_archive_options_allow_only_public_fields(self):
         with patch.multiple(config, ADMIN_TOKEN='', MANUAL_ACCESS='', MANUAL_TOKEN='', MANUAL_TOKEN_HEADER=''):
             self.assertEqual(self.get(PROVIDERS).manual_access.mode, 'trusted')

@@ -1,8 +1,9 @@
 """REST v2 与 provider 的 OpenAPI 响应约定。路由直接返回 Response，不二次序列化。"""
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .archive_rules import Identifier
 from .query_intent import Intent, Mode
 
 
@@ -12,6 +13,13 @@ class _Model(BaseModel):
 
 class _Response(_Model):
     schema_version: Literal[2]
+
+    @field_validator('schema_version', mode='before')
+    @classmethod
+    def integer_version(cls, value):
+        if type(value) is not int:
+            raise ValueError('协议版本必须是整数')
+        return value
 
 
 class ApiWarning(_Model):
@@ -27,6 +35,13 @@ class ErrorDetail(_Model):
 
 class ErrorResponse(_Response):
     error: ErrorDetail
+
+
+class ManualError(ErrorResponse):
+    detail: str  # 兼容使用 FastAPI detail 的旧版 Web。
+
+
+MANUAL_ERRORS = {status: {"model": ManualError} for status in (400, 403, 404, 409, 413, 422, 500, 501, 502, 503)}
 
 
 ERROR_RESPONSES = {
@@ -374,15 +389,78 @@ class ProvidersResponse(_Response):
 
 
 class ArchiveCategory(_Model):
-    id: str
+    id: Identifier
     primary: str
     secondary: str
 
 
 class ArchiveOptions(_BatchResponse):
-    default_location: str
-    locations: list[str]
-    categories: list[ArchiveCategory]
+    default_location: Identifier
+    locations: list[Identifier] = Field(min_length=1, max_length=100)
+    categories: list[ArchiveCategory] = Field(max_length=100)
+    total: int = Field(ge=0, le=2000)
+
+    @model_validator(mode="after")
+    def consistent_page(self):
+        if self.default_location not in self.locations or len(set(self.locations)) != len(self.locations):
+            raise ValueError("归档位置缺失或重复")
+        if (len(self.categories) != self.count or self.count > self.total
+                or len({row.id for row in self.categories}) != self.count):
+            raise ValueError("归档分类数量无效或 ID 重复")
+        if self.truncated:
+            if not self.next_cursor or len(self.next_cursor) > 4096 or not 0 < self.count < self.total:
+                raise ValueError("归档分类续读信息不完整")
+            if self.continuation is not None and self.continuation.type != 'cursor':
+                raise ValueError('归档分类仅支持游标续读')
+        elif self.next_cursor is not None or self.continuation is not None:
+            raise ValueError("归档分类末页不应有游标")
+        return self
+
+
+class _ManualFile(_Response):
+    file: str = Field(min_length=1, max_length=1024)
+
+    @field_validator('file')
+    @classmethod
+    def relative_pdf(cls, value: str) -> str:
+        if (not value.lower().endswith('.pdf') or any(c in value for c in (':', '\\', '\x00'))
+                or any(part in ('', '.', '..') for part in value.split('/'))):
+            raise ValueError('不是库内 PDF 相对路径')
+        return value
+
+
+class ArchivePreview(_ManualFile):
+    reused: bool
+    warnings: list[str]
+
+
+class DocumentImport(_ManualFile):
+    ok: Literal[True]
+    provider: str
+    product_id: str
+    document_id: str = Field(pattern='^[0-9a-f]{64}$')
+    stored: bool
+    indexed: bool
+    ingest_started: bool
+    pending_indexing: bool = False
+    sha256: str = Field(pattern='^[0-9a-f]{64}$')
+    bytes: int = Field(gt=0)
+    pages: int | None = Field(default=None, gt=0)
+    warnings: list[str] = Field(default_factory=list)
+
+    @field_validator('ok', mode='before')
+    @classmethod
+    def success_flag(cls, value):
+        # Literal[True] 也会匹配 JSON 数字 1；只接受显式布尔值。
+        if value is not True:
+            raise ValueError('导入结果缺少成功标识')
+        return value
+
+    @model_validator(mode='after')
+    def consistent_status(self):
+        if self.ingest_started and self.pending_indexing:
+            raise ValueError('定向索引不能同时处于已启动和待重试状态')
+        return self
 
 
 class Catalog(_Model):

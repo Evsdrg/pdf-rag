@@ -226,6 +226,53 @@ class QueryExperienceTest(unittest.TestCase):
                 if basis == 'start':
                     self.assertIn('SNIPPET_NOT_MATCHED', [w['code'] for w in result['warnings']])
 
+    def test_evidence_scope_and_recall_use_one_table_per_request(self):
+        args = dict(query='supply', model_no='ABC123')
+        with patch.object(agent_api, 'require_table', wraps=agent_api.require_table) as lookup, \
+                patch.object(retrieval, 'search', wraps=retrieval.search) as recall:
+            result = self.get('evidence', **args)
+            self.assertEqual(result['manual_resolution'], 'unique')
+            self.assertEqual(lookup.call_count, 1)
+            self.assertEqual(recall.call_count, 1)
+            self.assertEqual(self.mcp('find_evidence', **args), (False, result))
+            self.assertEqual(lookup.call_count, 2)
+            self.assertEqual(recall.call_count, 2)
+
+    def test_evidence_invalidation_during_scope_never_runs_recall_or_returns_stale_choices(self):
+        original = library.files_index(self.table)
+        rows = original
+        def swap(_table):
+            retrieval.reset_cache()
+            return rows
+
+        with patch.object(library, 'files_index', side_effect=swap), \
+                patch.object(retrieval, 'search', side_effect=AssertionError('stale scope')), \
+                patch.object(agent_documents, 'Reader', side_effect=AssertionError('no OCR')):
+            ambiguous = [*original, {**original[0], 'file': 'other.md', 'model_no': 'ABC123'}]
+            for model, rows in [('ABC123', original), ('missing', original), ('ABC123', ambiguous)]:
+                args = dict(query='supply', model_no=model)
+                response = self.client.get('/api/v2/evidence', params=args)
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(response.json()['error']['code'], 'SEARCH_INVALIDATED')
+                self.assertEqual(self.mcp('find_evidence', **args), (True, response.json()))
+
+    def test_replaced_manifest_after_scope_does_not_mix_generations(self):
+        identity = 'before'
+        original = library.files_index
+        def replace(table):
+            nonlocal identity
+            rows = original(table)
+            identity = 'after'
+            return rows
+
+        with patch.object(library, 'table_identity', side_effect=lambda table: identity), \
+                patch.object(library, 'files_index', side_effect=replace), \
+                patch.object(retrieval, 'search', return_value=[]) as recall:
+            response = self.client.get('/api/v2/evidence', params=dict(query='supply', model_no='ABC123'))
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json()['error']['code'], 'SEARCH_INVALIDATED')
+            recall.assert_not_called()
+
     def test_model_changed_while_searching_requires_a_retry(self):
         args = dict(query='supply', model_no='ABC123')
         payload = self.get('search', query='supply', mode='fts', rerank=False, files=[self.name])

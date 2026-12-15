@@ -26,6 +26,9 @@ from tests.test_mcp_stateless import ACCEPT, _parse_sse
 OPTIONS = '/api/providers/archive-options'
 DOC = dict(provider='lcsc', product_id='C123', document_id='a' * 64)
 URL = '/api/providers/lcsc/products/C123/{}/' + DOC['document_id']
+PREVIEW = {'file': 'manual.pdf', 'warnings': [], 'reused': False}
+IMPORTED = {**DOC, 'ok': True, 'file': 'manual.pdf', 'indexed': False, 'stored': True,
+            'ingest_started': True, 'bytes': 1024, 'sha256': 'b' * 64}
 
 
 def mcp_call(client, name, args=None, headers=(), path='/mcp/'):
@@ -147,7 +150,7 @@ class ManualAccessTest(unittest.TestCase):
         self.spawn.assert_not_called()
 
     def test_origin_and_attachment_contract_even_without_token(self):
-        with patch.object(document_import, 'import_document', return_value={'ok': True}) as save, \
+        with patch.object(document_import, 'import_document', return_value=IMPORTED) as save, \
                 patch.object(ingest_lock, 'busy', return_value=''):
             for origin in ('http://testserver', *manual_access.DEV_ORIGINS):
                 r = self.client.post(URL.format('import'), headers={'Origin': origin})
@@ -239,6 +242,9 @@ class ManualAccessTest(unittest.TestCase):
             self.assertFalse({'cookie', 'authorization', 'x-extra'} & set(request.headers))
             self.assertFalse(request.content)
             response = self.client.request(request.method, request.url.raw_path.decode(), headers=request.headers)
+            if request.method == 'POST':
+                self.assertNotIn('pending_indexing', response.json())
+                self.assertNotIn('warnings', response.json())
             # TestClient 持有 ASGI 的异步流，模拟同步 HTTPTransport 时重建已缓冲的响应。
             return httpx.Response(response.status_code, content=response.content,
                                   headers={'content-type': response.headers['content-type']})
@@ -247,21 +253,89 @@ class ManualAccessTest(unittest.TestCase):
         args = {**DOC, 'category': 'mcu', 'location': 'lab'}
         with patch.object(httpx.HTTPTransport, 'handle_request', forward), \
                 patch.object(ingest_lock, 'busy', return_value=''), \
-                patch.object(document_import, 'preview_document', return_value={'file': 'file.pdf'}) as preview, \
-                patch.object(document_import, 'import_document', return_value={'ok': True}) as save:
+                patch.object(document_import, 'preview_document', return_value=PREVIEW) as preview, \
+                patch.object(document_import, 'import_document', return_value=IMPORTED) as save:
             self.assertEqual(mcp_call(self.client, 'archive_options', {'limit': 1}, headers)['count'], 1)
-            self.assertEqual(mcp_call(self.client, 'provider_preview', args, headers)['file'], 'file.pdf')
+            self.assertEqual(mcp_call(self.client, 'provider_preview', args, headers), {'schema_version': 2, **PREVIEW})
             self.assertTrue(mcp_call(self.client, 'provider_import', args, headers)['ok'])
             for fn in (preview, save):
                 self.assertEqual(fn.call_count, 1)
                 self.assertEqual(fn.call_args.kwargs['location'], 'lab')
                 self.assertEqual(fn.call_args.kwargs['category'], 'mcu')
-            self.assertIs(save.call_args.kwargs['spawn'], main._spawn_ingest)
+            self.assertIs(save.call_args.kwargs['spawn'], ingest_lock.spawn)
             for key, value in [('provider', '..'), ('product_id', '../sync'), ('location', 'bad/path'),
                                ('document_id', 'https://example.invalid')]:
                 error = mcp_call(self.client, 'provider_import', {**args, key: value}, headers)['error']
                 self.assertEqual(error['code'], 'INVALID_ARGUMENT')
             self.assertEqual(sent, [OPTIONS, URL.format('archive'), URL.format('import')])
+
+    def test_preview_download_and_import_share_safe_upstream_errors(self):
+        from backend.providers import LCSCProvider, ProviderHTTPError, ProviderRegistry, ProviderTransportError
+
+        source = self.enterContext(LCSCProvider(enabled=True, transport=httpx.MockTransport(self.fail)))
+        self.enterContext(patch.object(provider_service, '_REGISTRY', ProviderRegistry([source])))
+        self.enterContext(patch.object(ingest_lock, 'busy', return_value=''))
+        self.enterContext(patch.object(document_import, '_previous', return_value=None))
+        url = 'https://example.invalid/doc?sign=private'
+        for error, expected in [(ProviderTransportError('timeout'), 503), (ProviderHTTPError(429, url), 503),
+                                (ProviderHTTPError(404, url), 404), (ProviderHTTPError(500, url), 502)]:
+            with self.subTest(status=expected), patch.object(source, 'list_attachments', side_effect=error):
+                for method, action in [('GET', 'archive'), ('POST', 'download'), ('POST', 'import')]:
+                    result = self.client.request(method, URL.format(action))
+                    self.assertEqual(result.status_code, expected)
+                    self.assertEqual(result.json()['detail'], result.json()['error']['message'])
+                    self.assertNotIn('sign=private', result.text)
+                    self.assertEqual(result.json()['error']['code'], 'DOCUMENT_IMPORT_FAILED')
+                self.assertEqual(mcp_call(self.client, 'provider_preview', DOC)['error'], result.json()['error'])
+        self.spawn.assert_not_called()
+
+    def test_bad_archive_rules_are_not_reported_as_failed_download(self):
+        with patch.object(archive_rules, 'load', side_effect=ValueError('private config')), \
+                patch.object(document_import, '_previous', return_value=None), \
+                patch.object(provider_service, 'attachment_by_id') as lookup, \
+                patch.object(ingest_lock, 'busy', return_value=''):
+            for method, url in [('GET', OPTIONS), ('GET', URL.format('archive')), ('POST', URL.format('import'))]:
+                r = self.client.request(method, url)
+                self.assertEqual(r.status_code, 503)
+                self.assertEqual(r.json()['error']['code'], 'ARCHIVE_RULES_UNAVAILABLE')
+                self.assertNotIn('private config', r.text)
+            lookup.assert_not_called()
+
+    def test_delegate_must_verify_success_shape_identity_and_state(self):
+        config.MCP_MANUAL_BACKEND = 'https://backend.example'
+        payload = {'schema_version': 2, **IMPORTED}
+        for override in [{'provider': 'other'}, {'product_id': 'C12'}, {'document_id': 'b' * 64},
+                         {'schema_version': 2.0}, {'bytes': 0}, {'pages': 0},
+                         {'sha256': 'bad'}, {'file': '/invalid.pdf'}, {'file': '../outside.pdf'},
+                         {'indexed': 'false'}, {'pending_indexing': True}, {'ok': False}]:
+            with self.subTest(override=override), patch.object(httpx.HTTPTransport, 'handle_request',
+                    return_value=httpx.Response(200, json={**payload, **override})) as send:
+                result = mcp_call(self.client, 'provider_import', DOC)
+                self.assertEqual(result['error']['code'], 'MANUAL_BACKEND_ERROR')
+                self.assertEqual(send.call_count, 1)
+        for name, args in [('archive_options', {}), ('provider_preview', DOC), ('provider_import', DOC)]:
+            with self.subTest(name=name), patch.object(httpx.HTTPTransport, 'handle_request',
+                    return_value=httpx.Response(200, json={'schema_version': 2})):
+                self.assertEqual(mcp_call(self.client, name, args)['error']['code'], 'MANUAL_BACKEND_ERROR')
+        config.MANUAL_TOKEN = 'indexed'
+        with patch.object(httpx.HTTPTransport, 'handle_request', return_value=httpx.Response(200, json=payload)) as send:
+            args = {**DOC, 'product_id': 'c123'}
+            self.assertEqual(mcp_call(self.client, 'provider_import', args, [('X-Manual-Token', 'indexed')]), payload)
+            self.assertEqual(send.call_args.args[-1].url.path, URL.format('import'))
+        self.spawn.assert_not_called()
+
+    def test_delegate_rejects_credential_echo_in_otherwise_valid_responses(self):
+        config.MCP_MANUAL_BACKEND = 'https://backend.example'
+        config.MANUAL_TOKEN = self.token
+        good = {'schema_version': 2, **IMPORTED}
+        for payload in [{**good, 'warnings': [f'echo {self.token}']}, {**good, self.token: ''},
+                        {**good, 'echo': self.token}, {**good, 'ok': 1}]:
+            encoded = json.dumps(payload).replace(self.token, f'\\u{ord(self.token[0]):04x}' + self.token[1:])
+            result = httpx.Response(200, headers={'Content-Type': 'application/json'}, content=encoded)
+            with patch.object(httpx.HTTPTransport, 'handle_request', return_value=result):
+                reply = mcp_call(self.client, 'provider_import', DOC, [('X-Manual-Token', self.token)])
+                self.assertNotIn(self.token, str(reply))
+                self.assertEqual(reply['error']['code'], 'MANUAL_BACKEND_ERROR')
 
     def test_delegation_does_not_redirect_retry_or_fall_back(self):
         config.MCP_MANUAL_BACKEND = 'https://backend.example'

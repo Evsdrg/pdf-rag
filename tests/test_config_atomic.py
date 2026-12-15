@@ -15,7 +15,8 @@ class AtomicConfigTest(unittest.TestCase):
         self.root = Path(tmp)
         self.enterContext(patch.multiple(config, SETTINGS_FILE=self.root / 'data' / 'settings.json',
                                          _loaded=False, _overrides={}))
-        self.enterContext(patch.multiple(main, LOCK_FILE=self.root / 'ingest.lock', EXPORT_DIR=self.root))
+        self.enterContext(patch.multiple(ingest_lock, LOCK_FILE=self.root / 'ingest.lock'))
+        self.enterContext(patch.object(main, 'EXPORT_DIR', self.root))
         self.name = 'fixture.tar.zst'
         (self.root / self.name).touch()
         config.set_many({'rrf_k': 60})
@@ -69,8 +70,8 @@ class AtomicConfigTest(unittest.TestCase):
             self.assertIs(apply.call_args.kwargs['replace_index'], False)
 
     def test_import_and_export_respect_active_ingest_in_same_process(self):
-        ingest_lock.claim(main.LOCK_FILE)
-        self.addCleanup(ingest_lock.release, main.LOCK_FILE)
+        ingest_lock.claim(ingest_lock.LOCK_FILE)
+        self.addCleanup(ingest_lock.release, ingest_lock.LOCK_FILE)
         with patch.object(main.bundle, 'import_bundle') as apply, patch.object(main.bundle, 'export_bundle') as export:
             for route in ('import', 'export'):
                 r = self.client.post(f'/api/{route}/bundle', json={'name': self.name})

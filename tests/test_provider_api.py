@@ -13,7 +13,7 @@ import httpx
 import pymupdf
 from fastapi.testclient import TestClient
 
-from backend import config, library, main, provider_bindings, provider_service
+from backend import config, ingest_lock, library, main, provider_bindings, provider_service
 from backend.providers import LCSCProvider
 from backend.providers.base import Provider, ProviderRequestError, ProviderTransportError
 from backend.providers.models import (
@@ -278,7 +278,7 @@ class ProviderAPITest(unittest.TestCase):
         self.assertEqual(product["price_stock"]["stock_quantity"], 7)
         attachment = self.client.get(f"{selected}/documents").json()["attachments"][0]
         self.assertTrue(attachment["url"].endswith("?sign=1"))
-        with patch.object(main, "_ingest_busy", return_value=""), patch.object(main, "_spawn_ingest"):
+        with patch.object(ingest_lock, "busy", return_value=""), patch.object(ingest_lock, "spawn"):
             for _ in range(2):
                 response = self.client.post(f"{selected}/import/{attachment['document_id']}",
                                             headers={"X-Admin-Token": config.ADMIN_TOKEN})

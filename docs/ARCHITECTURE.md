@@ -57,7 +57,7 @@ Web / MCP / REST 三种入口对外提供**同一套**能力。
 1. **领域层返回 Python 原生结构，不返回 JSON 字符串**。序列化交给传输层；可预期错误
    抛 `LibraryError` 子类（带 `status/code/details`）。MCP 返回单份 JSON 文本并设置
    `isError`，REST 映射为 4xx/5xx；不维护 body 内字符串错误的旧读页接口。
-2. **MCP 与 REST 共用领域入口**。`agent_api.py` 统一参数与错误，`agent_tasks.py` 组合已有查询和读页能力。`api_models.py` 描述 OpenAPI；路由直接返回 JSON 或图片，不依赖响应模型再次序列化。MCP 不暴露写操作。内嵌时共享连接与表句柄，HTTP 传输无状态，续读游标仍绑定签名进程。见 [MCP/Agent 协议](MCP-PROTOCOL.md)。
+2. **MCP 与 REST 共用领域入口**。`agent_api.py` 统一查询参数与错误，`agent_tasks.py` 组合已有查询和读页能力。`api_models.py` 描述 OpenAPI 并校验单附件委托响应。MCP 只有 `pdf_rag_provider_import` 写库，归档规则、全量同步、配置与进程管理不向 Agent 开放。内嵌时共享连接与表句柄，HTTP 传输无状态，续读游标仍绑定签名进程。见 [MCP/Agent 协议](MCP-PROTOCOL.md)。
 3. **按版本共享表，不把连接当成版本**。`library.get_table()` 检查 Lance 当前版本清单，指纹包含表路径、版本号及清单文件身份。同路径换成同版本号的另一份库也要重开。拿不到稳定身份时不猜测跨句柄的等价性。
 
 ## 3. 检索流水线

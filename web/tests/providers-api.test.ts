@@ -12,6 +12,7 @@ test('provider API preserves candidates, encodes product IDs, and authorizes wri
   const requests: { url: URL; init?: RequestInit }[] = []
   globalThis.fetch = async (input, init) => {
     requests.push({ url: new URL(String(input), 'http://localhost'), init })
+    if (/\/import\/[^/]+$/.test(new URL(String(input), 'http://localhost').pathname)) return Response.json(legacyImport())
     return new Response(JSON.stringify({ schema_version: 2, providers: [], candidates: [], detail: {},
       price_stock: null, attachments: [], local_documents: [], ok: true, started: true }))
   }
@@ -93,6 +94,10 @@ const local = (id: string, indexed = false) => ({
   local_documents: [{ provider: 'lcsc', external_id: id, document_id: 'manual', exists: true, indexed, file: `${id}-manual.pdf` }],
 })
 const localUrl = (id: string) => `/api/providers/lcsc/products/${id}/documents?local_only=true`
+const legacyImport = (status: Record<string, unknown> = {}) => ({
+  ok: true, file: 'external/lcsc/C1/manual.pdf', indexed: false, ingest_started: false,
+  bytes: 123, sha256: 'b'.repeat(64), ...status,
+})
 
 function setup(t: TestContext) {
   const requests: string[] = []
@@ -242,7 +247,7 @@ test('changing selection invalidates old attachments and prevents a late import 
   s.replies.push(second.promise)
   const b = s.importDocument(currentAttachment, 'token')
   assert.equal(s.requests.at(-1), '/api/providers/lcsc/products/C2/import/manual')
-  first.resolve({ ok: true, indexed: true })
+  first.resolve(legacyImport({ indexed: true }))
   await a
   assert.equal(s.importing.value, 'manual')
   assert.equal(s.selected.value?.detail?.provider_product_id, 'C2')
@@ -269,7 +274,7 @@ for (const [status, expected] of [
     await s.find()
     const attachment = await s.select(0)
     const detail = s.selected.value!.detail
-    s.replies.push({ ok: true, ...status }, local('C1', status.indexed))
+    s.replies.push(legacyImport(status), local('C1', status.indexed))
     await s.importDocument(attachment, 'token')
     assert.equal(s.messages.length, 1)
     assert.match(s.messages[0]!, expected)
@@ -377,12 +382,44 @@ test('local refresh requires a confirmed selection and rejects mismatched and st
   assert.equal(s.localQuery.value?.files, '["C2-manual.pdf"]')
 })
 
+test('local unavailable warnings replace each other, preserve bindings and recover without stale unknown state', async (t) => {
+  const s = setup(t)
+  await s.find()
+  const attachment = await s.select(0)
+  const target = s.selected.value!
+  const originalRows = target.documents.local_documents
+  const marketplace = { code: 'PROVIDER_HTTP_ERROR', message: '商城暂不可用，保留本地关联' }
+  target.documents.warnings = [marketplace]
+  const unavailable = (code: string) => ({ ...local('C1'), local_documents: [], warnings: [{ code, message: `${code} 详情` }] })
+  for (const code of ['BINDINGS_UNAVAILABLE', 'PENDING_UNAVAILABLE']) {
+    s.replies.push(unavailable(code))
+    await s.refreshLocalDocuments()
+    assert.deepEqual(target.warnings, [marketplace, { code, message: `${code} 详情` }])
+    assert.equal(target.localStateUnknown, true)
+    assert.equal(target.documents.local_documents, originalRows)
+    const count = s.requests.length
+    await s.importDocument(target.documents.local_documents[1]!, 'token')
+    assert.equal(s.requests.length, count, `${code} must not trigger a blind indexing retry`)
+  }
+  s.replies.push(local('C1', true))
+  await s.refreshLocalDocuments()
+  assert.deepEqual(target.warnings, [marketplace])
+  assert.equal(target.localStateUnknown, false)
+  assert.deepEqual(s.localQuery.value?.files, '["C1-manual.pdf"]')
+  s.replies.push(unavailable('PENDING_UNAVAILABLE'), local('C1', true))
+  await s.refreshLocalDocuments()
+  await s.refreshLocalDocuments()
+  assert.deepEqual(target.warnings, [marketplace])
+  assert.equal(target.localStateUnknown, false)
+  assert.equal(attachment.document_id, 'manual')
+})
+
 test('local refresh failures do not turn a successful import into a failure or erase data', async (t) => {
   const s = setup(t)
   await s.find()
   const attachment = await s.select(0)
   const original = s.selected.value!.documents
-  s.replies.push({ ok: true, indexed: true }, new Error('offline'))
+  s.replies.push(legacyImport({ indexed: true }), new Error('offline'))
   await s.importDocument(attachment, 'token')
   assert.equal(s.messages.length, 1)
   assert.match(s.messages[0]!, /^success:/)
@@ -404,11 +441,11 @@ test('pending bindings can retry indexing and refresh without reloading the prod
   const s = setup(t)
   await s.find()
   const attachment = await s.select(0)
-  s.replies.push({ ok: true, pending_indexing: true }, local('C1'))
+  s.replies.push(legacyImport({ pending_indexing: true }), local('C1'))
   await s.importDocument(attachment, 'token')
   const pending = s.selected.value!.documents.local_documents[0]!
   assert.equal(s.localQuery.value, null)
-  s.replies.push({ ok: true, ingest_started: true }, local('C1'))
+  s.replies.push(legacyImport({ ingest_started: true }), local('C1'))
   await s.importDocument(pending, 'token')
   assert.deepEqual(s.requests.slice(-2), ['/api/providers/lcsc/products/C1/import/manual', localUrl('C1')])
   s.replies.push(local('C1', true))
@@ -442,7 +479,7 @@ test('external attachments keep their link and use ID-only download and import r
   assert.deepEqual(s.requests.slice(3), ['/api/providers/lcsc/products/C1/download/manual'])
   assert.equal(s.selected.value!.documents.attachments[0], link)
 
-  s.replies.push({ ok: true, pending_indexing: true }, local('C1'))
+  s.replies.push(legacyImport({ pending_indexing: true }), local('C1'))
   await s.importDocument(link, 'token')
   assert.deepEqual(s.requests.slice(4), ['/api/providers/lcsc/products/C1/import/manual', localUrl('C1')])
   for (const init of s.options.slice(3, 5)) {
@@ -455,7 +492,7 @@ test('external attachments keep their link and use ID-only download and import r
   const bound = s.selected.value!.documents.attachments[0]!
   assert.equal(providerExternalUrl(bound), vendorUrl)
   assert.equal(bound.already_imported, true)
-  s.replies.push({ ok: true, indexed: true }, local('C1', true))
+  s.replies.push(legacyImport({ indexed: true }), local('C1', true))
   await s.importDocument(s.selected.value!.documents.local_documents[0]!, 'token')
   await s.importDocument(bound, 'token')
   assert.deepEqual(s.requests.slice(6), ['/api/providers/lcsc/products/C1/import/manual', localUrl('C1')])
@@ -472,7 +509,7 @@ test('failed external actions leave the original HTTP link available without sav
   await s.downloadDocument(link, 'token')
   await s.importDocument(link, 'token')
   assert.match(s.messages[0]!, /^error:下载失败.*PDF/)
-  assert.match(s.messages[1]!, /^error:导入失败.*上游拒绝/)
+  assert.match(s.messages[1]!, /^error:导入失败.*HTTP 403/)
   assert.equal(s.downloading.value, '')
   assert.equal(s.importing.value, '')
   assert.deepEqual(s.saved, [])

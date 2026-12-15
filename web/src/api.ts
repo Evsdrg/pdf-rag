@@ -543,7 +543,7 @@ interface ArchiveOptionsPage extends ArchiveOptions {
   next_cursor: string | null
 }
 export interface ArchiveChoice { location?: string; category?: string }
-export interface ArchivePreview { file: string; warnings: string[]; reused: boolean }
+export interface ArchivePreview { schema_version?: 2; file: string; warnings: string[]; reused: boolean }
 export interface ArchiveDirectories { directories: string[]; created: number }
 export const archiveId = /^[a-zA-Z0-9_-]{1,48}$/
 
@@ -724,14 +724,18 @@ export function manualPolicy(access?: ManualAccess) {
   return { mode: 'unavailable', header: null } as const
 }
 
-function manualHeaders(auth: ManualAuth): Record<string, string> {
+export function validManualToken(token: unknown): token is string {
+  return typeof token === 'string' && token.length > 0 && !/[^\x20-\x7e]|,/.test(token) && token.trim() === token
+}
+
+function manualCredentials(auth: ManualAuth): { token: string; headers: Record<string, string> } {
   const policy = manualPolicy(typeof auth === 'string' ? undefined : auth)
   if (policy.mode === 'unavailable') throw new Error('手册访问配置错误，请联系管理员')
-  if (policy.mode === 'trusted') return {}
+  if (policy.mode === 'trusted') return { token: '', headers: {} }
   const token = typeof auth === 'string' ? auth : auth.token
   if (!token?.trim()) throw new Error(policy.header === 'X-Admin-Token' ? '请填写 ADMIN_TOKEN' : '请填写手册访问令牌')
-  if (/[\r\n\0]/.test(token)) throw new Error('手册访问令牌格式无效')
-  return { [policy.header]: token }
+  if (!validManualToken(token)) throw new Error('手册访问令牌格式无效')
+  return { token, headers: { [policy.header]: token } }
 }
 
 export type ProviderSort = 0 | 1 | 2 | 6 | 8 | 9
@@ -774,33 +778,123 @@ export interface ProviderProductPage {
 
 export const getProviders = () => get<{ providers: ProviderInfo[]; manual_access?: ManualAccess }>('/providers', undefined, 'no-store')
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function stringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item => typeof item === 'string')
+}
+
+const manualErrors = new Map([
+  ['MANUAL_FORBIDDEN', '请检查手册访问令牌和请求头'],
+  ['MANUAL_ACCESS_UNAVAILABLE', '请联系管理员检查手册访问配置'],
+  ['ARCHIVE_RULES_UNAVAILABLE', '请联系管理员检查归档规则'],
+  ['INGEST_BUSY', '索引任务正在运行，请稍后重试'],
+  ['DOCUMENT_IMPORT_FAILED', '请核对附件与本地绑定'],
+  ['INVALID_ARGUMENT', '请核对商品、附件和归档选项'],
+  ['INVALID_CURSOR', '请重新加载归档选项'],
+  ['STALE_CURSOR', '归档选项已变化，请重新加载'],
+  ['RESPONSE_TOO_LARGE', '归档响应超过大小上限'],
+])
+
+/** 错误页和传输异常也可能回显请求头；手册操作只返回状态与安全错误码。 */
+async function manualRequest(path: string, init: RequestInit, token: string): Promise<Response> {
+  let response: Response
+  try {
+    response = await fetch(BASE + path, { ...init, mode: 'same-origin', redirect: 'error', cache: 'no-store' })
+  } catch {
+    throw new Error('归档请求失败；如已发起导入，请先核对本地绑定，不要自动重试。')
+  }
+  if (response.status !== 200) {
+    let code: string | undefined
+    try {
+      const value: unknown = await response.json()
+      const candidate = isRecord(value) && isRecord(value.error) ? value.error.code : undefined
+      if (typeof candidate === 'string' && manualErrors.has(candidate)
+          && (!token || !candidate.includes(token))) code = candidate
+    } catch { /* 不展示错误响应正文 */ }
+    const hint = code === 'DOCUMENT_IMPORT_FAILED' && response.status === 422
+      ? '请检查 PDF 和归档位置；原厂附件可打开原厂链接核对'
+      : code && manualErrors.get(code)
+    throw new ApiError(`HTTP ${response.status}${code ? `: ${code}，${hint}` : ''}`, response.status, code)
+  }
+  return response
+}
+
+const optionFields = new Set(['schema_version', 'default_location', 'locations', 'categories', 'id', 'primary',
+  'secondary', 'count', 'total', 'truncated', 'next_cursor', 'continuation', 'type'])
+const previewFields = new Set(['schema_version', 'file', 'warnings', 'reused'])
+const importFields = new Set(['schema_version', 'ok', 'provider', 'product_id', 'document_id', 'file', 'stored',
+  'indexed', 'ingest_started', 'sha256', 'bytes', 'pages', 'warnings', 'pending_indexing'])
+
+async function readManualJson(response: Response, token: string, fields: ReadonlySet<string>): Promise<unknown> {
+  try {
+    const text = await response.text()
+    if (!token) return JSON.parse(text)
+    // 在 JSON 解码后检查字符串和未知键；固定字段名和数组下标不属于服务端回显。
+    return JSON.parse(text, function (key, value: unknown) {
+      if ((typeof value === 'string' && value.includes(token))
+          || (!Array.isArray(this) && !fields.has(key) && key.includes(token))) throw new Error()
+      return value
+    })
+  } catch {
+    throw new Error('归档响应无效')
+  }
+}
+
+function archiveOptionsPage(value: unknown): value is ArchiveOptionsPage {
+  if (!isRecord(value) || value.schema_version !== 2 || Object.hasOwn(value, 'error')) return false
+  const { default_location, locations, categories, count, total, truncated, next_cursor, continuation } = value
+  if (typeof default_location !== 'string' || !archiveId.test(default_location)
+      || !Array.isArray(locations) || locations.length < 1 || locations.length > 100
+      || locations.some(id => typeof id !== 'string' || !archiveId.test(id)) || new Set(locations).size !== locations.length
+      || !locations.includes(default_location) || !Array.isArray(categories) || categories.length > 100
+      || count !== categories.length || typeof total !== 'number' || !Number.isSafeInteger(total)
+      || total < categories.length || total > 2000 || typeof truncated !== 'boolean') return false
+  if (truncated) {
+    if (typeof next_cursor !== 'string' || !next_cursor || next_cursor.length > 4096
+        || (continuation != null && (!isRecord(continuation) || continuation.type !== 'cursor'))) return false
+  } else if (next_cursor !== null || continuation != null) return false
+  return categories.every(row => isRecord(row) && typeof row.id === 'string' && archiveId.test(row.id)
+    && typeof row.primary === 'string' && typeof row.secondary === 'string')
+}
+
 /** 各页重复返回位置，仅分类分页。所有页成功后才发布，避免导入时误用不完整的选项。 */
 export async function getArchiveOptions(auth: ManualAuth, signal?: AbortSignal): Promise<ArchiveOptions> {
-  const headers = manualHeaders(auth)
+  const { token, headers } = manualCredentials(auth)
   const categories: ArchiveOptions['categories'] = []
-  const seen = new Set<string>()
+  const categoryIds = new Set<string>()
+  const cursors = new Set<string>()
+  let first: ArchiveOptionsPage | undefined
   let cursor = ''
   for (;;) {
     signal?.throwIfAborted()
     const params = new URLSearchParams({ limit: '100' })
     if (cursor) params.set('cursor', cursor)
-    const response = await protectedRequest('/providers/archive-options?' + params, { method: 'GET', headers, signal })
-    const page: ArchiveOptionsPage = await response.json()
-    const { default_location, locations, next_cursor } = page
-    if (page.schema_version !== 2 || !Array.isArray(locations) || !locations.includes(default_location)
-        || locations.some(id => typeof id !== 'string' || !archiveId.test(id))
-        || !Array.isArray(page.categories) || page.count !== page.categories.length
-        || page.categories.some(row => typeof row?.id !== 'string' || !archiveId.test(row.id)
-          || typeof row.primary !== 'string' || typeof row.secondary !== 'string')) {
-      throw new Error('归档选项格式无效')
+    const response = await manualRequest('/providers/archive-options?' + params, { method: 'GET', headers, signal }, token)
+    const page = await readManualJson(response, token, optionFields)
+    signal?.throwIfAborted()
+    if (!archiveOptionsPage(page)) throw new Error('归档选项格式无效，请重新加载')
+    const { default_location, locations, total, next_cursor } = page
+    if (!first) first = page
+    else if (default_location !== first.default_location || total !== first.total
+        || JSON.stringify(locations) !== JSON.stringify(first.locations)) {
+      throw new Error('归档选项分页元数据不一致，请重新加载')
     }
-    categories.push(...page.categories)
-    if (next_cursor === null && !page.truncated && categories.length === page.total) {
+    for (const row of page.categories) {
+      if (categoryIds.has(row.id)) throw new Error('归档选项分类 ID 重复，请检查服务端配置')
+      categoryIds.add(row.id)
+      categories.push(row)
+    }
+    if (next_cursor === null) {
+      if (categories.length !== total) throw new Error('归档选项分页不完整，请重新加载')
       return { default_location, locations, categories }
     }
-    if (!page.truncated || !page.count || categories.length >= page.total || typeof next_cursor !== 'string'
-        || !next_cursor || seen.has(next_cursor)) throw new Error('归档选项分页无效，请重新加载')
-    seen.add(next_cursor)
+    if (!page.count || categories.length >= total || cursors.has(next_cursor)) {
+      throw new Error('归档选项分页无效，请重新加载')
+    }
+    cursors.add(next_cursor)
     cursor = next_cursor
   }
 }
@@ -873,7 +967,7 @@ function attachmentName(disposition: string) {
 async function requestProviderDocument(action: 'download' | 'import' | 'archive', provider: string, productId: string,
   documentId: string, auth: ManualAuth, signal?: AbortSignal, choice?: ArchiveChoice) {
   if ([provider, productId, documentId].some((id) => !id.trim() || id === '.' || id === '..')) throw new Error('附件标识无效')
-  const headers = manualHeaders(auth)
+  const { headers, token } = manualCredentials(auth)
   if (action !== 'download' && choice) {
     for (const [name, id] of [['X-Archive-Location', choice.location], ['X-Archive-Category', choice.category]] as const) {
       if (!id) continue
@@ -882,12 +976,13 @@ async function requestProviderDocument(action: 'download' | 'import' | 'archive'
     }
   }
   const path = `/providers/${encodeURIComponent(provider)}/products/${encodeURIComponent(productId)}/${action}/${encodeURIComponent(documentId)}`
-  return protectedRequest(path, { method: action === 'archive' ? 'GET' : 'POST', headers, signal })
+  const response = await manualRequest(path, { method: action === 'archive' ? 'GET' : 'POST', headers, signal }, token)
+  return { response, token }
 }
 
 export async function downloadProviderDocument(provider: string, productId: string, documentId: string,
   auth: ManualAuth, signal?: AbortSignal) {
-  const response = await requestProviderDocument('download', provider, productId, documentId, auth, signal)
+  const { response } = await requestProviderDocument('download', provider, productId, documentId, auth, signal)
   if (response.status !== 200 || !/^application\/pdf(?:\s*;|$)/i.test(response.headers.get('Content-Type') ?? '')) {
     throw new Error('未返回完整的 PDF 文件')
   }
@@ -915,19 +1010,66 @@ export async function syncProviderDocuments(provider: string, adminToken: string
   })
   return response.json() as Promise<{ ok: boolean; started: boolean }>
 }
+export interface ProviderImportResult {
+  schema_version?: 2
+  ok: boolean
+  provider?: string
+  product_id?: string
+  document_id?: string
+  file: string
+  stored?: boolean
+  indexed: boolean
+  ingest_started: boolean
+  pending_indexing?: boolean
+  pages?: number
+  bytes: number
+  sha256: string
+  warnings?: string[]
+}
+
+function relativePdf(file: unknown): file is string {
+  return typeof file === 'string' && Array.from(file).length <= 1024 && /\.pdf$/i.test(file)
+    && !/[:\\\0]/.test(file) && file.split('/').every(part => part && part !== '.' && part !== '..')
+}
+
+function validPreview(value: unknown, strict: boolean): value is ArchivePreview {
+  return isRecord(value) && !Object.hasOwn(value, 'error') && relativePdf(value.file)
+    && stringArray(value.warnings) && typeof value.reused === 'boolean'
+    && (strict ? value.schema_version === 2 : value.schema_version === undefined || value.schema_version === 2)
+}
+
+function validImport(value: unknown, provider: string, productId: string, documentId: string, strict: boolean): value is ProviderImportResult {
+  if (!isRecord(value) || Object.hasOwn(value, 'error') || value.ok !== true || !relativePdf(value.file)
+      || typeof value.indexed !== 'boolean' || typeof value.ingest_started !== 'boolean'
+      || !Number.isSafeInteger(value.bytes) || (value.bytes as number) <= 0
+      || typeof value.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(value.sha256)
+      || (value.warnings !== undefined && !stringArray(value.warnings))
+      || (value.pending_indexing !== undefined && typeof value.pending_indexing !== 'boolean')
+      || (value.pending_indexing === true && value.ingest_started)
+      || (value.stored !== undefined && typeof value.stored !== 'boolean')
+      || (value.pages !== undefined && (!Number.isSafeInteger(value.pages) || (value.pages as number) <= 0))) return false
+  const sameProduct = value.product_id === productId || (provider === 'lcsc' && typeof value.product_id === 'string'
+    && value.product_id.toUpperCase() === productId.toUpperCase())
+  return (value.schema_version === 2 || (!strict && value.schema_version === undefined))
+    && (value.provider === provider || (!strict && value.provider === undefined))
+    && (sameProduct || (!strict && value.product_id === undefined))
+    && (value.document_id === documentId || (!strict && value.document_id === undefined))
+    && (!strict || typeof value.stored === 'boolean')
+}
+
 export async function previewProviderDocument(provider: string, productId: string, documentId: string,
   auth: ManualAuth, choice?: ArchiveChoice, signal?: AbortSignal) {
-  const response = await requestProviderDocument('archive', provider, productId, documentId, auth, signal, choice)
-  return response.json() as Promise<ArchivePreview>
+  const { response, token } = await requestProviderDocument('archive', provider, productId, documentId, auth, signal, choice)
+  const value = await readManualJson(response, token, previewFields)
+  if (!validPreview(value, typeof auth !== 'string')) throw new Error('预览响应无效，请核对 PDF 相对路径和归档信息')
+  return value
 }
 export async function importProviderDocument(provider: string, productId: string, documentId: string,
   auth: ManualAuth, choice?: ArchiveChoice) {
-  const response = await requestProviderDocument('import', provider, productId, documentId, auth, undefined, choice)
-  return response.json() as Promise<{
-    ok: boolean; provider?: string; product_id?: string; document_id?: string
-    file: string; indexed: boolean; ingest_started: boolean;
-    pending_indexing?: boolean; pages?: number; bytes: number; sha256: string; warnings?: string[]
-  }>
+  const { response, token } = await requestProviderDocument('import', provider, productId, documentId, auth, undefined, choice)
+  const value = await readManualJson(response, token, importFields)
+  if (!validImport(value, provider, productId, documentId, typeof auth !== 'string')) throw new Error('导入响应无效')
+  return value
 }
 
 export const configExportUrl = () => `${BASE}/export/config`

@@ -6,7 +6,7 @@ import re
 import tempfile
 import threading
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,6 +20,11 @@ from .providers.lcsc_client import LCSCClient
 # 下载必须先在内存中完整核验。限制并发大响应，不占用入库锁或在工作线程排队。
 _DOWNLOAD_SLOTS = threading.BoundedSemaphore(2)
 _UNSAFE = archive_layout.UNSAFE
+
+
+class ArchiveRulesUnavailable(library.LibraryError):
+    status = 503
+    code = "ARCHIVE_RULES_UNAVAILABLE"
 
 
 class ImportFailure(library.LibraryError):
@@ -192,16 +197,17 @@ def _fetch_pdf(provider: str, product_id: str, document_id: str) -> _VerifiedPDF
     return _VerifiedPDF(data, pages, source)
 
 
-def _verified_pdf(provider: str, product_id: str, document_id: str) -> _VerifiedPDF:
-    if not _DOWNLOAD_SLOTS.acquire(blocking=False):
-        raise ImportFailure(503, "附件下载繁忙，请稍后重试")
+@contextmanager
+def _attachment_errors():
+    """预览与实际取件共享错误语义，不透传含商城签名的 HTTP 地址。"""
     try:
-        return _fetch_pdf(provider, product_id, document_id)
+        yield
     except ImportFailure:
         raise
     except library.LibraryError as exc:
-        # 适配器的 HTTP 异常可能含有完整的签名 URL，不能透传给管理端。
         status = getattr(exc.__cause__, "status_code", None)
+        if exc.code == 'PROVIDER_DISABLED':
+            raise ImportFailure(404, '数据源未注册或未启用') from None
         if (isinstance(exc, library.NotFound) or exc.code == "PROVIDER_PRODUCT_NOT_FOUND"
                 or status in (401, 403, 404, 410)):
             raise ImportFailure(404, "商品或附件已失效，请刷新商品附件列表") from None
@@ -215,6 +221,14 @@ def _verified_pdf(provider: str, product_id: str, document_id: str) -> _Verified
                         "PROVIDER_REDIRECT_REJECTED"):
             raise ImportFailure(502, "数据源未返回可用的附件，请刷新后重试") from None
         raise
+
+
+def _verified_pdf(provider: str, product_id: str, document_id: str) -> _VerifiedPDF:
+    if not _DOWNLOAD_SLOTS.acquire(blocking=False):
+        raise ImportFailure(503, "附件下载繁忙，请稍后重试")
+    try:
+        with _attachment_errors():
+            return _fetch_pdf(provider, product_id, document_id)
     finally:
         _DOWNLOAD_SLOTS.release()
 
@@ -255,15 +269,19 @@ def _previous(provider, product_id, document_id, *, preview=False):
     return None
 
 
+def load_archive_rules() -> archive_rules.Rules:
+    try:
+        return archive_rules.load()
+    except (OSError, ValueError):
+        raise ArchiveRulesUnavailable('归档规则不可读，请检查 archive_rules.json') from None
+
+
 def _options(provider, location, category):
     if provider != 'lcsc':
         if location or category:
             raise ImportFailure(400, '该数据源未提供归档选项')
         return None
-    try:
-        rules = archive_rules.load()
-    except (OSError, ValueError):
-        raise ImportFailure(503, '归档规则不可读，请检查 archive_rules.json') from None
+    rules = load_archive_rules()
     try:
         selected = rules.location(location)
         if category:
@@ -284,7 +302,8 @@ def preview_document(provider, product_id, document_id, *, location='', category
     if previous:
         return {'file': previous['file'], 'warnings': ['已关联此手册，将复用原件'], 'reused': True}
     rules = _options(provider, location, category)
-    source = _describe(provider, product_id, document_id)
+    with _attachment_errors():
+        source = _describe(provider, product_id, document_id)
     layout = source.layout(product_id, rules, location, category)
     warnings = list(layout.warnings)
     if _target(layout.file).exists():

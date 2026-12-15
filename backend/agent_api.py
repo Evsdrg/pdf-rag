@@ -1,8 +1,9 @@
 """MCP 与统一 REST 查询/读取接口共享的领域入口。"""
 import logging
+from dataclasses import dataclass
 from datetime import datetime
 
-from . import agent_documents, agent_grep, config, library, retrieval, scope as query_scope
+from . import agent_documents, agent_grep, config, library, retrieval, scope as query_scope, search_cache
 from .agent_paging import MAX_RESPONSE_BYTES, bounded_items, fingerprint, json_size
 
 log = logging.getLogger("pdfrag.agent_api")
@@ -147,12 +148,15 @@ def _identity(query: str, hits: list[dict]) -> tuple[list, list]:
     tokens = query_lex.model_tokens(query)
     if not tokens:
         return [], []
+    by_model = {token.casefold(): {} for token in tokens}
+    for hit in hits:
+        for model in query_lex.model_tokens(hit.get("model_no") or ""):
+            if (paths := by_model.get(model.casefold())) is not None:
+                paths[hit["file"]] = None
     identities = []
     for token in tokens:
-        matched = [hit["file"] for hit in hits if token.casefold() in
-                   {value.casefold() for value in query_lex.model_tokens(hit.get("model_no", ""))}]
-        identities.append({"token": token, "status": "matched" if matched else "unconfirmed",
-                           "files": list(dict.fromkeys(matched))})
+        matched = by_model[token.casefold()]
+        identities.append({"token": token, "status": "matched" if matched else "unconfirmed", "files": list(matched)})
     warnings = []
     if any(item["status"] == "unconfirmed" for item in identities):
         warnings.append({"code": "MODEL_IDENTITY_UNCONFIRMED",
@@ -160,10 +164,31 @@ def _identity(query: str, hits: list[dict]) -> tuple[list, list]:
     return identities, warnings
 
 
-def search(query: str, category: str = "", top_k: int = 5, file: str = "",
-           max_per_doc: int = 0, mode: str = "mixed", rerank: bool | None = None,
-           structured: bool = False, files: list[str] | None = None,
-           detail: str = "standard", manufacturer: str = "") -> dict:
+@dataclass(frozen=True, slots=True)
+class SearchContext:
+    """范围筛选和实际召回必须基于同一代索引，不能各自重新取表。"""
+    table: object
+    snapshot: search_cache.SearchSnapshot
+    identity: str | None
+    category: str
+
+    @classmethod
+    def open(cls, category: str):
+        snapshot = retrieval.search_snapshot()
+        table = require_table()
+        search_cache.check_epoch(snapshot.epoch)
+        identity = library.table_identity(table)
+        cat = library.normalize_category(category)
+        check_category(table, cat)
+        return cls(table, snapshot, identity, cat)
+
+    def check(self) -> None:
+        search_cache.check_epoch(self.snapshot.epoch)
+        if self.identity is not None and library.table_identity(self.table) != self.identity:
+            raise retrieval.SearchInvalidated()
+
+
+def _check_search(query, top_k, max_per_doc, mode, rerank, structured, detail) -> None:
     if detail not in ("compact", "standard", "debug"):
         raise library.LibraryError("detail 需为 compact、standard 或 debug")
     if not query.strip() or len(query) > 200:
@@ -174,25 +199,12 @@ def search(query: str, category: str = "", top_k: int = 5, file: str = "",
         raise library.LibraryError("mode 需为 mixed、fts、vector 或 auto")
     if rerank is not None and not isinstance(rerank, bool):
         raise library.LibraryError("rerank 需为布尔值", details={"parameter": "rerank"})
-    if rerank is None and mode != "auto":
-        rerank = True
     if not isinstance(structured, bool):
         raise library.LibraryError("structured 需为布尔值", details={"parameter": "structured"})
-    files = query_scope.validate_files(files)
-    diagnostics = {}
-    # 取表与检查分类期间也可能发生索引替换,不能让旧句柄加入新代次的检索。
-    snapshot = retrieval.search_snapshot()
-    table = require_table()
-    cat = library.normalize_category(category)
-    check_category(table, cat)
-    manufacturer = manufacturer.strip()
-    if manufacturer:
-        files = query_scope.IndexedPaths(query_scope.indexed_rows(table, cat, file, files, manufacturer))
-    hits = retrieval.search(table, query, category=cat or None,
-                            top_k=top_k, file=file or None, max_per_doc=max_per_doc,
-                            mode=mode, rerank=rerank, structured=structured, files=files,
-                            diagnostics=diagnostics, snapshot=snapshot)
-    hits = [dict(hit) for hit in hits]
+
+
+def _display_hits(rows: list[dict], detail: str) -> list[dict]:
+    hits = [dict(hit) for hit in rows]
     for hit in hits:
         reference = hit.get("snippet_ref")
         if reference:
@@ -202,10 +214,10 @@ def search(query: str, category: str = "", top_k: int = 5, file: str = "",
         if detail == "compact":
             for field in ("category", "product", "score", "rerank_score", "retrieval_trace"):
                 hit.pop(field, None)
-    omitted = 0
-    while len(hits) > 1 and json_size(hits) > MAX_RESPONSE_BYTES - 5000:
-        hits.pop()
-        omitted += 1
+    return hits
+
+
+def _search_payload(query, hits, omitted, diagnostics, *, detail, structured, mode, rerank, files):
     identities, warnings = _identity(query, hits)
     hint = "缩小 files/category 范围或改用 compact 后重查" if omitted else ""
     payload = response(query=query, count=len(hits), results=hits,
@@ -228,9 +240,42 @@ def search(query: str, category: str = "", top_k: int = 5, file: str = "",
                             "vector_stale_hits": diagnostics.get("vector_stale_hits", 0)}
         if strategy:
             payload["debug"].update(requested_mode=mode, tuning=diagnostics.get("tuning", {}))
-    if json_size(payload) > MAX_RESPONSE_BYTES:
-        raise library.LibraryError("返回内容超过上限,请缩小查询范围", code="RESPONSE_TOO_LARGE")
     return payload
+
+
+def _bounded_search(query, hits, diagnostics, **options) -> dict:
+    result = _search_payload(query, hits, 0, diagnostics, **options)
+    if json_size(result) <= MAX_RESPONSE_BYTES:
+        return result
+    # 新命中可能消除型号告警，完整响应大小并不单调。最多 20 条，从最长的非空前缀开始试。
+    for omitted in range(1, len(hits)):
+        candidate = _search_payload(query, hits[:-omitted], omitted, diagnostics, **options)
+        if json_size(candidate) <= MAX_RESPONSE_BYTES:
+            return candidate
+    raise library.LibraryError("返回内容超过上限,请缩小查询范围", code="RESPONSE_TOO_LARGE")
+
+
+def search(query: str, category: str = "", top_k: int = 5, file: str = "",
+           max_per_doc: int = 0, mode: str = "mixed", rerank: bool | None = None,
+           structured: bool = False, files: list[str] | None = None,
+           detail: str = "standard", manufacturer: str = "", *, _context: SearchContext | None = None) -> dict:
+    _check_search(query, top_k, max_per_doc, mode, rerank, structured, detail)
+    if rerank is None and mode != "auto":
+        rerank = True
+    files = query_scope.validate_files(files)
+    context = _context or SearchContext.open(category)
+    manufacturer = manufacturer.strip()
+    if manufacturer:
+        rows = query_scope.indexed_rows(context.table, context.category, file, files, manufacturer)
+        files = query_scope.IndexedPaths(rows)
+        context.check()
+    diagnostics = {}
+    hits = retrieval.search(context.table, query, category=context.category or None,
+                            top_k=top_k, file=file or None, max_per_doc=max_per_doc,
+                            mode=mode, rerank=rerank, structured=structured, files=files,
+                            diagnostics=diagnostics, snapshot=context.snapshot)
+    return _bounded_search(query, _display_hits(hits, detail), diagnostics, detail=detail,
+                           structured=structured, mode=mode, rerank=rerank, files=files)
 
 
 def provider_list() -> dict:

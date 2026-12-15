@@ -216,6 +216,62 @@ class ProtocolTest(unittest.TestCase):
         self.assertLessEqual(len(json.dumps(result, ensure_ascii=False).encode()), 32000)
         self.assertTrue(result["results"][0]["structured_facts"])
 
+    def test_search_budget_counts_identity_paths_and_preserves_largest_complete_prefix(self):
+        hits = [dict(file=f'{i}/' + '文' * 430 + '.pdf', model_no='ABC123', page=1, snippet='supply')
+                for i in range(18)]
+        args = dict(query='ABC123 supply', mode='fts', rerank=False, top_k=18)
+        with patch.object(agent_api, 'require_table', return_value=object()), \
+                patch.object(agent_api.retrieval, 'search', return_value=hits) as recall:
+            for detail in ('compact', 'standard', 'debug'):
+                with self.subTest(detail=detail):
+                    response = self.client.get('/api/v2/search', params={**args, 'detail': detail})
+                    self.assertEqual(response.status_code, 200)
+                    data = response.json()
+                    count = data['count']
+                    self.assertGreater(count, 0)
+                    self.assertLess(count, len(hits))
+                    self.assertEqual(data['results'], hits[:count])
+                    self.assertEqual(data['identity'][0]['files'], [row['file'] for row in hits[:count]])
+                    self.assertEqual(data['omitted_results'], len(hits) - count)
+                    self.assertEqual(data['continuation']['reason'], 'response_budget')
+                    if detail != 'compact':
+                        self.assertEqual(data['counts']['returned'], count)
+                    self.assertLessEqual(agent_api.json_size(data), agent_api.MAX_RESPONSE_BYTES)
+                    data['results'].append(hits[count])
+                    data['identity'][0]['files'].append(hits[count]['file'])
+                    self.assertGreater(agent_api.json_size(data), agent_api.MAX_RESPONSE_BYTES)
+            self.assertEqual(recall.call_count, 3)
+
+    def test_second_hit_can_remove_identity_warning_and_make_a_smaller_response(self):
+        hits = [dict(file='a.pdf', model_no='', page=1, snippet='x'),
+                dict(file='b.pdf', model_no='ABC123', page=1, snippet='x'),
+                dict(file='c.pdf', model_no='', page=1, snippet='x' * 1000)]
+        options = dict(detail='compact', structured=False, mode='fts', rerank=False, files=None)
+        two = agent_api._search_payload('ABC123', hits[:2], 1, {}, **options)
+        one = agent_api._search_payload('ABC123', hits[:1], 2, {}, **options)
+        self.assertGreater(agent_api.json_size(one), agent_api.json_size(two))
+        with patch.object(agent_api, 'MAX_RESPONSE_BYTES', agent_api.json_size(two)), \
+                patch.object(agent_api, 'require_table', return_value=object()), \
+                patch.object(agent_api.retrieval, 'search', return_value=hits) as recall:
+            result = agent_api.search('ABC123', top_k=3, **options)
+        self.assertEqual(result['results'], hits[:2])
+        self.assertEqual(result['omitted_results'], 1)
+        self.assertEqual(result['identity'][0]['files'], ['b.pdf'])
+        self.assertEqual(result['warnings'], [])
+        recall.assert_called_once()
+
+    def test_search_does_not_drop_hits_just_to_reserve_unused_metadata_bytes(self):
+        hits = [dict(file=f'{i}.pdf', model_no='', page=1, snippet='文' * 3100) for i in range(3)]
+        with patch.object(agent_api, 'require_table', return_value=object()), \
+                patch.object(agent_api.retrieval, 'search', return_value=hits):
+            payload = agent_api.search('supply', detail='compact')
+            self.assertEqual(payload['count'], 3)
+            self.assertFalse(payload['truncated'])
+            self.assertIsNone(payload['continuation'])
+            hits[0]['snippet'] = '文' * 12_000
+            error, status = agent_api.invoke(agent_api.search, 'supply')
+            self.assertEqual((status, error['error']['code']), (400, 'RESPONSE_TOO_LARGE'))
+
     def test_search_validates_options_before_reading_the_index(self):
         with patch.object(agent_api, "require_table", side_effect=AssertionError("must validate first")):
             for kwargs in ({"structured": "yes"}, {"mode": "unknown"}):

@@ -148,11 +148,10 @@ def _part_response(query, resolution, ordered, warnings, limit, exact, documents
     return result
 
 
-def _evidence_scope(model_no, category, files, manufacturer):
-    paths = scope.validate_files(files)
+def _evidence_scope(table, model_no, category, paths, manufacturer):
     if paths == [] or (not manufacturer and not model_no and paths is not None and len(paths) == 1):
         return paths, {}
-    rows = scope.indexed_rows(agent_api.require_table(), category, "", paths, manufacturer, model_no)
+    rows = scope.indexed_rows(table, category, "", paths, manufacturer, model_no)
     if model_no or manufacturer:
         paths = scope.IndexedPaths(rows)
     groups = {}
@@ -221,15 +220,19 @@ def find_evidence(query: str, model_no: str = "", category: str = "", files: lis
     if not query.strip() or len(query) > 200:
         raise library.LibraryError("query 需包含 1–200 个字符")
     model_no = model_no.strip()
-    paths, conflicts = _evidence_scope(model_no, category, files, manufacturer.strip())
+    files = scope.validate_files(files)
+    context = agent_api.SearchContext.open(category)
+    paths, conflicts = _evidence_scope(context.table, model_no, context.category, files, manufacturer.strip())
+    context.check()
     if conflicts:
         # 厂家可能对应大量不同型号，不能把所有内部路径当作用户显式指定的手册。
         models = conflicts if model_no or files is not None else {t.casefold() for t in query_lex.model_tokens(query)}
         choices = _manual_choices(query, conflicts, models)
         if choices:
             return choices
-    search = agent_api.search(query, category=category, top_k=top_k, mode=mode, rerank=rerank,
-                              structured=structured, files=paths, detail="compact")
+    search = agent_api.search(query, top_k=top_k, mode=mode, rerank=rerank, structured=structured,
+                              files=paths, detail="compact", _context=context)
+    context.check()
     if conflicts:
         # 纯参数查询也不能因 top_k=1 或排序去重就把命中的型号当作只有一份手册。
         models = {(hit.get("model_no") or "").casefold() for hit in search["results"]}

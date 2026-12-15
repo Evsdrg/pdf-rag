@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import unquote
 
@@ -19,7 +20,7 @@ from pydantic import ValidationError
 
 import server
 from backend import (agent_api, agent_documents, agent_grep, archive_layout, archive_rules, config,
-                     doc_utils, ingest, ingest_lock, library, main, provider_bindings, provider_service, retrieval)
+                     doc_utils, document_import, ingest, ingest_lock, library, main, provider_bindings, provider_service, retrieval)
 from backend.providers import LCSCProvider, ProductDetail, ProviderRegistry
 from backend.providers.lcsc import LCSCAttachment
 from tests.support import override_config
@@ -86,6 +87,69 @@ class ArchiveRuleTest(unittest.TestCase):
                 archive_rules.Rules(**patch_)
 
 
+class IngestSchedulingTest(unittest.TestCase):
+    def test_rest_and_mcp_share_one_reservation_across_both_start_orders(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        shared_lock = root / 'ingest.lock'
+        rest_lock = root / 'rest-ingest.lock'
+        self.enterContext(patch.multiple(config, PDF_ROOT=str(root / 'pdf'), DB_PATH=str(root / 'index'),
+                                         EXTERNAL_ROOT=str(root / 'external'), SETTINGS_FILE=root / 'data/settings.json',
+                                         ADMIN_TOKEN='', MANUAL_ACCESS='trusted', MANUAL_TOKEN='', MANUAL_TOKEN_HEADER='',
+                                         MCP_MANUAL_BACKEND='', _loaded=False, _overrides={}))
+        self.enterContext(patch.object(ingest_lock, 'LOCK_FILE', shared_lock))
+        # 若 REST 再次使用独立锁路径，会写到此处而非共享锁。
+        self.enterContext(patch.object(main, 'LOCK_FILE', rest_lock, create=True))
+        self.enterContext(patch.object(library, 'get_table', return_value=None))
+        self.enterContext(patch.object(provider_service, '_REGISTRY', ProviderRegistry([
+            LCSCProvider(enabled=False)])))
+        self.enterContext(patch.object(socket.socket, 'connect', side_effect=AssertionError('offline')))
+        simulated_pid = 987654321
+        process = SimpleNamespace(pid=simulated_pid, wait=lambda: 0)
+        launch = self.enterContext(patch.object(ingest_lock.subprocess, 'Popen', return_value=process))
+        self.enterContext(patch.object(ingest_lock, 'pid_alive', side_effect=lambda pid: pid == simulated_pid))
+        client = self.enterContext(TestClient(main.app))
+
+        with pymupdf.open() as document:
+            document.new_page().insert_text((45, 60), 'shared scheduling fixture')
+            body = document.tobytes()
+        digest = hashlib.sha256(body).hexdigest()
+        relative, _ = document_import.store_pdf('lcsc', 'C1', 'LOCK-FIXTURE', body, digest, catalog_name='MCU')
+        document_id = 'a' * 64
+        provider_bindings.bind_document(provider='lcsc', external_id='C1', document_id=document_id,
+                                        file=relative, md5=hashlib.md5(body).hexdigest(), sha256=digest,
+                                        name='fixture.pdf')
+        path = f'/api/providers/lcsc/products/C1/import/{document_id}'
+
+        async def mcp_import(*, expect_error):
+            async with Client(server.mcp) as mcp:
+                result = await mcp.call_tool('pdf_rag_provider_import', {
+                    'provider': 'lcsc', 'product_id': 'C1', 'document_id': document_id,
+                }, raise_on_error=False)
+                self.assertEqual(result.is_error, expect_error, result.content)
+                return json.loads(result.content[0].text)
+
+        for first in ('rest', 'mcp'):
+            with self.subTest(first=first):
+                shared_lock.unlink(missing_ok=True)
+                rest_lock.unlink(missing_ok=True)
+                launch.reset_mock()
+                if first == 'rest':
+                    started = client.post(path)
+                    self.assertEqual(started.status_code, 200, started.text)
+                    self.assertTrue(started.json()['ingest_started'])
+                    error = asyncio.run(mcp_import(expect_error=True))
+                    self.assertEqual(error['error']['code'], 'INGEST_BUSY')
+                else:
+                    started = asyncio.run(mcp_import(expect_error=False))
+                    self.assertTrue(started['ingest_started'])
+                    blocked = client.post(path)
+                    self.assertEqual(blocked.status_code, 409, blocked.text)
+                    self.assertEqual(blocked.json()['error']['code'], 'INGEST_BUSY')
+                launch.assert_called_once()
+                self.assertEqual(shared_lock.read_text(encoding='ascii'), str(simulated_pid))
+                self.assertFalse(rest_lock.exists(), 'REST must not reserve a separate lock')
+
+
 class ArchiveIntegrationTest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -99,7 +163,7 @@ class ArchiveIntegrationTest(unittest.TestCase):
                                          DB_PATH=str(root / 'index'), SETTINGS_FILE=root / 'data/settings.json',
                                          ADMIN_TOKEN=secrets.token_hex(16), _loaded=False, _overrides={}))
         self.enterContext(patch.object(socket.socket, 'connect', side_effect=AssertionError('offline')))
-        self.enterContext(patch.object(main, '_ingest_busy', return_value=''))
+        self.enterContext(patch.object(ingest_lock, 'busy', return_value=''))
         self.enterContext(patch.object(ingest, 'STATE_FILE', str(root / 'state.json')))
         self.enterContext(patch.object(ingest, 'ProcessPoolExecutor', side_effect=lambda n, **_: ThreadPoolExecutor(n)))
         self.enterContext(patch.object(ingest.ocr_queue, 'OCRPool'))
@@ -111,7 +175,7 @@ class ArchiveIntegrationTest(unittest.TestCase):
         for reset in (library.reset_table, retrieval.reset_cache, agent_documents.clear_cache, agent_grep.clear_cache):
             reset()
             self.addCleanup(reset)
-        self.spawn = self.enterContext(patch.object(main, '_spawn_ingest', side_effect=lambda args: ingest._run_only(args[1:])))
+        self.spawn = self.enterContext(patch.object(ingest_lock, 'spawn', side_effect=lambda args: ingest._run_only(args[1:])))
         source = self.enterContext(LCSCProvider(enabled=True, retries=0, transport=httpx.MockTransport(self.fail)))
         self.products = {'C5219190': ('TPS631000DRLR', 'TI(德州仪器)'), 'C1': ('AA101', '原厂甲'),
                          'C2': ('BB102', 'Beta'), 'C3': ('CC103', 'A')}
@@ -238,8 +302,6 @@ class ArchiveIntegrationTest(unittest.TestCase):
         self.enterContext(patch.multiple(config, ADMIN_TOKEN='', MANUAL_ACCESS='', MANUAL_TOKEN='',
                                          MANUAL_TOKEN_HEADER='', MCP_MANUAL_BACKEND=''))
         self.enterContext(patch.object(ingest_lock, 'LOCK_FILE', self.root / 'ingest.lock'))
-        self.enterContext(patch.object(ingest_lock, 'spawn', self.spawn))
-        self.enterContext(patch.object(ingest_lock, 'busy', return_value=''))
         product = dict(provider='lcsc', product_id='C5219190')
 
         async def verify():

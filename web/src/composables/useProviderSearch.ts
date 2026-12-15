@@ -1,7 +1,7 @@
 import { computed, onScopeDispose, ref, shallowReactive, shallowRef, watch } from 'vue'
 import {
   downloadProviderDocument, filterProvider, getArchive, getArchiveOptions, getProviderDocuments, getProviderProduct,
-  importProviderDocument, manualPolicy, previewProviderDocument, providerExternalUrl, searchProvider,
+  importProviderDocument, manualPolicy, previewProviderDocument, providerExternalUrl, searchProvider, validManualToken,
   type ArchiveChoice, type ArchivePreview, type ManualAccess, type ManualAuth,
   type ApiWarning, type ProviderAttachment, type ProviderConditions, type ProviderDocumentBinding,
   type ProviderDocumentKind, type ProviderDocumentsResponse, type ProviderProductPage, type ProviderSort,
@@ -23,10 +23,13 @@ export type ProviderSelection = {
   documents: ProviderDocumentsResponse
   productWarnings: ApiWarning[]
   readonly warnings: ApiWarning[]
+  readonly localStateUnknown: boolean
   detailError: string
   documentsError: string
   localError: string
 }
+
+const localStateWarning = new Set(['BINDINGS_UNAVAILABLE', 'PENDING_UNAVAILABLE'])
 
 function matchesSelection(item: ProviderSummary, documents: ProviderDocumentsResponse) {
   return documents.provider === item.provider && documents.product_id === item.provider_product_id
@@ -40,7 +43,7 @@ function isCurrentAttachment(target: ProviderSelection, item: ProviderAttachment
 }
 
 function canImportAttachment(target: ProviderSelection, item: ProviderAttachment) {
-  if (!item.document_id || !isCurrentAttachment(target, item)) return false
+  if (target.localStateUnknown || !item.document_id || !isCurrentAttachment(target, item)) return false
   const binding = target.documents.local_documents.find(row => row.document_id === item.document_id)
   return !binding?.indexed && (!item.already_imported || !!binding)
 }
@@ -170,6 +173,7 @@ export function useProviderSearch(message: Messages, save = savePdf) {
       item, localOnly, includePrice: !localOnly, kind: 'all', detail: null, price_stock: null, productWarnings: [],
       documents: documents ?? { provider: item.provider, product_id: item.provider_product_id, attachments: [], local_documents: [] },
       get warnings() { return [...this.productWarnings, ...(this.documents.warnings ?? [])] },
+      get localStateUnknown() { return (this.documents.warnings ?? []).some((w: ApiWarning) => localStateWarning.has(w.code)) },
       detailError: '', documentsError: '', localError: '',
     })
   }
@@ -233,8 +237,8 @@ export function useProviderSearch(message: Messages, save = savePdf) {
       if (selected.value !== target) return
       if (!matchesSelection(item, local)) throw new Error('本地绑定与当前选择不一致')
       const warnings = local.warnings ?? []
-      // 绑定不可读时空数组不是删除通知。只替换本地状态，不用本地接口的空附件覆盖上游清单。
-      const unavailable = warnings.some((w) => w.code === 'BINDINGS_UNAVAILABLE')
+      // 两种本地清单故障都不能用返回的空数组或 indexed=false 覆盖已知状态。
+      const unavailable = warnings.some((w) => localStateWarning.has(w.code))
       const rows = unavailable ? documents.local_documents : local.local_documents
       const bound = new Set(rows.filter((row) => row.exists !== false).map((row) => row.document_id))
       target.documents = {
@@ -243,7 +247,7 @@ export function useProviderSearch(message: Messages, save = savePdf) {
           const imported = bound.has(row.document_id)
           return imported === !!row.already_imported ? row : { ...row, already_imported: imported }
         }),
-        warnings: [...(documents.warnings ?? []).filter((w) => w.code !== 'BINDINGS_UNAVAILABLE'), ...warnings],
+        warnings: [...(documents.warnings ?? []).filter((w) => !localStateWarning.has(w.code)), ...warnings],
       }
     } catch (e) {
       if (selected.value === target) target.localError = `刷新本地绑定失败：${(e as Error).message}`
@@ -277,7 +281,7 @@ export function useProviderSearch(message: Messages, save = savePdf) {
     if (!target || importing.value || refreshing.value || !item.document_id) return
     // 只接受当前选择返回的对象。待索引的本地绑定即使上游清单不可用，也可以重试。
     if ('indexed' in item) {
-      if (!target.documents.local_documents.includes(item) || !item.exists || item.indexed) return
+      if (target.localStateUnknown || !target.documents.local_documents.includes(item) || !item.exists || item.indexed) return
       choice = undefined
     } else if (!canImportAttachment(target, item)) return
     importing.value = item.document_id
@@ -285,9 +289,6 @@ export function useProviderSearch(message: Messages, save = savePdf) {
       const { provider, provider_product_id: id } = target.item
       const status = await importProviderDocument(provider, id, item.document_id, auth, choice)
       if (selected.value !== target) return
-      if (!status.ok) return message.error('导入失败')
-      if ((status.provider && status.provider !== provider) || (status.product_id && status.product_id !== id)
-          || (status.document_id && status.document_id !== item.document_id)) return message.error('导入结果与当前选择不一致')
       if (status.warnings?.length) message.warning(status.warnings.join('；'))
       if (status.ingest_started) message.success('手册已关联，已启动定向索引')
       else if (status.pending_indexing) message.warning('手册已关联，待索引。请稍后刷新状态或重试索引。')
@@ -334,7 +335,7 @@ export function useProviderArchive(search: ReturnType<typeof useProviderSearch>,
   const manualToken = ref('')
   const policy = computed(() => manualPolicy(manualAccess.value))
   const manualReady = computed(() => policy.value.mode === 'trusted'
-    || (policy.value.mode === 'token' && !!manualToken.value.trim()))
+    || (policy.value.mode === 'token' && validManualToken(manualToken.value)))
   const manualAuth = computed<ManualAuth>(() => manualAccess.value === undefined
     ? manualToken.value : { ...manualAccess.value, token: manualToken.value })
   const location = ref<string | null>(null)
