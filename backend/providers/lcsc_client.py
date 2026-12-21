@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -43,6 +44,9 @@ class LCSCClient:
         backoff_seconds: float = 0.2,
         max_redirects: int = 3,
         sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        cooldown_seconds: float = 20.0,
+        max_concurrency: int = 3,
     ) -> None:
         if http_client is not None and transport is not None:
             raise ValueError("pass either http_client or transport, not both")
@@ -60,6 +64,11 @@ class LCSCClient:
         self.backoff_seconds = float(backoff_seconds)
         self.max_redirects = max_redirects
         self._sleep = sleep
+        self._clock = clock
+        self._cooldown_seconds = float(cooldown_seconds)
+        self._cooldown_lock = threading.Lock()
+        self._cooldown_until = 0.0
+        self._slots = threading.Semaphore(max(1, int(max_concurrency)))
         self._owns_http_client = http_client is None
         self._http_client = http_client or httpx.Client(
             timeout=self.timeout,
@@ -184,13 +193,26 @@ class LCSCClient:
         initial_host = httpx.URL(current_url).host
         current_params = params
         for redirect_count in range(self.max_redirects + 1):
+            with self._cooldown_lock:
+                if self._cooldown_until > self._clock():
+                    raise ProviderHTTPError(203, current_url)
             request = self._http_client.build_request(
                 "GET", current_url, params=current_params, timeout=self.timeout
             )
-            response = self._http_client.send(
-                request, stream=stream, follow_redirects=False
-            )
+            with self._slots:
+                response = self._http_client.send(
+                    request, stream=stream, follow_redirects=False
+                )
             current_params = None
+            if response.status_code == 203:
+                url_str = str(response.url)
+                response.close()
+                if self._cooldown_seconds > 0:
+                    with self._cooldown_lock:
+                        self._cooldown_until = max(
+                            self._cooldown_until, self._clock() + self._cooldown_seconds
+                        )
+                raise ProviderHTTPError(203, url_str)
             if response.status_code not in _REDIRECT_STATUSES:
                 return response
             location = response.headers.get("location")

@@ -215,6 +215,8 @@ def _attachment_errors():
             raise ImportFailure(501, "数据源不支持此附件操作") from None
         if exc.code == "PROVIDER_RESPONSE_INVALID" and "max_bytes" in str(exc):
             raise ImportFailure(413, "手册超过允许的大小上限") from None
+        if status == 203:
+            raise ImportFailure(503, "上游数据源触发限流，请等待冷却后再试") from None
         if exc.code == "PROVIDER_TRANSPORT_ERROR" or status in (429, 503, 504):
             raise ImportFailure(503, "数据源繁忙或暂不可用，请稍后重试") from None
         if exc.code in ("PROVIDER_HTTP_ERROR", "PROVIDER_RESPONSE_INVALID", "PROVIDER_BUSINESS_ERROR",

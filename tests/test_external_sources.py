@@ -202,7 +202,7 @@ class ExternalSourceTest(unittest.TestCase):
         args, kwargs = run_plan.call_args
         self.assertEqual([row[0] for row in args[2]], ["first.pdf"])
         self.assertEqual(args[3], set())
-        self.assertEqual(kwargs["known_files"], {"first.pdf"})
+        self.assertEqual(kwargs["known_files"], set())
 
     @staticmethod
     def _pdf_bytes() -> bytes:

@@ -1201,7 +1201,7 @@ def _index_phase(db, table, extracted: list, state: dict, t0: float, n_batches: 
     return writer.table, writer.written
 
 
-def _finish_tables(db, table, slug: str, removed: set[str], state: dict):
+def _finish_tables(db, table, slug: str, removed: set[str], state: dict, *, optimize: bool = True):
     """即使主表已无该文件,仍需清理上次中断遗留的现役分区行。"""
     part = vecstore.open_partition(db, slug)
     if removed:
@@ -1215,7 +1215,8 @@ def _finish_tables(db, table, slug: str, removed: set[str], state: dict):
             print(f"  分区索引已创建: {slug}")
     if table is not None:
         ensure_fts_index(table)
-    _auto_optimize([("chunks", table), (slug, part), (vecstore.META_TABLE, vecstore._meta_table(db))])
+    if optimize:
+        _auto_optimize([("chunks", table), (slug, part), (vecstore.META_TABLE, vecstore._meta_table(db))])
 
 
 def _append_history(added: int, removed: int, n_chunks: int, elapsed: float, skipped: list,
@@ -1298,11 +1299,27 @@ def _connect():
     return db
 
 
+def _existing_files(table, part, files: list[str]) -> set[str]:
+    """窄条件查询指定路径是否已存在于主表或现役向量分区,避免对全新文件执行无效 delete。"""
+    unique = list(dict.fromkeys(files))
+    found: set[str] = set()
+    for start in range(0, len(unique), _DELETE_BATCH_FILES):
+        chunk = unique[start:start + _DELETE_BATCH_FILES]
+        quoted = ",".join(f"'{esc_file(rel)}'" for rel in chunk)
+        where = f"file IN ({quoted})"
+        for target in (table, part):
+            if target is not None:
+                found.update(library.scan_arrow(target, ["file"], where=where).column("file").to_pylist())
+    return found
+
+
 def _sync_inventory(db, table, args, pending, state):
     """扫描有所有权的命名空间。普通增量只额外读取明确待补的外部文件。"""
     if args.only is not None:
         files = _selected_files(args.only)
-        return files, {}, set(files), set()
+        part = vecstore.open_partition(db, vecstore.current_slug())
+        existing = _existing_files(table, part, list(files))
+        return files, {}, existing, set()
 
     external = state["kind"] == "external_sync"
     prefix = doc_utils.EXTERNAL_FILE_PREFIX
@@ -1354,7 +1371,7 @@ def _sync_inventory(db, table, args, pending, state):
     return files, known, existing, removed
 
 
-def _run_plan(db, table, to_index, removed, *, known_files, state, t0, pending, rebuild):
+def _run_plan(db, table, to_index, removed, *, known_files, state, t0, pending, rebuild, only=False):
     n_batches = [0]
     extracted = []
     if to_index and not (rebuild and state["errors"]):
@@ -1369,7 +1386,8 @@ def _run_plan(db, table, to_index, removed, *, known_files, state, t0, pending, 
             table, _ = _index_phase(db, table, extracted, state, t0, n_batches,
                                     known_files=known_files, pending=pending)
         if pending.written or removed:
-            _finish_tables(db, table, vecstore.current_slug(), removed, state)
+            should_optimize = bool(removed) or not only or len(pending.written) >= 5
+            _finish_tables(db, table, vecstore.current_slug(), removed, state, optimize=should_optimize)
             pending.save(pending.files - pending.written - removed)
             _refresh_entity_snapshot(table)
     if n_batches[0]:
@@ -1393,7 +1411,7 @@ def _run_documents(kind, *, only=None, force=None, rebuild=False):
         files, known, existing, removed = _sync_inventory(db, table, args, pending, state)
         todo = _plan_work(files, known, args, state, pending.files)
         _run_plan(db, table, todo, removed, known_files=existing, state=state,
-                  t0=t0, pending=pending, rebuild=rebuild)
+                  t0=t0, pending=pending, rebuild=rebuild, only=only is not None)
     except (Exception, SystemExit) as exc:
         state["errors"].append(f"{type(exc).__name__}: {exc}")
         _finish_job(state, t0)

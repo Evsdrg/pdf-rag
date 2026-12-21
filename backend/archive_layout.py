@@ -21,7 +21,7 @@ def component(value: str) -> str:
 
 def pdf_name(code: str, model: str, name: str, kind: str, digest: str = '') -> str:
     """保留有意义的附件标题及版本；冲突后缀不能挤掉 C 号或文档类型。"""
-    title = ntpath.basename(name).strip()
+    title = name.strip()
     stem = re.sub(r'\.pdf$', '', title, flags=re.I)
     stem = UNSAFE.sub('_', stem).strip(' ._')
     stem = re.sub(rf'(?<![a-z0-9]){code}(?![a-z0-9])', '', stem, flags=re.I).strip(' ._-')

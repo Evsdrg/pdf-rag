@@ -278,6 +278,7 @@ class ManualAccessTest(unittest.TestCase):
         self.enterContext(patch.object(document_import, '_previous', return_value=None))
         url = 'https://example.invalid/doc?sign=private'
         for error, expected in [(ProviderTransportError('timeout'), 503), (ProviderHTTPError(429, url), 503),
+                                (ProviderHTTPError(203, url), 503),
                                 (ProviderHTTPError(404, url), 404), (ProviderHTTPError(500, url), 502)]:
             with self.subTest(status=expected), patch.object(source, 'list_attachments', side_effect=error):
                 for method, action in [('GET', 'archive'), ('POST', 'download'), ('POST', 'import')]:

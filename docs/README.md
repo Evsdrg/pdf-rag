@@ -32,6 +32,7 @@
 | [回答模型对照准备](EVIDENCE-ANSWER-TRIAL.md) | 暂存的4题×两组离线输入与判分规范；未外发、未实测，后续需明确安排 |
 | [证据效率逐项验证](EVIDENCE-EFFICIENCY-VALIDATION.md) | 冻结新题的来源/行条件/补查/紧凑输出实验与成本，区分字节代理和真实token/答案准确率 |
 | [SAG 退化归因](SAG-ROOT-CAUSE-ANALYSIS.md) | 来源去重、窗口、角色惩罚和评测语义错误的实证归因与修复优先级 |
+| [在线手册导入实测与问题归因](PROVIDER-IMPORT-VALIDATION.md) | 首次 MCP 在线导入与路径穿越实测记录，含落盘边界、文件名截断、索引膨胀、并发与限流归因 |
 
 ## 许可与内部记录
 

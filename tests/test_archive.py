@@ -50,6 +50,10 @@ class ArchiveRuleTest(unittest.TestCase):
         self.assertEqual(name('C10', 'AB', 'AB-RevD.PDF', 'spec'), 'C10_AB-RevD_规格书.pdf')
         self.assertEqual(name('C10', 'AB', 'c10_AB.pdf', 'spec'), 'C10_AB_规格书.pdf')
         self.assertEqual(name('C10', 'AB', 'C100_V3.pdf', 'spec'), 'C10_C100_V3_规格书.pdf')
+        self.assertEqual(
+            name('C5152690', 'SGM2205-3.3XKC3G/TR', 'C5152690_SGM2205-3.3XKC3G/TR_规格书.pdf', 'spec'),
+            'C5152690_SGM2205-3.3XKC3G_TR_规格书.pdf',
+        )
         long_name = name('C10', 'AB', '器件' * 300, 'cert', 'a' * 64)
         self.assertTrue(long_name.startswith('C10_') and long_name.endswith('_证书_aaaaaaaaaaaa.pdf'))
         self.assertLessEqual(len(long_name.encode()), 180)

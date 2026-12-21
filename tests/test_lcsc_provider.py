@@ -436,7 +436,7 @@ class LCSCProviderTest(unittest.TestCase):
             self.assertEqual(results[:3], results[3:])
             self.assertEqual(results[1].stock_quantity, 7)
         self.assertEqual(calls, {"/phone/p/product/search": 1, "/phone/p/sign-ABC-1": 1,
-                                 "/phone/p/product/list": 1, "/101.html": 2})
+                                 "/phone/p/product/list": 1, "/101.html": 1})
 
     def test_concurrent_failed_resolution_is_shared_then_retried(self):
         started, joined = Event(), Event()
@@ -694,6 +694,62 @@ class LCSCProviderTest(unittest.TestCase):
                 ) as provider:
                     with self.assertRaises(ProviderResponseError):
                         provider.search("NSi83085")
+
+    def test_list_attachments_caches_unsigned_and_sanitizes_slash_model(self):
+        calls = Counter()
+
+        def handler(request):
+            path = request.url.path
+            calls[path] += 1
+            if path.endswith("search"):
+                return httpx.Response(200, json=_success({
+                    "productList": [_search_product(model="SGM2205-3.3XKC3G/TR", code="C5152690", item_id=505)]
+                }))
+            if path == "/505.html":
+                return httpx.Response(404)
+            return httpx.Response(200, json=_success({
+                **_detail("C5152690"),
+                "model": "SGM2205-3.3XKC3G/TR",
+                "id": 505,
+                "pdfUrl": "/spec.pdf",
+            }))
+
+        with self.provider(handler) as provider:
+            first = provider.list_attachments("C5152690")
+            second = provider.list_attachments("C5152690")
+        self.assertEqual(first, second)
+        self.assertEqual(first[0].name, "C5152690_SGM2205-3.3XKC3G_TR_规格书.pdf")
+        self.assertEqual(calls["/505.html"], 1)
+
+    def test_client_treats_http_203_as_non_retryable_rate_limit_with_cooldown(self):
+        sent = 0
+        now = [10.0]
+
+        def handler(request):
+            nonlocal sent
+            sent += 1
+            return httpx.Response(203, text="challenge")
+
+        with LCSCClient(
+            transport=httpx.MockTransport(handler),
+            retries=2,
+            clock=lambda: now[0],
+            cooldown_seconds=20.0,
+        ) as client:
+            with self.assertRaises(ProviderHTTPError) as first:
+                client.get_json("https://so.szlcsc.com/phone/p/product/search")
+            self.assertEqual(first.exception.status_code, 203)
+            self.assertEqual(sent, 1)
+
+            with self.assertRaises(ProviderHTTPError) as second:
+                client.get_json("https://so.szlcsc.com/phone/p/product/search")
+            self.assertEqual(second.exception.status_code, 203)
+            self.assertEqual(sent, 1)
+
+            now[0] = 31.0
+            with self.assertRaises(ProviderHTTPError):
+                client.get_json("https://so.szlcsc.com/phone/p/product/search")
+            self.assertEqual(sent, 2)
 
 
 if __name__ == "__main__":

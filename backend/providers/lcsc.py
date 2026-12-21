@@ -396,6 +396,9 @@ class LCSCProvider(Provider):
             self.cache.details.ttl_seconds, max_entries=min(self.cache.details.max_entries, 32),
             clock=clock or time.monotonic,
         )
+        self._attachments = TTLCache[str, tuple[LCSCAttachment, ...]](
+            120.0, max_entries=cache_max_entries, clock=clock or time.monotonic,
+        )
 
     supports_sync = True
 
@@ -710,37 +713,45 @@ class LCSCProvider(Provider):
     def list_attachments(self, query: str) -> tuple[LCSCAttachment, ...]:
         self._ensure_enabled()
         candidate = self._resolve_search_product(query)
-        try:
-            datasheet_url = self._detail(candidate).datasheet_url
-        except _IncompleteDetail as exc:
-            # Listing only requires a matching code and valid PDF path, not e.g. prices.
-            datasheet_url = exc.datasheet_url
-        direct_spec = (LCSCAttachment(
-            url=datasheet_url, name=f"{candidate.code}_{candidate.manufacturer_part_number}_规格书.pdf",
-            kind="spec") if datasheet_url else None)
 
-        item_url = f"{ITEM_PAGE_URL}{candidate.id}.html"
-        try:
-            html = self._client.get_bytes(item_url, max_bytes=4 * 1024 * 1024)
-            match = _PDF_DES_ID_RE.search(html)
-            if match is None:
-                raise ProviderResponseError("Could not extract pdfDESProductId from LCSC item page")
-            annex_number = match.group(1).decode("ascii")
-            payload = self._client.get_json(
-                PDF_ATTACHMENTS_URL,
-                params={"productCode": candidate.code, "annexNumber": annex_number},
-            )
-            result = _business_result(payload, "PDF attachments")
-            annexes = _parse_attachments(result, candidate.code)
-        except (ProviderHTTPError, ProviderTransportError, ProviderResponseError):
-            if direct_spec is not None:
-                return (direct_spec,)
-            raise
-        if direct_spec is None:
-            return annexes
-        # Keep certification/material attachments while preferring the authoritative
-        # detail.pdfUrl for the specification sheet, matching the existing Go CLI.
-        return (direct_spec, *(item for item in annexes if item.kind != "spec"))
+        def load() -> tuple[LCSCAttachment, ...]:
+            try:
+                datasheet_url = self._detail(candidate).datasheet_url
+            except _IncompleteDetail as exc:
+                # Listing only requires a matching code and valid PDF path, not e.g. prices.
+                datasheet_url = exc.datasheet_url
+            safe_model = candidate.manufacturer_part_number.replace("/", "_").replace("\\", "_")
+            direct_spec = (LCSCAttachment(
+                url=datasheet_url, name=f"{candidate.code}_{safe_model}_规格书.pdf",
+                kind="spec") if datasheet_url else None)
+
+            item_url = f"{ITEM_PAGE_URL}{candidate.id}.html"
+            try:
+                html = self._client.get_bytes(item_url, max_bytes=4 * 1024 * 1024)
+                match = _PDF_DES_ID_RE.search(html)
+                if match is None:
+                    raise ProviderResponseError("Could not extract pdfDESProductId from LCSC item page")
+                annex_number = match.group(1).decode("ascii")
+                payload = self._client.get_json(
+                    PDF_ATTACHMENTS_URL,
+                    params={"productCode": candidate.code, "annexNumber": annex_number},
+                )
+                result = _business_result(payload, "PDF attachments")
+                annexes = _parse_attachments(result, candidate.code)
+            except (ProviderHTTPError, ProviderTransportError, ProviderResponseError):
+                if direct_spec is not None:
+                    return (direct_spec,)
+                raise
+            if direct_spec is None:
+                return annexes
+            # Keep certification/material attachments while preferring the authoritative
+            # detail.pdfUrl for the specification sheet, matching the existing Go CLI.
+            return (direct_spec, *(item for item in annexes if item.kind != "spec"))
+
+        return self._attachments.get_or_load(
+            candidate.code, load,
+            cache_if=lambda items: all("?" not in item.url for item in items),
+        )
 
     def download_attachment(self, url: str, max_bytes: int) -> bytes:
         """Download one approved-host attachment with a strict streaming size cap."""
