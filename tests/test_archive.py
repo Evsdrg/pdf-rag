@@ -60,7 +60,19 @@ class ArchiveRuleTest(unittest.TestCase):
         with patch.object(provider_service, 'catalog_levels', side_effect=library.LibraryError('unavailable')):
             layout = archive_layout.layout('C1', 'ABC', catalog_id=4, catalog_name='X/Y', rules=archive_rules.Rules())
             self.assertEqual(layout.directory, 'external/X_Y')
-            self.assertIn('回退', layout.warnings[0])
+            self.assertIn('暂不可用', layout.warnings[0])
+
+        with patch.object(provider_service, 'catalog_levels',
+                          return_value=('板级电路保护/电源管理', '电源管理', 'AC-DC控制器和稳压器')):
+            layout = archive_layout.layout('C507635', 'OB2365AMP', catalog_id=483,
+                                           manufacturer='OB', rules=archive_rules.Rules())
+            self.assertEqual(layout.directory, 'external/电源管理/AC-DC控制器和稳压器/OB')
+            self.assertEqual(layout.warnings, ())
+
+        with patch.object(provider_service, 'catalog_levels', return_value=()):
+            layout = archive_layout.layout('C1', 'ABC', catalog_id=470, catalog_name='MCU', rules=archive_rules.Rules())
+            self.assertEqual(layout.directory, 'external/MCU')
+            self.assertIn('未取得唯一', layout.warnings[0])
 
     def test_before_after_and_unknown_date(self):
         def resolve(policy, date='', **options):

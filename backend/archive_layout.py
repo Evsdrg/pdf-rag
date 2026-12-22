@@ -62,6 +62,15 @@ def _classes(primary: str, secondary: str, second_level: bool) -> tuple[str, ...
     return (first, second) if second and first.casefold() != second.casefold() else (first,)
 
 
+def _pick_levels(levels: tuple[str, ...]) -> tuple[str, str]:
+    """从立创多级路径选取(一级, 二级)目录名；顶层为合并桶（含 `/`）时下钻到语义更清晰的 L2。"""
+    if len(levels) >= 3 and '/' in levels[0]:
+        return levels[1], levels[-1]
+    if len(levels) >= 2:
+        return levels[0], levels[-1]
+    return levels[0], ''
+
+
 def _classify(rules, selected, catalog_id, catalog_name, warnings):
     if selected:
         category = rules.category(selected)
@@ -75,10 +84,12 @@ def _classify(rules, selected, catalog_id, catalog_name, warnings):
         try:
             levels = provider_service.catalog_levels('lcsc', catalog_id)
         except library.LibraryError:
-            levels = ()
-        if levels:
-            return _classes(levels[0], levels[-1], rules.second_level)
-        warnings.append('未取得唯一的立创分类路径，已回退到商品分类')
+            warnings.append('立创分类树暂不可用，已回退到商品分类')
+        else:
+            if levels:
+                primary, secondary = _pick_levels(levels)
+                return _classes(primary, secondary, rules.second_level)
+            warnings.append('未取得唯一的立创分类路径，已回退到商品分类')
     if not component(catalog_name):
         warnings.append('商品缺少分类信息，已放入未分类')
     return _classes(catalog_name, '', False)
@@ -130,7 +141,7 @@ def directories(location: str, category_ids: list[str], preview: bool, *, catalo
         for ident in dict.fromkeys(catalog_ids):
             if not levels.get(ident):
                 raise ValueError(f'立创分类 {ident} 未找到或对应多个路径，请重新选择')
-            classes.append((levels[ident][0], levels[ident][-1]))
+            classes.append(_pick_levels(levels[ident]))
     directories = {}
     for primary, secondary in classes:
         folders = _classes(primary, secondary, rules.second_level)
