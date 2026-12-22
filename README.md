@@ -2,123 +2,101 @@
 
 [![CI](https://github.com/Evsdrg/pdf-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/Evsdrg/pdf-rag/actions/workflows/ci.yml)
 
-本地元器件手册检索：对 PDF/Markdown 手册库做**语义向量 + 全文（FTS）+ 型号子串**三路混合检索，支持表格提取、低文本页 OCR、页图读取，并通过 Web、MCP 和 REST 对外提供服务。
+面向电子元器件手册（PDF / Markdown）的本地检索与知识库服务。
 
-目标不是泛泛地“找到一份手册”，而是定位**某个参数在哪份文档、哪一页、哪一段**，并保留可继续核对的来源引用。
+它针对 datasheet 的特点（型号密集、中英混排、表格参数多）设计：用**语义向量 + ICU 中文全文（FTS）+ 型号子串**三路混合召回，结合表格提取、保守 OCR 与页图读取，把查询结果直接定位到**哪份手册、哪一页、哪一段**，并通过 **Web UI、MCP 和 REST API** 提供同一套能力。
 
 ```text
 浏览器       → Web UI（Vue 3，由后端托管）
-MCP 客户端   → /mcp/（20 个只读工具 + 单附件导入 pdf_rag_provider_import）
-Web / pi     → /api/v2/*（手册查询与读取）及 /api/providers（可选元器件数据源）
-管理接口     → /api/*（索引、配置、数据包和统计）
+MCP 客户端   → /mcp/（20 个只读工具 + 1 个定向导入工具）
+Web / pi     → /api/v2/*（查询、读页、目录与页图） /api/providers（可选在线数据源）
+管理接口     → /api/*（索引、配置、数据包与统计）
                     │
-                    └→ LanceDB：主表文本/FTS + 按模型划分的向量分区
+                    └→ LanceDB：主表文本与 ICU 全文索引 + 按模型隔离的向量分区
 ```
 
-## 快速上手
+## 核心特性
 
-默认使用 Python 3.14；项目支持 Python 3.13 及以上版本，并使用 [uv](https://docs.astral.sh/uv/)。前端产物已随仓库提供，仅使用系统时不需要 Node.js。
+- **三路混合召回**：语义向量负责跨语言与近义表达，ICU 全文索引支持中英文混排词切分，型号子串专门覆盖 `W25Q32` → `W25Q32JW` 这类前缀匹配盲区；支持按一级或任意多级目录前缀缩小范围。
+- **可核验的证据定位**：每条命中都附带文件路径、物理页/伪页、块标识与字符偏移，支持回读原文、按章节读取和渲染 PDF 页图，并通过 `expected_md5` 校验原件版本一致性。
+- **面向 Agent 的输出控制**：列表、正则检索、长页与章节原生支持游标分页和体积预算；型号解析（`pdf_rag_resolve_part`）与证据核验（`pdf_rag_find_evidence`）默认走本地索引，减少无效联网与误判。
+- **可选的立创（LCSC）在线补充**：开启 `LCSC_ENABLED=1` 后，可在 Web 或 MCP 中搜型号、查参数/库存/价格、预览归档路径，并将规格书下载入库。自动归档按立创分类层级下钻（如 `电源管理/线性稳压器(LDO)/厂家/`），也支持自定义预设与命名存储根。
+- **表格与保守 OCR**：提取 Markdown 表格并识别原生表格区域；结合文档画像和页面特征按需触发 OCR，避免对纯文本页产生多余请求。
+- **低成本可维护存储**：主表文本与向量按模型分表存放。切换或预建新向量模型不必重提 PDF，切换中文分词器支持 `--rebuild-fts` 零重嵌重建，也支持导出/导入完整数据包迁移。
+
+## 快速开始
+
+项目默认使用 Python 3.14（兼容 Python 3.13+）和 [uv](https://docs.astral.sh/uv/)；前端构建产物已包含在仓库中，仅运行服务时不需要 Node.js。
 
 ```bash
-cp .env.example .env        # 填入自己的嵌入服务配置和 EMBED_API_KEY
+cp .env.example .env        # 填写嵌入服务地址与 EMBED_API_KEY
 uv sync
-uv run run_backend.py       # http://127.0.0.1:8100
+uv run run_backend.py       # 默认监听 http://127.0.0.1:8100
 ```
 
-1. 将 PDF/Markdown 手册放入 `pdf/`，或设置 `PDF_ROOT`。打开 Web「索引状态」，手动触发**增量索引**。
-2. 可选：设 `LCSC_ENABLED=1` 后在「元器件数据源」选附件，预览或直接导入。默认存入 `data/external/`，也支持[命名存储根](DEPLOY.md#21-准备配置)。「仅下载」只保存到本机。管理员可在「配置中心 → 手册归档」更改规则。
-3. 在「检索测试」查询，或通过 MCP / REST [从型号查到可引用的原文](docs/MCP-PROTOCOL.md#1-从型号查到原文)。
+启动后按以下流程使用：
 
-**手册权限**：未设置令牌时默认信任能访问服务的用户，允许导入单份附件。需要鉴权时给服务端设置 `MANUAL_TOKEN`，客户端配置一次 `X-Manual-Token` 请求头；只配了 `ADMIN_TOKEN` 的旧部署仍要求管理头。详见[升级与鉴权](docs/CONFIGURATION.md#单份手册的访问权限)。这不是全站鉴权，勿把整个服务直接暴露到公网。
+1. **导入本地手册**：把 PDF 或 Markdown（支持 YAML Frontmatter 提取标题/版本/分类）放入 `pdf/`，或通过 `PDF_ROOT` 指向已有手册目录；在 Web「索引状态」触发**增量索引**。
+2. **检索与核验**：在 Web「检索测试」中查询，或接入 MCP / REST 使用（见 [MCP/Agent 协议](docs/MCP-PROTOCOL.md#1-从型号查到原文)）。
+3. **（可选）接入立创数据源**：在 `.env` 设置 `LCSC_ENABLED=1`，即可在「元器件数据源」页面或通过 MCP 搜索并按需导入缺口规格书。
 
-已有索引时，`pdf_rag_resolve_part` 默认只查本地。确认候选后把 `files` 传给 `pdf_rag_find_evidence`，默认走全文和型号子串、不重排，并核验原件。普通 `pdf_rag_search` 默认混合检索并重排，只查本地要同时指定 `mode="fts"` 和 `rerank=false`。新建索引仍需可用的嵌入服务；密钥只放在环境层，详见[配置说明](docs/CONFIGURATION.md)。
+> **权限说明**：单份附件导入默认信任可访问服务的使用者；如需鉴权，请设置 `MANUAL_TOKEN` 并让客户端携带 `X-Manual-Token`（详见[配置说明](docs/CONFIGURATION.md#单份手册的访问权限)）。本服务面向内网或本机使用，**请勿直接暴露到公网**。
 
-## 按任务查文档
+## 典型工作流
 
-| 要做什么 | 入口 |
+| 场景 | 推荐入口 |
 |---|---|
-| 安装、启动、接入 MCP | [部署指南](DEPLOY.md) |
-| 配置模型、路径、OCR 与并发 | [配置说明](docs/CONFIGURATION.md) |
-| 增量索引、数据包迁移、故障排查 | [运维手册](docs/OPERATIONS.md) |
-| 调用 MCP / REST、理解游标和错误 | [MCP/Agent 协议](docs/MCP-PROTOCOL.md) · [HTTP API 参考](docs/HTTP-API.md) |
-| 修改检索、索引或存储 | [架构设计](docs/ARCHITECTURE.md) · [向量分区](docs/VECTOR-PARTITION.md) |
-| 对比检索质量、查阅历史实验 | [评测与实验记录](docs/BENCHMARKS.md) |
-| 选择离线验证或维护脚本 | [工具入口与执行边界](tools/README.md) |
-| 接入 pi 编码 agent | [pi 扩展](clients/pi/pdf-rag-pi/README.md) |
-| 核对许可证 | [第三方声明](THIRD-PARTY.md) |
+| 日常查参数、翻阅原页与表格 | Web「检索测试」→ 打开抽屉核对原文或页图 |
+| Agent 严谨核验某个器件参数 | `pdf_rag_resolve_part`（定位本地手册）→ `pdf_rag_find_evidence`（全文+子串定位并核验原件） |
+| 探索性问答或跨手册对比 | `pdf_rag_search`（默认混合检索 + 可选重排）→ `pdf_rag_read_page` / `pdf_rag_read_section` |
+| 发现缺手册、从商城补全 | `pdf_rag_provider_search` → `pdf_rag_provider_documents` → `pdf_rag_provider_preview` → `pdf_rag_provider_import` |
 
-完整文档地图和维护约定见 [docs/README.md](docs/README.md)。
+## 常用索引命令
 
-## 主要能力
+```bash
+uv run python -m backend.ingest                # 增量索引（并自动补跑待补文件）
+uv run python -m backend.ingest --rebuild-fts  # 仅重建 ICU 全文索引（零重嵌）
+uv run python -m backend.ingest --rebuild      # 同盘重建主表和当前向量分区
+```
 
-- **三路召回与重排**：混合模式下向量检索与本地全文、型号子串检索并行，按固定顺序融合、去重和可选重排。可显式开启无模型实体桥实验，最终仍引用原始块。
-- **手册归档与厂家筛选**：新导入的立创手册按「一级分类 / 可选二级分类 / 可选厂家 / PDF」保存，不搬旧文件。可[补录原厂和首发日期](docs/CONFIGURATION.md#立创手册归档)，用 `manufacturer` 按原厂、别名或收购方精确筛选；筛选本身不查商城。
-- **可追溯结果**：命中带文件、物理页/伪页、块标识和偏移。回读原文或页图时传 `expected_md5`，避免把旧片段与新版原件混用。
-- **有界 Agent 输出**：列表、grep、长页与章节支持游标续读；搜索、型号和证据结果过长时提示缩小范围重查。
-- **保守 OCR**：根据整份文档画像、页面内容、图片和矢量特征决定是否请求 OCR；证据不足时保留 OCR。
-- **独立并发**：本地解析进程与整轮 OCR 通路分别配置，不层层相乘；运行中的任务不动态扩容。
-- **多模型向量分区**：主表文本与向量解耦，每个分区记录模型、维度和输入类型契约，旧分区可保留。已有库可[预建讯飞独立分区](docs/CONFIGURATION.md#讯飞-maas先建分区再切换)，核验覆盖后再切换服务。
+更进阶的运维命令（`--rebuild-vectors`、碎片整理 `tools/compact_index.py`、路径迁移、数据包导出/导入）见[运维手册](docs/OPERATIONS.md)。
 
-设计理由与不能破坏的不变量见 [架构设计](docs/ARCHITECTURE.md)。
-
-## 代码导航
+## 项目结构
 
 ```text
 backend/
-  main.py              应用装配、管理、统计与原文件
-  agent_routes.py      手册查询与读取路由（/api/v2）
-  provider_routes.py   元器件数据源只读路由（/api/providers）
-  manual_access.py     单份手册的部署策略和请求授权
-  manual_service.py    归档选项、预览和定向导入
-  manual_delegate.py   独立 MCP 跨容器时委托给唯一写入后端
-  api_models.py        REST 查询响应、错误与页图的 OpenAPI 声明
-  agent_api.py         共享响应、错误、诊断与参数边界
-  agent_tasks.py       型号/商品号解析与原件核验
-  agent_documents.py   按需读页、目录、章节和续读缓存
-  agent_grep.py        索引匹配与上下文聚合
-  agent_images.py      本地 PDF 页图
-  agent_paging.py      输出预算和版本绑定游标
-  providers/           数据源能力、注册表、缓存与来源适配器
-  provider_service.py  数据源调用与本地绑定查询
-  document_import.py   外部附件校验、存储与入库衔接
-  archive_rules.py     归档位置、分类、厂家关系与补录
-  archive_layout.py    立创附件路径预览与分类目录预建
-  provider_bindings.py 商品与本地手册的关联
-  manufacturer_index.py 查询时合并本地厂家信息
-  scope.py             分类、路径子串与精确文件集合的共同过滤规则
-  retrieval.py         三路召回、可选实体桥、融合、去重与重排
-  query_lex.py         完整料号、符号和单位边界
-  entity.py            查询期确定性实体索引与有界扩展（默认关闭）
-  windows.py           共用窗口评分与片段定位
-  evidence.py          重排证据窗口与可选的前两条展示扩窗
-  model_limits.py      跨进程的模型请求并发预算（可选）
-  model_outputs.py     重排位置、向量维度与数值校验
-  table_regions.py     原生表格坐标校验、显式区域识别与 OTSL 解析
-  table_facts.py       明确表头/同行条件的保守 Markdown 表格投影
-  vector_profile.py    讯飞独立分区预建与只读覆盖核验
-  ingest.py            提取、嵌入与索引写入
-  ingest_recovery.py   跨表待补清单、同盘重建与切换恢复
-  library.py           表句柄、清单身份、元数据和源文件覆盖
-  vecstore.py          uid、向量分区、契约与覆盖率
-  doc_utils.py         PDF/Markdown 提取和表格处理
-  ocr*.py              OCR 策略、后端与索引期请求队列
-  bundle.py            数据包导出/导入
-server.py              MCP 工具适配
-web/                   Vue 3 + TypeScript + Vite 前端
-clients/pi/            pi 原生扩展示例
-tests/                 离线关键路径测试
-tools/                 离线验证和维护工具（先读 tools/README.md 区分读写边界）
-docs/                  设计、接口、配置、运维和实验文档
+  main.py, agent_routes.py, provider_routes.py   应用入口与 REST 路由
+  agent_*.py                                     MCP/REST 共用的查询、读页、grep、页图与分页
+  retrieval.py, query_lex.py, windows.py, ...    三路召回、融合重排、窗口定位与可选实体桥
+  ingest.py, ingest_recovery.py, doc_utils.py    提取、分块、OCR 策略、增量入库与恢复
+  library.py, vecstore.py, bundle.py             表句柄、向量分区契约与数据包迁移
+  providers/, provider_*.py, archive_*.py        在线数据源适配、附件校验与自动归档规则
+  manual_*.py, document_import.py                单附件授权、导入与独立 MCP 委托
+server.py                                        MCP 工具适配层（/mcp/）
+web/                                             Vue 3 + TypeScript + Vite 前端（含已构建 dist/）
+clients/pi/                                      pi 编码 agent 扩展示例
+tools/                                           离线验证与索引维护脚本（见 tools/README.md）
+tests/                                           离线单元测试与文档契约测试
+docs/                                            架构、协议、配置、运维与实验记录
 ```
 
-## 索引与数据包
+各模块的详细职责和依赖边界见[架构设计](docs/ARCHITECTURE.md)。
 
-```bash
-uv run python -m backend.ingest            # 普通手册增量，重试当前分区待补文件
-uv run python -m backend.ingest --rebuild  # 同盘重建主表和当前分区，先确认普通根和全部外部根齐全
-```
+## 文档导航
 
-`--rebuild-vectors`、碎片整理、指定文件重跑及数据包迁移属于运维操作，见[运维手册](docs/OPERATIONS.md)。系统不会仅因文档或配置改变而自动重建索引。
+| 主题 | 文档 |
+|---|---|
+| 安装、Docker 部署与接入 MCP | [部署指南](DEPLOY.md) |
+| 模型、路径、OCR、鉴权与并发参数 | [配置说明](docs/CONFIGURATION.md) |
+| 增量维护、碎片整理与故障排查 | [运维手册](docs/OPERATIONS.md) |
+| MCP / REST 协议、游标与错误码 | [MCP/Agent 协议](docs/MCP-PROTOCOL.md) · [HTTP API 参考](docs/HTTP-API.md) |
+| 架构分层、向量分区与检索设计 | [架构设计](docs/ARCHITECTURE.md) · [向量分区](docs/VECTOR-PARTITION.md) |
+| 评测基线、实测记录与问题归因 | [评测与实验记录](docs/BENCHMARKS.md) · [在线导入实测](docs/PROVIDER-IMPORT-VALIDATION.md) |
+| 维护脚本与执行边界 | [tools/README.md](tools/README.md) |
+| 接入 pi 编码 agent | [pi 扩展说明](clients/pi/pdf-rag-pi/README.md) |
+| 第三方依赖与许可边界 | [THIRD-PARTY.md](THIRD-PARTY.md) |
+
+完整文档地图见 [docs/README.md](docs/README.md)。
 
 ## 开发与验证
 
@@ -130,17 +108,11 @@ node --experimental-strip-types --test clients/pi/pdf-rag-pi/tests/adapter.test.
 python tools/check_docs.py
 ```
 
-- 后端和客户端测试使用临时夹具或确定性替身，不请求上游模型。
-- 真实检索质量使用 `uv run python eval_retrieval.py` 评估；方法、环境和历史基线见[评测记录](docs/BENCHMARKS.md)，不要把离线协议测试当成准确率证明。
-- GitHub Actions 分别在 Python 3.13 和 3.14 上运行后端测试，并运行前端测试与构建、文档检查；依赖安装仍需要可访问的软件包源。
-- `web/dist` 是 Docker 镜像直接使用的受跟踪构建产物，前端改动后需重新构建。
+- 后端和客户端测试均使用本地夹具或替身，不请求外部模型或商城接口；修改 `web/` 源码后需重新构建并提交 `web/dist/`。
+- 真实检索质量评估使用 `uv run python eval_retrieval.py`，具体方法与基线见[评测记录](docs/BENCHMARKS.md)。
 
-## 鸣谢
+## 鸣谢与许可证
 
-感谢 [futureppo](https://api.futureppo.top/) 提供向量化/重排序模型测试资源。
+感谢 [futureppo](https://api.futureppo.top/) 提供向量化与重排序模型测试资源。
 
-## 许可证
-
-本项目采用 **GNU AGPL v3.0 或更高版本**（`AGPL-3.0-or-later`），见 [LICENSE](LICENSE)。直接依赖的 PyMuPDF（MuPDF）采用 AGPL-3.0 / 商业双许可；修改后对外提供网络服务时需注意 AGPL §13 的对应源码义务。
-
-第三方手册的版权属于各厂商，本仓库不附带其再分发授权。依赖核对与分发边界见[第三方声明](THIRD-PARTY.md)。
+本项目采用 **GNU AGPL v3.0 或更高版本**（`AGPL-3.0-or-later`），见 [LICENSE](LICENSE)。直接依赖的 PyMuPDF（MuPDF）采用 AGPL-3.0 / 商业双许可，修改后对外提供网络服务时请注意 AGPL §13 的源码公开义务。仓库不包含任何第三方手册的再分发授权，详情见 [THIRD-PARTY.md](THIRD-PARTY.md)。
