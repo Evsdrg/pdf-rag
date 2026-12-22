@@ -33,6 +33,8 @@
 | [证据效率逐项验证](EVIDENCE-EFFICIENCY-VALIDATION.md) | 冻结新题的来源/行条件/补查/紧凑输出实验与成本，区分字节代理和真实token/答案准确率 |
 | [SAG 退化归因](SAG-ROOT-CAUSE-ANALYSIS.md) | 来源去重、窗口、角色惩罚和评测语义错误的实证归因与修复优先级 |
 | [在线手册导入实测与边界记录](PROVIDER-IMPORT-VALIDATION.md) | MCP 在线导入与路径穿越实测记录，含落盘边界与暂缓的并发取舍（已修复项已移除） |
+| [多领域大文档库与插件扩展评估](GENERALIZATION-AND-PLUGINS.md) | 评估按预设适配书籍/百科超大 PDF 的耦合点与规模瓶颈，及 Provider 插件层 `'lcsc'` 解耦清单 |
+| [公版 PDF 来源调研](PUBLIC-DOMAIN-PDF-SOURCES.md) | 三个公版库的 PDF 可用性、访问约束与 Gutenberg 最小接入形态（含 2026-12-22 实测口径） |
 
 ## 许可与内部记录
 
