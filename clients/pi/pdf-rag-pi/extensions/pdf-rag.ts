@@ -143,6 +143,7 @@ function manualTokenHeader() {
 const manualErrors = new Set([
 	"MANUAL_FORBIDDEN", "MANUAL_ACCESS_UNAVAILABLE", "ARCHIVE_RULES_UNAVAILABLE", "INGEST_BUSY",
 	"DOCUMENT_IMPORT_FAILED", "INVALID_ARGUMENT", "INVALID_CURSOR", "STALE_CURSOR", "RESPONSE_TOO_LARGE",
+	"PROVIDER_RATE_LIMITED",
 ]);
 
 const manualFields: Record<ManualTool, readonly string[]> = {

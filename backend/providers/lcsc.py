@@ -17,6 +17,7 @@ from .base import (
     Provider,
     ProviderBusinessError,
     ProviderHTTPError,
+    ProviderRateLimited,
     ProviderRequestError,
     ProviderResponseError,
     ProviderTransportError,
@@ -633,7 +634,8 @@ class LCSCProvider(Provider):
                     qty = _optional_count(row, "totalStockNumber", "product/list")
                     if qty is not None:
                         stocks[code] = qty
-            except (ProviderHTTPError, ProviderResponseError, ProviderTransportError):
+            except (ProviderHTTPError, ProviderRateLimited, ProviderResponseError,
+                    ProviderTransportError):
                 continue  # Optional ranking data must not suppress resolution candidates.
         items.sort(key=lambda item: stocks.get(item.code, -1), reverse=True)
         return len(stocks) == len(by_code)
@@ -713,8 +715,12 @@ class LCSCProvider(Provider):
     def list_attachments(self, query: str) -> tuple[LCSCAttachment, ...]:
         self._ensure_enabled()
         candidate = self._resolve_search_product(query)
+        # Only complete lists and stable "no annex data" answers may be reused;
+        # a transient failure would otherwise hide certificates for the whole TTL.
+        stable = True
 
         def load() -> tuple[LCSCAttachment, ...]:
+            nonlocal stable
             try:
                 datasheet_url = self._detail(candidate).datasheet_url
             except _IncompleteDetail as exc:
@@ -726,10 +732,12 @@ class LCSCProvider(Provider):
                 kind="spec") if datasheet_url else None)
 
             item_url = f"{ITEM_PAGE_URL}{candidate.id}.html"
+            annex_missing = False
             try:
                 html = self._client.get_bytes(item_url, max_bytes=4 * 1024 * 1024)
                 match = _PDF_DES_ID_RE.search(html)
                 if match is None:
+                    annex_missing = True
                     raise ProviderResponseError("Could not extract pdfDESProductId from LCSC item page")
                 annex_number = match.group(1).decode("ascii")
                 payload = self._client.get_json(
@@ -738,8 +746,11 @@ class LCSCProvider(Provider):
                 )
                 result = _business_result(payload, "PDF attachments")
                 annexes = _parse_attachments(result, candidate.code)
-            except (ProviderHTTPError, ProviderTransportError, ProviderResponseError):
+            # Rate limits propagate: a spec-only list would make listed certificates look deleted.
+            except (ProviderHTTPError, ProviderTransportError, ProviderResponseError) as exc:
                 if direct_spec is not None:
+                    stable = annex_missing or (isinstance(exc, ProviderHTTPError)
+                                               and exc.status_code in (404, 410))
                     return (direct_spec,)
                 raise
             if direct_spec is None:
@@ -750,7 +761,7 @@ class LCSCProvider(Provider):
 
         return self._attachments.get_or_load(
             candidate.code, load,
-            cache_if=lambda items: all("?" not in item.url for item in items),
+            cache_if=lambda items: stable and all("?" not in item.url for item in items),
         )
 
     def download_attachment(self, url: str, max_bytes: int) -> bytes:

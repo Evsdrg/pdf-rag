@@ -571,13 +571,15 @@ test('manual failures show recognized codes and local guidance without remote te
   for (const [status, code, expected] of [
     [409, 'INGEST_BUSY', /HTTP 409: INGEST_BUSY/],
     [422, 'DOCUMENT_IMPORT_FAILED', /原厂链接/],
+    [503, 'DOCUMENT_IMPORT_FAILED', /HTTP 503: DOCUMENT_IMPORT_FAILED，数据源繁忙/],
+    [503, 'PROVIDER_RATE_LIMITED', /HTTP 503: PROVIDER_RATE_LIMITED，数据源限流/],
     [503, 'ARCHIVE_RULES_UNAVAILABLE', /ARCHIVE_RULES_UNAVAILABLE/],
     [400, 'OTHER_SERVER_TEXT', /^HTTP 400$/],
   ] as const) {
     replies.push(Response.json({ schema_version: 2, detail: message, error: { code, message } }, { status }))
     await assert.rejects(importProviderDocument(...args), (err: Error) => expected.test(err.message) && !err.message.includes(message))
   }
-  assert.equal(requests.length, 4)
+  assert.equal(requests.length, 6)
 })
 
 test('reused LCSC imports allow normalized product numbers without optional pages or warnings', async t => {

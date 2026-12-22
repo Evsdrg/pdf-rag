@@ -122,6 +122,13 @@ class OpenAPIContractTest(unittest.TestCase):
                 schema = route['responses'][status]['content']['application/json']['schema']
                 self.assertEqual(schema['$ref'], '#/components/schemas/' + schema_name)
 
+    def test_online_routes_declare_retryable_upstream_errors(self):
+        for path in (PRODUCT_SEARCH, PRODUCT, DOCUMENTS, "/api/v2/resolve-part"):
+            with self.subTest(path=path):
+                schema = self.spec["paths"][path]["get"]["responses"]["503"]["content"]["application/json"]["schema"]
+                self.assertEqual(schema["$ref"], "#/components/schemas/ErrorResponse")
+        self.assertNotIn("503", self.spec["paths"]["/api/v2/search"]["get"]["responses"])
+
     def test_archive_options_allow_only_public_fields(self):
         with patch.multiple(config, ADMIN_TOKEN='', MANUAL_ACCESS='', MANUAL_TOKEN='', MANUAL_TOKEN_HEADER=''):
             self.assertEqual(self.get(PROVIDERS).manual_access.mode, 'trusted')

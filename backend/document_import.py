@@ -208,6 +208,9 @@ def _attachment_errors():
         status = getattr(exc.__cause__, "status_code", None)
         if exc.code == 'PROVIDER_DISABLED':
             raise ImportFailure(404, '数据源未注册或未启用') from None
+        if exc.code == "PROVIDER_RATE_LIMITED":
+            # 文案与 retry_after 由 provider_service 统一生成，不含上游地址。
+            raise
         if (isinstance(exc, library.NotFound) or exc.code == "PROVIDER_PRODUCT_NOT_FOUND"
                 or status in (401, 403, 404, 410)):
             raise ImportFailure(404, "商品或附件已失效，请刷新商品附件列表") from None
@@ -215,8 +218,6 @@ def _attachment_errors():
             raise ImportFailure(501, "数据源不支持此附件操作") from None
         if exc.code == "PROVIDER_RESPONSE_INVALID" and "max_bytes" in str(exc):
             raise ImportFailure(413, "手册超过允许的大小上限") from None
-        if status == 203:
-            raise ImportFailure(503, "上游数据源触发限流，请等待冷却后再试") from None
         if exc.code == "PROVIDER_TRANSPORT_ERROR" or status in (429, 503, 504):
             raise ImportFailure(503, "数据源繁忙或暂不可用，请稍后重试") from None
         if exc.code in ("PROVIDER_HTTP_ERROR", "PROVIDER_RESPONSE_INVALID", "PROVIDER_BUSINESS_ERROR",

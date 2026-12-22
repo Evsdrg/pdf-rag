@@ -12,14 +12,19 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import config, library, provider_bindings
-from .providers import ProviderError, ProviderRegistry, create_default_registry
+from .providers import ProviderError, ProviderRateLimited, ProviderRegistry, create_default_registry
 
 log = logging.getLogger("pdfrag.providers")
 _LOCK = RLock()
 _REGISTRY: ProviderRegistry | None = None
 _ACTIVE: Counter[ProviderRegistry] = Counter()
 _REMOTE_ERRORS = {"PROVIDER_TRANSPORT_ERROR", "PROVIDER_HTTP_ERROR", "PROVIDER_BUSINESS_ERROR",
-                  "PROVIDER_RESPONSE_INVALID"}
+                  "PROVIDER_RESPONSE_INVALID", "PROVIDER_RATE_LIMITED"}
+
+
+class ProviderUnavailable(library.LibraryError):
+    """上游要求暂缓；调用方应等待后原样重试，而不是修改参数。"""
+    status = 503
 
 
 def _registry() -> ProviderRegistry:
@@ -84,6 +89,10 @@ def _invoke(provider_name: str, method: str, *args, require_enabled: bool = True
                 raise library.LibraryError("该来源不支持分页或排序选项",
                                            code="PROVIDER_CAPABILITY_UNAVAILABLE") from None
         return fn(*args, **kwargs)
+    except ProviderRateLimited as exc:
+        raise ProviderUnavailable(f"数据源触发限流，请约 {exc.retry_after} 秒后重试", code=exc.code,
+                                  details={"provider": provider_name,
+                                           "retry_after": exc.retry_after}) from exc
     except ProviderError as exc:
         details = {"provider": provider_name}
         candidates = getattr(exc, "candidates", None)

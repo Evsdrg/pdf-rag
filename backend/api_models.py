@@ -53,6 +53,8 @@ ERROR_RESPONSES = {
         500: "请求执行失败",
     }.items()
 }
+# 联网数据源限流时返回；details.retry_after 是建议等待的秒数。
+UPSTREAM_ERRORS = {503: {"model": ErrorResponse, "description": "数据源限流或暂不可用"}}
 
 # /render 使用 response_class=Response；错误仍由 router 的 ERROR_RESPONSES 描述。
 RENDER_RESPONSES = {

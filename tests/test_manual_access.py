@@ -270,23 +270,29 @@ class ManualAccessTest(unittest.TestCase):
             self.assertEqual(sent, [OPTIONS, URL.format('archive'), URL.format('import')])
 
     def test_preview_download_and_import_share_safe_upstream_errors(self):
-        from backend.providers import LCSCProvider, ProviderHTTPError, ProviderRegistry, ProviderTransportError
+        from backend.providers import (LCSCProvider, ProviderHTTPError, ProviderRateLimited, ProviderRegistry,
+                                       ProviderTransportError)
 
         source = self.enterContext(LCSCProvider(enabled=True, transport=httpx.MockTransport(self.fail)))
         self.enterContext(patch.object(provider_service, '_REGISTRY', ProviderRegistry([source])))
         self.enterContext(patch.object(ingest_lock, 'busy', return_value=''))
         self.enterContext(patch.object(document_import, '_previous', return_value=None))
         url = 'https://example.invalid/doc?sign=private'
-        for error, expected in [(ProviderTransportError('timeout'), 503), (ProviderHTTPError(429, url), 503),
-                                (ProviderHTTPError(203, url), 503),
-                                (ProviderHTTPError(404, url), 404), (ProviderHTTPError(500, url), 502)]:
-            with self.subTest(status=expected), patch.object(source, 'list_attachments', side_effect=error):
+        for error, expected, code in [
+                (ProviderTransportError('timeout'), 503, 'DOCUMENT_IMPORT_FAILED'),
+                (ProviderHTTPError(429, url), 503, 'DOCUMENT_IMPORT_FAILED'),
+                (ProviderRateLimited(19.2), 503, 'PROVIDER_RATE_LIMITED'),
+                (ProviderHTTPError(404, url), 404, 'DOCUMENT_IMPORT_FAILED'),
+                (ProviderHTTPError(500, url), 502, 'DOCUMENT_IMPORT_FAILED')]:
+            with self.subTest(status=expected, code=code), patch.object(source, 'list_attachments', side_effect=error):
                 for method, action in [('GET', 'archive'), ('POST', 'download'), ('POST', 'import')]:
                     result = self.client.request(method, URL.format(action))
                     self.assertEqual(result.status_code, expected)
                     self.assertEqual(result.json()['detail'], result.json()['error']['message'])
                     self.assertNotIn('sign=private', result.text)
-                    self.assertEqual(result.json()['error']['code'], 'DOCUMENT_IMPORT_FAILED')
+                    self.assertEqual(result.json()['error']['code'], code)
+                if code == 'PROVIDER_RATE_LIMITED':
+                    self.assertEqual(result.json()['error']['details'], {'provider': 'lcsc', 'retry_after': 20})
                 self.assertEqual(mcp_call(self.client, 'provider_preview', DOC)['error'], result.json()['error'])
         self.spawn.assert_not_called()
 

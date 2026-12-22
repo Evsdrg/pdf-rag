@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -54,6 +55,16 @@ class ProviderHTTPError(ProviderError):
         self.status_code = status_code
         self.url = url
         super().__init__(f"Provider returned HTTP {status_code} for {url}")
+
+
+class ProviderRateLimited(ProviderError):
+    """The upstream asked callers to back off; retry after ``retry_after`` whole seconds."""
+
+    code = "PROVIDER_RATE_LIMITED"
+
+    def __init__(self, retry_after: float):
+        self.retry_after = max(1, math.ceil(retry_after))
+        super().__init__(f"Provider asked to retry after {self.retry_after} s")
 
 
 class ProviderResponseError(ProviderError):

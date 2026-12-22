@@ -63,7 +63,7 @@ export PDF_RAG_TIMEOUT_MS=60000
 
 **仅在用户明确要求入库时导入。** 使用默认归档时不要求先查选项或预览；位置或附件有歧义时先核对。适配器校验 `schema_version: 2`、字段类型、分页边界和导入的来源、商品号、附件 ID，立创商品号允许 `c123` 与 `C123` 的规范化差异。复用原件的导入结果可以省略 `pages` 和 `warnings`。`ingest_started` 表示索引已启动，`pending_indexing` 表示已关联但需要重试，二者互斥。内容已经在库但关联信息待更新时，`indexed` 和 `pending_indexing` 可同时为真。
 
-归档 HTTP 失败只报告状态和已知错误码（如 `INGEST_BUSY`、`ARCHIVE_RULES_UNAVAILABLE`），不转述远端错误正文或底层异常。导入超时或结果不明时，先用 `provider_documents(local_only=true)` 核对绑定。`PENDING_UNAVAILABLE` 表示无法确认待索引状态，不能据此重复导入。
+归档 HTTP 失败只报告状态和已知错误码（如 `INGEST_BUSY`、`ARCHIVE_RULES_UNAVAILABLE`、`PROVIDER_RATE_LIMITED`），不转述远端错误正文或底层异常。导入超时或结果不明时，先用 `provider_documents(local_only=true)` 核对绑定。`PENDING_UNAVAILABLE` 表示无法确认待索引状态，不能据此重复导入。
 
 ## 续读与引用
 

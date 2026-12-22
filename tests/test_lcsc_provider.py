@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +20,7 @@ from backend.providers import (
     ProviderBusinessError,
     ProviderDisabledError,
     ProviderHTTPError,
+    ProviderRateLimited,
     ProviderRedirectError,
     ProviderRequestError,
     ProviderResponseError,
@@ -673,12 +675,20 @@ class LCSCProviderTest(unittest.TestCase):
         provider.close()
 
     def test_client_ignores_socks_proxy_env(self):
-        with patch.dict(os.environ, {"ALL_PROXY": "socks5://127.0.0.1:1080"}):
-            with LCSCClient(
-                transport=httpx.MockTransport(lambda request: httpx.Response(200, content=b"ok")),
-                retries=0,
-            ) as client:
+        # An injected transport never reads proxy variables, so build the real client:
+        # with trust_env a SOCKS proxy without socksio fails before any request is sent.
+        sent = []
+
+        def send(_transport, request):
+            sent.append(request.url.host)
+            return httpx.Response(200, content=b"ok")
+
+        with patch.dict(os.environ, {"ALL_PROXY": "socks5://127.0.0.1:1080"}), \
+                patch.dict(sys.modules, {"socksio": None}), \
+                patch.object(httpx.HTTPTransport, "handle_request", send):
+            with LCSCClient(retries=0) as client:
                 self.assertEqual(client.get_bytes("https://atta.szlcsc.com/file.pdf", 20), b"ok")
+        self.assertEqual(sent, ["atta.szlcsc.com"])
 
     def test_search_accepts_null_product_list_as_empty(self):
         with self.provider(
@@ -736,20 +746,111 @@ class LCSCProviderTest(unittest.TestCase):
             clock=lambda: now[0],
             cooldown_seconds=20.0,
         ) as client:
-            with self.assertRaises(ProviderHTTPError) as first:
+            with self.assertRaises(ProviderRateLimited) as first:
                 client.get_json("https://so.szlcsc.com/phone/p/product/search")
-            self.assertEqual(first.exception.status_code, 203)
+            self.assertEqual(first.exception.retry_after, 20)
             self.assertEqual(sent, 1)
 
-            with self.assertRaises(ProviderHTTPError) as second:
+            # Inside the cooldown no request is sent and the remaining wait is reported.
+            now[0] = 25.5
+            with self.assertRaises(ProviderRateLimited) as second:
                 client.get_json("https://so.szlcsc.com/phone/p/product/search")
-            self.assertEqual(second.exception.status_code, 203)
+            self.assertEqual(second.exception.retry_after, 5)
             self.assertEqual(sent, 1)
 
             now[0] = 31.0
-            with self.assertRaises(ProviderHTTPError):
+            with self.assertRaises(ProviderRateLimited):
                 client.get_json("https://so.szlcsc.com/phone/p/product/search")
             self.assertEqual(sent, 2)
+
+    def test_client_maps_exhausted_429_to_rate_limit_with_retry_after(self):
+        for headers, expected in [({"Retry-After": "7"}, 7), ({"Retry-After": "soon"}, 20),
+                                  ([(b"Retry-After", b"\xb2")], 20), ({}, 20)]:
+            with self.subTest(headers=headers), LCSCClient(
+                transport=httpx.MockTransport(lambda request, h=headers: httpx.Response(429, headers=h)),
+                retries=1, sleep=lambda _: None,
+            ) as client:
+                for read in (lambda: client.get_json("https://so.szlcsc.com/phone/p/product/search"),
+                             lambda: client.get_bytes("https://atta.szlcsc.com/file.pdf", 20)):
+                    with self.assertRaises(ProviderRateLimited) as raised:
+                        read()
+                    self.assertEqual(raised.exception.retry_after, expected)
+
+    def test_attachment_list_caches_only_stable_degraded_results(self):
+        state = {"item": 503, "annex": 200}
+        calls = Counter()
+
+        def handler(request):
+            path = request.url.path
+            calls[path] += 1
+            if path.endswith("/product/search"):
+                return httpx.Response(200, json=_success({"productList": [_search_product()]}))
+            if path == "/101.html":
+                if state["item"] != 200:
+                    return httpx.Response(state["item"], text="unavailable")
+                return httpx.Response(200, content=b'<script>{"pdfDESProductId":"ABCDEF12"}</script>')
+            if path == "/product/showProductPDFAndPCB":
+                if state["annex"] != 200:
+                    return httpx.Response(state["annex"])
+                return httpx.Response(200, json=_success(_annex_result()))
+            return httpx.Response(200, json=_success(_detail()))
+
+        def kinds(provider):
+            return [item.kind for item in provider.list_attachments("C123456")]
+
+        with self.provider(handler) as provider:
+            # A transient item-page failure still yields the direct datasheet, but is not cached.
+            self.assertEqual(kinds(provider), ["spec"])
+            state["item"] = 200
+            self.assertEqual(kinds(provider), ["spec", "cert"])
+            self.assertEqual(calls["/101.html"], 2)
+
+        calls.clear()
+        state.update(item=200, annex=500)
+        with self.provider(handler) as provider:
+            self.assertEqual(kinds(provider), ["spec"])
+            state["annex"] = 200
+            self.assertEqual(kinds(provider), ["spec", "cert"])
+            self.assertEqual(calls["/product/showProductPDFAndPCB"], 2)
+
+        # A product page that is gone, or carries no annex marker, is a stable answer.
+        for item, body in [(404, b""), (200, b"<html>no annex marker</html>")]:
+            calls.clear()
+
+            def answer(request, item=item, body=body):
+                if request.url.path == "/101.html":
+                    calls["/101.html"] += 1
+                    return httpx.Response(item, content=body)
+                return handler(request)
+
+            with self.subTest(item=item), self.provider(answer) as provider:
+                self.assertEqual(kinds(provider), ["spec"])
+                self.assertEqual(kinds(provider), ["spec"])
+                self.assertEqual(calls["/101.html"], 1)
+
+    def test_rate_limited_attachment_page_is_reported_instead_of_a_partial_list(self):
+        now = [0.0]
+        item = [203]
+
+        def handler(request):
+            path = request.url.path
+            if path.endswith("/product/search"):
+                return httpx.Response(200, json=_success({"productList": [_search_product()]}))
+            if path == "/101.html":
+                if item[0] == 203:
+                    return httpx.Response(203, text="challenge")
+                return httpx.Response(200, content=b'<script>{"pdfDESProductId":"ABCDEF12"}</script>')
+            if path == "/product/showProductPDFAndPCB":
+                return httpx.Response(200, json=_success(_annex_result()))
+            return httpx.Response(200, json=_success(_detail()))
+
+        client = LCSCClient(transport=httpx.MockTransport(handler), retries=0, clock=lambda: now[0])
+        with LCSCProvider(enabled=True, client=client) as provider:
+            with self.assertRaises(ProviderRateLimited) as limited:
+                provider.list_attachments("C123456")
+            self.assertEqual(limited.exception.retry_after, 20)
+            now[0], item[0] = 21.0, 200
+            self.assertEqual([a.kind for a in provider.list_attachments("C123456")], ["spec", "cert"])
 
 
 if __name__ == "__main__":

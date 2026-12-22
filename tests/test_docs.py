@@ -40,7 +40,8 @@ class DocumentationContractTest(unittest.TestCase):
         for name in ("pdf_rag_read_section", "pdf_rag_render_page", "pdf_rag_archive_options",
                      "pdf_rag_provider_preview", "pdf_rag_provider_import"):
             self.assertIn(name, http + protocol)
-        for code in ("INGEST_BUSY", "ARCHIVE_RULES_UNAVAILABLE", "PENDING_UNAVAILABLE", "SEARCH_INVALIDATED"):
+        for code in ("INGEST_BUSY", "ARCHIVE_RULES_UNAVAILABLE", "PENDING_UNAVAILABLE", "SEARCH_INVALIDATED",
+                     "PROVIDER_RATE_LIMITED"):
             self.assertIn(code, http)
             self.assertIn(code, protocol)
         self.assertIn("MANUAL_BACKEND_ERROR", protocol)

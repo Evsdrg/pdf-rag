@@ -6,7 +6,8 @@ from fastapi import APIRouter, Query, Request
 from . import agent_api, api_models as models, manual_access, manual_service
 from .agent_routes import _call
 
-router = APIRouter(prefix="/api/providers", tags=["product providers"], responses=models.ERROR_RESPONSES)
+router = APIRouter(prefix="/api/providers", tags=["product providers"],
+                   responses={**models.ERROR_RESPONSES, **models.UPSTREAM_ERRORS})
 Sort = Annotated[int, Query(description="0 综合；1/2 价格升/降；6 销量；8/9 库存降/升")]
 Page = Annotated[int, Query(ge=1, le=150)]
 Options = Annotated[list[str] | None, Query(max_length=30)]

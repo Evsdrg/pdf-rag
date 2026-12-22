@@ -1,4 +1,6 @@
 """Offline tests for REST exposure of explicitly registered product providers."""
+import asyncio
+import json
 import secrets
 import tempfile
 import unittest
@@ -12,10 +14,12 @@ from unittest.mock import Mock, patch
 import httpx
 import pymupdf
 from fastapi.testclient import TestClient
+from fastmcp import Client
 
+import server
 from backend import config, ingest_lock, library, main, provider_bindings, provider_service
 from backend.providers import LCSCProvider
-from backend.providers.base import Provider, ProviderRequestError, ProviderTransportError
+from backend.providers.base import Provider, ProviderRateLimited, ProviderRequestError, ProviderTransportError
 from backend.providers.models import (
     PriceTier,
     ProductAttachment,
@@ -311,6 +315,34 @@ class ProviderAPITest(unittest.TestCase):
         self.assertEqual(result.json()["detail"]["provider_product_id"], "P-1")
         self.assertIsNone(result.json()["price_stock"])
         self.assertEqual(result.json()["warnings"][0]["code"], "PROVIDER_TRANSPORT_ERROR")
+
+    def test_rate_limits_are_retryable_503_on_every_online_route(self):
+        fixture = self.registry.get("fixture")
+        limited = ProviderRateLimited(6.5)
+        expected = {"code": "PROVIDER_RATE_LIMITED", "message": "数据源触发限流，请约 7 秒后重试",
+                    "details": {"provider": "fixture", "retry_after": 7}}
+        for method, path in [("search", "/api/providers/fixture/search?query=LM358"),
+                             ("get_product_detail", "/api/providers/fixture/products/P-1"),
+                             ("search", "/api/v2/resolve-part?query=LM358&provider=fixture")]:
+            with self.subTest(path=path), patch.object(fixture, method, side_effect=limited):
+                result = self.client.get(path)
+                self.assertEqual(result.status_code, 503)
+                self.assertEqual(result.json()["error"], expected)
+        # Optional upstream data still degrades to a warning instead of failing the page.
+        with patch.object(fixture, "get_price_stock", side_effect=limited):
+            result = self.client.get("/api/providers/fixture/products/P-1")
+        self.assertEqual((result.status_code, result.json()["warnings"][0]["code"]), (200, "PROVIDER_RATE_LIMITED"))
+        with patch.object(fixture, "list_attachments", side_effect=limited):
+            result = self.client.get("/api/providers/fixture/products/P-1/documents")
+        self.assertEqual((result.status_code, result.json()["warnings"][0]["code"]), (200, "PROVIDER_RATE_LIMITED"))
+        async def mcp_search():
+            async with Client(server.mcp) as client:
+                result = await client.call_tool("pdf_rag_provider_search", {"provider": "fixture", "query": "LM358"},
+                                                raise_on_error=False)
+                return result.is_error, json.loads(result.content[0].text)
+
+        with patch.object(fixture, "search", side_effect=limited):
+            self.assertEqual(asyncio.run(mcp_search()), (True, {"schema_version": 2, "error": expected}))
 
     def test_broken_bindings_keep_remote_listing_and_warn(self):
         with patch.object(provider_bindings, "list_bindings", side_effect=ValueError("bad json")):

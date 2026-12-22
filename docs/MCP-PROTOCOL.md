@@ -197,6 +197,7 @@ MCP 提供 **21 个工具，20 个只读，只有 `pdf_rag_provider_import` 写�
 | 403 `MANUAL_FORBIDDEN` | 由客户端检查手册请求头、重复凭据或浏览器来源，不把凭据交给模型 |
 | 503 `MANUAL_ACCESS_UNAVAILABLE` | 部署端修正手册模式、密钥或头名后重启；普通查询不受影响 |
 | 409 `INGEST_BUSY` | 本次导入尚未取件，等待当前索引任务结束再试 |
+| 503 `PROVIDER_RATE_LIMITED` | 数据源限流，等待 `details.retry_after` 秒后按原参数重试，不要改写查询或换用其他附件 |
 | 503 `ARCHIVE_RULES_UNAVAILABLE` | 归档规则不可读，请管理员核对配置；不改用其他归档位置 |
 | 502 `MANUAL_BACKEND_ERROR` | 独立 MCP 委托失败、响应不完整或来源、商品号、附件 ID 不匹配。不会回退到本地写入；先查绑定，切勿自动重复导入 |
 | 500 `INTERNAL_ERROR` | 响应仅含安全摘要，细节看服务日志 |

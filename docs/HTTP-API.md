@@ -68,7 +68,8 @@ GET /api/v2/grep?pattern=AT%2BMODE&match_mode=literal&files=A.md&files=B.pdf
 - 确切商品号的在线附件请求遇到传输或响应故障，仍可返回本地绑定并告警；绑定文件不可读则保留在线附件并报 `BINDINGS_UNAVAILABLE`。商品歧义或不存在仍报错，不伪装成空附件。
 - 附件由路径中的 `product_id` 和该商品列出的 `document_id` 指定，不接受客户端 URL 或目标路径。`archive`、`download` 与 `import` 均拒绝查询参数和请求体（包括 `{}`），否则返回 400。
 - 立创 `archive` 预览和 `import` 导入使用相同的可选请求头：`X-Archive-Location` 传位置 ID（省略用 `default_location`），`X-Archive-Category` 传预设分类 ID（省略自动分类）。用 `GET /api/providers/archive-options` 读取 ID，不传根名、目录或立创 `catalog_id`。「仅下载」不使用归档选项。
-- `archive-options` 每页的位置列表、默认位置和分类总数应一致，分类 ID 不重复；翻页期间规则变化需从头读取。归档规则不可读返回 503 `ARCHIVE_RULES_UNAVAILABLE`。预览、下载、导入共用附件错误码 `DOCUMENT_IMPORT_FAILED`，例如附件失效为 404，数据源超时或限流为 503。
+- `archive-options` 每页的位置列表、默认位置和分类总数应一致，分类 ID 不重复；翻页期间规则变化需从头读取。归档规则不可读返回 503 `ARCHIVE_RULES_UNAVAILABLE`。预览、下载、导入共用附件错误码 `DOCUMENT_IMPORT_FAILED`，例如附件失效为 404，数据源超时为 503。
+- 联网数据源路由和指定 `provider` 的 `resolve-part` 遇到限流时返回 503 `PROVIDER_RATE_LIMITED`，预览、下载、导入也一样；`details.retry_after` 是建议等待的秒数，到时按原参数重试，不要改写条件。商品详情的价格库存和附件列表遇到限流时仍返回 200，并在 `warnings` 中说明。
 - `archive` 返回库内 PDF 相对路径 `file`、`reused` 与 `warnings`。`import` 返回 `ok=true`、来源 `provider`、商品号 `product_id`、附件 `document_id`、`file`、`sha256`、正整数 `bytes` 和索引状态；复用原件时可省略 `pages` 和 `warnings`。入口已忙返回 409 `INGEST_BUSY`，尚未取件。
 - 本地绑定查询中的 `BINDINGS_UNAVAILABLE` 或 `PENDING_UNAVAILABLE` 表示绑定或待索引状态暂不可读。保留已有信息，刷新确认后再操作，不能把本次结果当作无绑定或待索引。
 - 预览已关联附件可直接返回 `reused=true`；新附件可能查询商城附件、商品和分类元数据。预览不预留路径；确认导入时重传相同选择，最终以响应 `file` 为准。

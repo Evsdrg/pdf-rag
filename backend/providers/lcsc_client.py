@@ -12,6 +12,7 @@ import httpx
 
 from .base import (
     ProviderHTTPError,
+    ProviderRateLimited,
     ProviderRedirectError,
     ProviderRequestError,
     ProviderResponseError,
@@ -105,8 +106,7 @@ class LCSCClient:
     ) -> dict[str, Any]:
         validated_url = self.validate_url(url)
         response = self._get_with_retries(validated_url, params=params)
-        if response.status_code != 200:
-            raise ProviderHTTPError(response.status_code, str(response.url))
+        self._check_status(response)
         try:
             payload = response.json()
         except (ValueError, UnicodeDecodeError) as exc:
@@ -139,7 +139,7 @@ class LCSCClient:
                 if response.status_code in _RETRYABLE_STATUS and attempt < self.retries:
                     retry = True
                 else:
-                    raise ProviderHTTPError(response.status_code, str(response.url))
+                    self._check_status(response)
             except httpx.TransportError as exc:
                 if attempt >= self.retries:
                     raise ProviderTransportError("Provider download failed after retries") from exc
@@ -150,6 +150,16 @@ class LCSCClient:
             if retry:
                 self._backoff(attempt)
         raise ProviderTransportError("Provider download exhausted retries")
+
+    def _check_status(self, response: httpx.Response) -> None:
+        if response.status_code == 200:
+            return
+        if response.status_code == 429:
+            # Retries are already spent; only a delta-seconds Retry-After is trusted.
+            value = response.headers.get("retry-after", "").strip()
+            seconds = int(value) if value.isascii() and value.isdigit() else self._cooldown_seconds
+            raise ProviderRateLimited(seconds)
+        raise ProviderHTTPError(response.status_code, str(response.url))
 
     def _get_with_retries(
         self,
@@ -194,8 +204,9 @@ class LCSCClient:
         current_params = params
         for redirect_count in range(self.max_redirects + 1):
             with self._cooldown_lock:
-                if self._cooldown_until > self._clock():
-                    raise ProviderHTTPError(203, current_url)
+                remaining = self._cooldown_until - self._clock()
+            if remaining > 0:
+                raise ProviderRateLimited(remaining)
             request = self._http_client.build_request(
                 "GET", current_url, params=current_params, timeout=self.timeout
             )
@@ -205,14 +216,14 @@ class LCSCClient:
                 )
             current_params = None
             if response.status_code == 203:
-                url_str = str(response.url)
                 response.close()
                 if self._cooldown_seconds > 0:
                     with self._cooldown_lock:
                         self._cooldown_until = max(
                             self._cooldown_until, self._clock() + self._cooldown_seconds
                         )
-                raise ProviderHTTPError(203, url_str)
+                # LCSC answers a WAF challenge with 203 instead of 429.
+                raise ProviderRateLimited(self._cooldown_seconds)
             if response.status_code not in _REDIRECT_STATUSES:
                 return response
             location = response.headers.get("location")

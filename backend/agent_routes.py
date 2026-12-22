@@ -94,7 +94,7 @@ def render(file: str, page: int, clip: str = "", max_size: int = 1600, expected_
                              "Cache-Control": "no-store"})
 
 
-@router.get("/resolve-part", response_model=models.PartResolution)
+@router.get("/resolve-part", response_model=models.PartResolution, responses=models.UPSTREAM_ERRORS)
 def resolve_part(query: str, provider: str = "", limit: int = 20):
     """按型号或商品编号查本地手册；仅当指定 provider 时附加在线候选。"""
     return _call(agent_tasks.resolve_part, query=query, provider=provider, limit=limit)

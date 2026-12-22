@@ -796,6 +796,12 @@ const manualErrors = new Map([
   ['INVALID_CURSOR', '请重新加载归档选项'],
   ['STALE_CURSOR', '归档选项已变化，请重新加载'],
   ['RESPONSE_TOO_LARGE', '归档响应超过大小上限'],
+  ['PROVIDER_RATE_LIMITED', '数据源限流，请稍后重试'],
+])
+// 同一错误码在不同状态下的处理方式不同，例如附件失效与数据源暂不可用。
+const manualStatusHints = new Map([
+  ['DOCUMENT_IMPORT_FAILED:422', '请检查 PDF 和归档位置；原厂附件可打开原厂链接核对'],
+  ['DOCUMENT_IMPORT_FAILED:503', '数据源繁忙，请稍后重试'],
 ])
 
 /** 错误页和传输异常也可能回显请求头；手册操作只返回状态与安全错误码。 */
@@ -814,9 +820,7 @@ async function manualRequest(path: string, init: RequestInit, token: string): Pr
       if (typeof candidate === 'string' && manualErrors.has(candidate)
           && (!token || !candidate.includes(token))) code = candidate
     } catch { /* 不展示错误响应正文 */ }
-    const hint = code === 'DOCUMENT_IMPORT_FAILED' && response.status === 422
-      ? '请检查 PDF 和归档位置；原厂附件可打开原厂链接核对'
-      : code && manualErrors.get(code)
+    const hint = code && (manualStatusHints.get(`${code}:${response.status}`) ?? manualErrors.get(code))
     throw new ApiError(`HTTP ${response.status}${code ? `: ${code}，${hint}` : ''}`, response.status, code)
   }
   return response

@@ -490,6 +490,8 @@ test('manual errors keep only status and safe codes; do not leak headers, raw bo
     [() => Response.json({ error: { code: 'INGEST_BUSY', message: untrusted } }, { status: 409 }), 'PDF-RAG HTTP 409: INGEST_BUSY'],
     [() => Response.json({ error: { code: 'ARCHIVE_RULES_UNAVAILABLE' } }, { status: 503 }), 'PDF-RAG HTTP 503: ARCHIVE_RULES_UNAVAILABLE'],
     [() => Response.json({ error: { code: 'DOCUMENT_IMPORT_FAILED' } }, { status: 422 }), 'PDF-RAG HTTP 422: DOCUMENT_IMPORT_FAILED'],
+    [() => Response.json({ error: { code: 'PROVIDER_RATE_LIMITED', details: { retry_after: 20 } } }, { status: 503 }),
+      'PDF-RAG HTTP 503: PROVIDER_RATE_LIMITED'],
     [() => Response.json({ detail: untrusted, error: { code: 'DOCUMENT_CHANGED', message: untrusted, details: { secret } } }, { status: 409 }), 'PDF-RAG HTTP 409'],
     [() => Response.json({ detail: untrusted }, { status: 403 }), 'PDF-RAG HTTP 403'],
     [() => Response.json({ error: { code: secret } }, { status: 400 }), 'PDF-RAG HTTP 400'],
