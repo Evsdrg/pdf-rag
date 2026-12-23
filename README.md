@@ -17,6 +17,8 @@ Web / pi     → /api/v2/*（查询、读页、目录与页图） /api/providers
 
 ## 多领域书籍库（独立试用）
 
+书籍库可单独试验 [轻量 Graph Sidecar](docs/GRAPH-SIDECAR.md)：确定性实体出现边、文档结构边和有界补召回，默认检索与既有索引不变。设计/评测门槛见 [图增强检索实验](docs/GRAPH-EXPERIMENT.md)。
+
 现有器件手册的默认工作方式不变。新增不依赖模型的文档解析与引用契约、独立 FTS-only 索引模式，以及按来源和分类管理的书籍 Collection。EPUB、HTML、TXT 与 PDF/Markdown 可通过独立书籍入口做离线索引、查询和版本核验；不需要将 EPUB 伪装成 PDF。详见 [阶段一实施与迁移边界](docs/IMPLEMENTATION-PHASE1.md)、[Document/Locator](docs/DOCUMENT-CONTRACT.md)、[FTS-only](docs/FTS-ONLY.md) 与 [书籍 Collection](docs/BOOKS-COLLECTION.md)。使用独立的索引目录，不要直接覆盖现有向量库。
 
 ## 核心特性

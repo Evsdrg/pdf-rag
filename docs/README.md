@@ -10,6 +10,8 @@
 | [Document/Locator](DOCUMENT-CONTRACT.md) | 静态解析、格式范围、分块与证据定位 |
 | [FTS-only 索引模式](FTS-ONLY.md) | 零模型入库、读写与安全选项 |
 | [书籍 Collection](BOOKS-COLLECTION.md) | 独立书籍库配置、CLI 和只读 MCP |
+| [轻量 Graph Sidecar](GRAPH-SIDECAR.md) | 可选 SQLite 图构建和候选补召回 |
+| [图增强检索实验](GRAPH-EXPERIMENT.md) | 设计边界、固定预算与评测门槛 |
 
 ## 使用与接入
 
