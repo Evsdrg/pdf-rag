@@ -45,7 +45,11 @@ class ParserTests(unittest.TestCase):
                "If ambient changes, voltage is 5 V.", "Voltage: 5 V when unloaded.",
                "At a voltage of 5 V, resistance is measured.",
                "Voltage: 5 V (nominal).", "Voltage: from 5 V.",
-               "Voltage: 5 v.","Voltage: 5 V RMS.")
+               "Voltage: 5 v.","Voltage: 5 V RMS.",
+               "Supply voltage: 12 V max.", "Voltage: 12 V min.",
+               "Voltage: 12 V typ.", "Voltage: 12 V nom.", "Voltage: 12 V approx.",
+               "Max. voltage: 12 V", "Typ. voltage: 12 V", "Nom. voltage: 12 V", "Min. voltage: 12 V",
+               "Voltage: 12 V maximum", "Voltage: 12 V rated")
         for text in texts:
             with self.subTest(text=text):
                 self.assertEqual(q.extract_mentions(text,"voltage"),([],False))

@@ -95,6 +95,23 @@ socket.socket.connect_ex=guarded_connect_ex
         doc.save(path)
         doc.close()
 
+    def mixed_pdf(self, name, *, text_pages, image_pages):
+        """正文页有足够原生文字，image_pages 张只有一张图片（封面/插图）。"""
+        path = self.pdf / name
+        if path.exists():
+            path.unlink()
+        doc = fitz.open()
+        for _ in range(text_pages):
+            page = doc.new_page()
+            page.insert_textbox(fitz.Rect(30, 30, 550, 800), "Native chapter text fixture. " * 40, fontsize=10)
+        for _ in range(image_pages):
+            page = doc.new_page()
+            pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 20, 20), False)
+            pix.clear_with(0)
+            page.insert_image(fitz.Rect(10, 10, 400, 400), pixmap=pix)
+        doc.save(path)
+        doc.close()
+
     def scanned_pdf(self, name):
         path=self.pdf/name
         if path.exists(): path.unlink()
@@ -232,6 +249,48 @@ assert "FTS_ONLY_OCR_REQUIRED" in [w["code"] for w in page["warnings"]],page
             self.assertFalse(r["ok"])
             self.assertIn("FTS-only",r["error"])
         self.assertFalse((self.root/"bad.tar.zst").exists())
+
+    def test_minority_ocr_pages_are_indexed_with_warning_and_majority_are_rejected(self):
+        self.mixed_pdf("illustrated.pdf", text_pages=4, image_pages=1)
+        self.mixed_pdf("mostly_scanned.pdf", text_pages=1, image_pages=2)
+        self.cli("--fts-only", "--only", "illustrated.pdf")
+        rows = self.rows()
+        self.assertEqual({r["file"] for r in rows}, {"illustrated.pdf"})
+        self.assertTrue(any(r["page"] == 0 for r in rows))
+        self.evaluate("""
+from backend import agent_api
+page = agent_api.read_page("illustrated.pdf", 5)
+assert "FTS_ONLY_OCR_REQUIRED" in [w["code"] for w in page["warnings"]], page
+""")
+        self.cli("--only", "mostly_scanned.pdf", ok=False)
+        self.assertEqual({r["file"] for r in self.rows()}, {"illustrated.pdf"})
+        pending = self.db_path / f".ingest-pending-{index_profile.LEXICAL_PENDING_SLUG}.json"
+        self.assertEqual(json.loads(pending.read_text()), ["mostly_scanned.pdf"])
+
+    def test_health_and_status_report_fts_only_without_vector_warnings(self):
+        self.md("book.md", "native only text")
+        self.cli("--fts-only", "--only", "book.md")
+        with patch.object(config, "DB_PATH", str(self.db_path)):
+            health = library.index_health(lancedb.connect(str(self.db_path)).open_table("chunks"))
+        self.assertEqual(health["index_profile"], "fts_only")
+        self.assertEqual(health["warnings"], [])
+        self.assertEqual(health["status"], "ok")
+        self.assertEqual(health["vector_partitions"], [])
+        self.evaluate("""
+from fastapi.testclient import TestClient
+from backend import main, config
+from backend import library
+client = TestClient(main.app)
+health = client.get("/api/health").json()
+assert health["index_profile"] == "fts_only", health
+stats = client.get("/api/stats").json()
+assert stats["index_profile"] == "fts_only", stats
+assert stats["vectors"]["partitions"] == [], stats["vectors"]
+status = client.get("/api/v2/status").json()
+assert status["index_profile"] == "fts_only", status
+assert status["health"]["index_profile"] == "fts_only", status["health"]
+assert "VECTOR_MISSING" not in [w["code"] for w in status["health"]["warnings"]], status["health"]
+""")
 
 
 if __name__ == "__main__":

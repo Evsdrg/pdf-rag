@@ -60,12 +60,15 @@ for concept, aliases in CONCEPTS.items():
 
 # Conservative local clause exclusions: don't assert a condition, negation,
 # approximate, nominal, typical or theoretical value is an actual constraint.
+# Include common abbreviated qualifiers (max./min./typ./nom./approx.) so a
+# "12 V max." table cell is not reported as an exact literal constraint.
 _BOUNDARY = re.compile(r"[;!?\r\n]|\.(?=\s|$)")
-_QUALIFIER = re.compile(r"\b(?:not|never|no|except|approximately|about|roughly|around|wrong|"
+_QUALIFIER = re.compile(r"\b(?:not|never|no|except|approximately|approx|about|roughly|around|wrong|"
                         r"if|when|unless|provided|assuming|suppose|hypothetical|"
-                        r"typical|nominal|rated|maximum|minimum|at\s+least|at\s+most|"
+                        r"typical|typ|nominal|nom|rated|maximum|max|minimum|min|at\s+least|at\s+most|"
                         r"may|might|could|would|should|under\s+conditions)\b",re.I)
 _PRE_CONDITION = re.compile(r"\b(?:at|under|with|for|during)\s+(?:(?:an?|the)\s+)?$",re.I)
+_ABBREV_END = re.compile(r"\b(?:max|min|typ|nom|approx)$",re.I)
 _TAIL = re.compile(r"\s*(?:[-–—±×*/+^·]|\(|\[|(?i:to\b|and\s+\d|or\s+\d|per\b|at\b|under\b|"
                    r"if\b|when\b|unless\b|during\b|for\b|rms\b|peak\b))")
 
@@ -126,7 +129,12 @@ def _clause(text,start,end):
     left = text[max(0,start-160):start]
     right = text[end:end+160]
     # Period boundaries do not split decimals such as 1.5 V.
-    before = _BOUNDARY.split(left)[-1]
+    parts = _BOUNDARY.split(left)
+    before = parts[-1]
+    if len(parts) > 1 and _ABBREV_END.search(parts[-2]):
+        # "Max. voltage: 12 V": the period after an abbreviation is not a
+        # sentence boundary; keep its qualifier in the same clause.
+        before = parts[-2] + "." + before
     after = _BOUNDARY.split(right,maxsplit=1)[0]
     return before,after
 

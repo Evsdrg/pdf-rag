@@ -18,8 +18,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from . import (agent_api, agent_routes, api_models, archive_layout, archive_rules, bundle, config, doc_utils, document_import,
-               ingest_lock, library, log_filters, manual_access, manual_service, provider_routes, provider_service,
-               retrieval, vecstore)
+               index_profile, ingest_lock, library, log_filters, manual_access, manual_service, provider_routes,
+               provider_service, retrieval, vecstore)
 from .file_guard import data_guard
 
 ROOT = Path(__file__).resolve().parent
@@ -122,8 +122,9 @@ def _load_state() -> dict:
 
 @app.get("/api/health")
 def get_health() -> dict:
-    """轻量存活探针:不扫描全表、不访问上游,专供容器健康检查。"""
-    return {"ok": True}
+    """轻量存活探针:不扫描全表、不访问上游,专供容器健康检查。
+    同时给出索引契约，客户端据此在 FTS-only 库上关闭模型选项。"""
+    return {"ok": True, "index_profile": index_profile.profile()}
 
 
 @app.get("/api/state")
@@ -136,7 +137,8 @@ def get_stats() -> dict:
     table = _table()
     if table is None:
         return {"indexed": False, "files": 0, "chunks": 0, "categories": [],
-                "last_index": None, "history": [], "skipped": []}
+                "last_index": None, "history": [], "skipped": [],
+                "index_profile": index_profile.profile()}
     records = library.scan_columns(table, ["file", "category"])
     files = sorted({r["file"] for r in records})
     cat_counts: dict[str, int] = {}
@@ -155,6 +157,7 @@ def get_stats() -> dict:
         "history": hist,
         "skipped": state.get("skipped", []),
         "vectors": _vector_status(table),
+        "index_profile": index_profile.profile(),
     }
 
 
@@ -167,6 +170,9 @@ def _vector_status(table) -> dict:
     """
     db = library.get_db()
     if db is None:
+        return {"partitions": [], "selected": [], "current": None}
+    if index_profile.is_fts_only():
+        # FTS-only 没有向量分区，也不报一个当前配置对应的分区名。
         return {"partitions": [], "selected": [], "current": None}
     metas = vecstore.list_partitions(db)
 

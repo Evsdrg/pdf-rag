@@ -17,6 +17,9 @@ test('small vector partitions intentionally use exact search; missing accelerati
   assert.equal(vectorSummary([small, { ...small, rows: 4096, index_state: 'missing' }]),
     '2 个分区 · 小库精确扫描 / 有待建索引')
   assert.equal(vectorSummary([{ ...small, rows: 0, index_state: 'empty' }]), '1 个分区 · 空分区')
+  // FTS-only 按契约没有向量分区，不是“不可用”。
+  assert.equal(vectorSummary([], 'fts_only'), '未启用（FTS-only）')
+  assert.equal(vectorSummary(null, 'full'), '不可用')
 })
 
 test('ingest results distinguish actual writes from finished extraction and embedding attempts', () => {

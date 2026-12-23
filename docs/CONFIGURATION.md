@@ -29,6 +29,7 @@
 | `EXTERNAL_MAX_BYTES` | 单份外部下载的最大字节数；默认 67108864（64 MiB） |
 | `LCSC_ENABLED` | 默认 `0`；设为 `1` 后启用按需立创查询，不在启动时探测商城 |
 | `DB_PATH` | LanceDB 专用目录；留空使用 `<项目>/index.lance`。不要把配置或手册放在其下；挂载点内要为切换与备份留空间 |
+| `INDEX_PROFILE` | 留空或 `full` 为完整向量模式；`fts_only` 只用独立空库或已标记的纯全文库并禁止模型请求。见 [FTS-only](FTS-ONLY.md) |
 | `EMBED_BASE_URL` | 嵌入与重排共用的兼容接口根地址（含 `/v1` 或 `/v2`，不含 `/embeddings`、`/rerank`） |
 | `XFYUN_API_KEY` | 仅 `backend.vector_profile xfyun --build` 读取的专用凭据，不借用当前模型密钥 |
 | `MODEL_MAX_CONCURRENCY` | 同一 `data/` 卷上的模型请求总在途上限。0（默认）不额外限制；启用时 1–256 |

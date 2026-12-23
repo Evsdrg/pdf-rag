@@ -6,7 +6,7 @@ import {
 import type { SelectOption } from 'naive-ui'
 import { useMessage } from 'naive-ui'
 import { useRoute, useRouter } from 'vue-router'
-import { docLabel, getCategories, parseExactFiles, searchDocs, searchMessages, searchOptions, pdfUrl } from '../api'
+import { docLabel, getCategories, getHealth, parseExactFiles, searchDocs, searchMessages, searchOptions, pdfUrl } from '../api'
 import type { SearchHit, SearchResponse } from '../api'
 import PageDrawer from '../components/PageDrawer.vue'
 import StructuredEvidence from '../components/StructuredEvidence.vue'
@@ -30,7 +30,9 @@ const localOnly = computed(() => {
   const flag = route.query.local_only
   return Array.isArray(flag) ? flag.includes('true') : flag === 'true'
 })
-const options = computed(() => searchOptions(mode.value, rerank.value, autoRerank.value, localOnly.value))
+/** FTS-only 库没有向量/重排/结构化通道；不探测就不发送这些选项。 */
+const ftsOnly = ref(false)
+const options = computed(() => searchOptions(mode.value, rerank.value, autoRerank.value, localOnly.value, ftsOnly.value))
 const structured = shallowRef(false)
 const topK = ref(8)
 const fileFilter = ref('')
@@ -57,6 +59,12 @@ onMounted(async () => {
     categories.value = cats.map((c) => ({ label: c, value: c }))
   } catch {
     message.warning('无法获取类别列表')
+  }
+  try {
+    const health = await getHealth()
+    if (health.index_profile === 'fts_only') ftsOnly.value = true
+  } catch {
+    // 旧服务或探针失败时保持默认选项；显式请求模型通道时由服务端给出 MODEL_DISABLED。
   }
 })
 
@@ -134,7 +142,7 @@ async function run(query?: string) {
   try {
     const response = await searchDocs(
       queryText, category.value || undefined, topK.value, options.value.mode, options.value.rerank,
-      fileFilter.value.trim() || undefined, 0, ctrl.signal, structured.value, exactFiles.value, manufacturer.value,
+      fileFilter.value.trim() || undefined, 0, ctrl.signal, structured.value && !ftsOnly.value, exactFiles.value, manufacturer.value,
     )
     if (ctrl.signal.aborted) return
     results.value = response.results
@@ -219,7 +227,7 @@ function fileBase(file: string) {
             { label: '20', value: 20 },
           ]" />
           <span class="opt-lbl">模式</span>
-          <n-select :value="options.mode" :disabled="localOnly" aria-label="检索模式" @update:value="mode = $event"
+          <n-select :value="options.mode" :disabled="localOnly || ftsOnly" aria-label="检索模式" @update:value="mode = $event"
             style="width: 168px" :options="[
               { label: '混合 (BM25+向量)', value: 'mixed' },
               { label: '自动选择', value: 'auto' },
@@ -231,12 +239,13 @@ function fileBase(file: string) {
             style="width: 120px" :options="[
               { label: '跟随策略', value: 'policy' }, { label: '开启', value: 'on' }, { label: '关闭', value: 'off' },
             ]" />
-          <n-switch v-else :value="options.rerank" :disabled="localOnly" aria-label="重排" @update:value="rerank = $event" />
+          <n-switch v-else :value="options.rerank" :disabled="localOnly || ftsOnly" aria-label="重排" @update:value="rerank = $event" />
           <span class="opt-lbl">结构化扩展（实验）</span>
-          <n-switch v-model:value="structured" aria-label="结构化扩展（实验）" />
+          <n-switch v-model:value="structured" :disabled="ftsOnly" aria-label="结构化扩展（实验）" />
         </n-space>
       </div>
       <n-tag v-if="localOnly" type="info" size="small">仅查本地：固定全文检索，关闭重排</n-tag>
+      <n-tag v-if="ftsOnly" type="info" size="small">FTS-only 索引：固定全文检索，关闭重排与结构化扩展</n-tag>
       <n-space v-if="exactFiles !== undefined" align="center" size="small" wrap>
         <span class="opt-lbl">精确限定手册:</span>
         <n-tag v-for="item in exactFiles" :key="item" size="small" closable

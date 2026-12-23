@@ -96,6 +96,7 @@ const histCols: DataTableColumns<HistoryEntry> = [
           <div class="card"><b>{{ stats.skipped.length }}</b><span>无文本跳过</span></div>
           <div class="card"><b>{{ stats.last_index || '-' }}</b><span>最后索引</span></div>
         </div>
+        <n-tag v-if="stats.index_profile === 'fts_only'" type="info" size="small">FTS-only 索引：仅全文召回，无向量分区</n-tag>
 
         <div class="grid">
           <n-card title="类别分布" class="col">

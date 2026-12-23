@@ -8,7 +8,7 @@ import re
 import stat
 from pathlib import Path
 
-from . import config, doc_utils
+from . import config, doc_utils, index_profile
 
 log = logging.getLogger("pdfrag.library")
 
@@ -535,7 +535,8 @@ def index_health(table) -> dict:
     from pathlib import Path
 
     db_path = Path(config.DB_PATH)
-    health: dict = {"status": "unknown", "warnings": []}
+    index_mode = index_profile.profile(db_path)
+    health: dict = {"status": "unknown", "warnings": [], "index_profile": index_mode}
 
     if table is None:
         health["status"] = "missing"
@@ -558,46 +559,50 @@ def index_health(table) -> dict:
         health["warnings"].append({"code": "FTS_INDEX_UNAVAILABLE",
                                    "message": f"全文索引状态不可读: {type(error).__name__}"})
 
-    try:
-        import lancedb
-        from . import vecstore
+    if index_mode == "fts_only":
+        # FTS-only 按契约没有向量分区，缺向量不是降级。
+        health["vector_partitions"] = []
+    else:
+        try:
+            import lancedb
+            from . import vecstore
 
-        db = lancedb.connect(str(db_path))
-        names = [n for n in db_table_names(db) if n.startswith("vec_") and n != vecstore.META_TABLE]
-        # 有物理分区不代表查询会选中它；只读契约表，不探测上游或扫描向量。
-        selected = {vecstore.partition_table_name(m["slug"]) for m in vecstore.select_partitions(db)}
-        parts = []
-        for name in names:
-            part = db.open_table(name)
-            indices = list(part.list_indices())
-            size = part.count_rows()
-            parts.append({"table": name, "rows": size, "selected": name in selected,
-                          "indices": [i.name for i in indices],
-                          "index_state": vecstore.index_state(size, any(map(vecstore.is_vector_index, indices)))})
-        health["vector_partitions"] = parts
-        if not parts:
-            health["warnings"].append(
-                {"code": "VECTOR_MISSING", "message": "没有向量分区,语义检索不可用"})
-        elif not selected.intersection(names):
-            health["warnings"].append({
-                "code": "VECTOR_NO_PARTITION",
-                "message": "存在向量分区，但当前配置未选中任何可用分区。请核对模型名、维度、输入类型、优先级和排除项。"})
-        elif selected.difference(names):
-            health["warnings"].append({"code": "VECTOR_PARTITION_UNAVAILABLE",
-                                       "message": "部分已选向量分区的物理表缺失，请核对分区元数据。"})
-        for part in parts:
-            if part["index_state"] == "missing":
+            db = lancedb.connect(str(db_path))
+            names = [n for n in db_table_names(db) if n.startswith("vec_") and n != vecstore.META_TABLE]
+            # 有物理分区不代表查询会选中它；只读契约表，不探测上游或扫描向量。
+            selected = {vecstore.partition_table_name(m["slug"]) for m in vecstore.select_partitions(db)}
+            parts = []
+            for name in names:
+                part = db.open_table(name)
+                indices = list(part.list_indices())
+                size = part.count_rows()
+                parts.append({"table": name, "rows": size, "selected": name in selected,
+                              "indices": [i.name for i in indices],
+                              "index_state": vecstore.index_state(size, any(map(vecstore.is_vector_index, indices)))})
+            health["vector_partitions"] = parts
+            if not parts:
                 health["warnings"].append(
-                    {"code": "VECTOR_INDEX_MISSING",
-                     "message": f"{part['table']} 未建向量索引,检索会退化为暴力扫描"})
-            if part["rows"] != rows:
-                health["warnings"].append(
-                    {"code": "VECTOR_ROW_MISMATCH",
-                     "message": f"{part['table']} 有 {part['rows']} 行,主表 {rows} 行"})
-    except Exception as error:
-        health["vector_partitions"] = None
-        health["warnings"].append({"code": "VECTOR_UNAVAILABLE",
-                                   "message": f"向量分区不可读: {type(error).__name__}"})
+                    {"code": "VECTOR_MISSING", "message": "没有向量分区,语义检索不可用"})
+            elif not selected.intersection(names):
+                health["warnings"].append({
+                    "code": "VECTOR_NO_PARTITION",
+                    "message": "存在向量分区，但当前配置未选中任何可用分区。请核对模型名、维度、输入类型、优先级和排除项。"})
+            elif selected.difference(names):
+                health["warnings"].append({"code": "VECTOR_PARTITION_UNAVAILABLE",
+                                           "message": "部分已选向量分区的物理表缺失，请核对分区元数据。"})
+            for part in parts:
+                if part["index_state"] == "missing":
+                    health["warnings"].append(
+                        {"code": "VECTOR_INDEX_MISSING",
+                         "message": f"{part['table']} 未建向量索引,检索会退化为暴力扫描"})
+                if part["rows"] != rows:
+                    health["warnings"].append(
+                        {"code": "VECTOR_ROW_MISMATCH",
+                         "message": f"{part['table']} 有 {part['rows']} 行,主表 {rows} 行"})
+        except Exception as error:
+            health["vector_partitions"] = None
+            health["warnings"].append({"code": "VECTOR_UNAVAILABLE",
+                                       "message": f"向量分区不可读: {type(error).__name__}"})
 
     # 2) 磁盘体积与碎片:长期增量会让历史版本堆积(实测曾达 9 倍开销)。
     try:

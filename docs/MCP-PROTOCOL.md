@@ -192,6 +192,7 @@ MCP 提供 **21 个工具，20 个只读，只有 `pdf_rag_provider_import` 写�
 | 400 `MANUFACTURER_UNAVAILABLE` | 本地归档规则或商品绑定不可读，请管理员核对配置；不要忽略厂家条件改查全库 |
 | 400 `INVALID_CURSOR` / `STALE_CURSOR` | 游标不属于本请求，或数据、提取配置已变。重读首批，章节标识失效则重新取目录 |
 | 400 `INDEX_NOT_FOUND` / 404 `FILE_NOT_FOUND` | 区分缺索引与缺原件，分别检查索引和来源目录 |
+| 400 `MODEL_DISABLED` | FTS-only 索引不支持向量、模型重排或器件实体桥；改用 `mode=fts, rerank=false, structured=false`，不要换库或改写查询 |
 | 409 `SOURCE_CHANGED` | 原件与指定摘要不符。确认版本、补回原件或重索引后再查，不要去掉摘要拼接两版内容 |
 | 409 `SEARCH_INVALIDATED` | 范围筛选与召回期间索引清单或配置发生变化；按原范围重新查询，不沿用旧候选 |
 | 403 `MANUAL_FORBIDDEN` | 由客户端检查手册请求头、重复凭据或浏览器来源，不把凭据交给模型 |

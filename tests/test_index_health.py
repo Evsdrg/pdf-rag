@@ -125,6 +125,19 @@ class IndexHealthTest(unittest.TestCase):
         health = library.index_health(self.table)
         codes = [w["code"] for w in health["warnings"]]
         self.assertIn("VECTOR_MISSING", codes)
+        self.assertEqual(health["index_profile"], "full")
+
+    def test_fts_only_profile_does_not_report_missing_vectors(self):
+        ingest.ensure_fts_index(self.table)
+        marker = self.db_path / ".index-profile.json"
+        marker.write_text(json.dumps({"schema_version": 1, "index_profile": "fts_only"}), encoding="utf-8")
+        health = library.index_health(self.table)
+        self.assertEqual(health["index_profile"], "fts_only")
+        self.assertEqual(health["vector_partitions"], [])
+        self.assertEqual(health["warnings"], [])
+        self.assertEqual(health["status"], "ok")
+        marker.write_text("{bad", encoding="utf-8")
+        self.assertEqual(library.index_health(self.table)["index_profile"], "unknown")
 
     def test_fragmentation_uses_real_data_size(self):
         """碎片比的分母必须包含向量列,否则正常索引会被误报。"""

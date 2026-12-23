@@ -21,9 +21,15 @@ def _configured() -> str:
 def _marked(path) -> bool:
     marker = Path(path) / MARKER
     try:
-        value = json.loads(marker.read_text(encoding="utf-8"))
+        raw = marker.read_text(encoding="utf-8")
     except FileNotFoundError:
         return False
+    except (OSError, UnicodeError) as exc:
+        raise ValueError("索引 profile 标记不可读或损坏；停止以防误用模型") from exc
+    try:
+        value = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError("索引 profile 标记不支持或损坏；停止以防误用模型") from exc
     if value != _PROFILE:
         raise ValueError("索引 profile 标记不支持或损坏；停止以防误用模型")
     return True
@@ -32,6 +38,14 @@ def _marked(path) -> bool:
 def is_fts_only(path=None) -> bool:
     """显式环境或路径标记都能强制离线；持久标记不可用配置取消。"""
     return _configured() == "fts_only" or _marked(config.DB_PATH if path is None else path)
+
+
+def profile(path=None) -> str:
+    """当前索引契约：`fts_only`、`full`，或标记损坏时 `unknown`；供状态接口与客户端识别。"""
+    try:
+        return "fts_only" if is_fts_only(path) else "full"
+    except ValueError:
+        return "unknown"
 
 
 def require_models(operation: str) -> None:

@@ -1077,7 +1077,9 @@ def _search(table, query: str, category: str | None = None, top_k: int = 5,
     lexical = index_profile.is_fts_only()
     if lexical:
         if mode == "vector" or rerank is True or structured:
-            raise library.LibraryError("FTS-only 不支持向量、模型重排或器件实体桥", code="MODEL_DISABLED")
+            raise library.LibraryError(
+                "FTS-only 不支持向量、模型重排或器件实体桥；请使用 mode=fts、rerank=false、structured=false",
+                code="MODEL_DISABLED")
         inferred = query_intent.resolve(query, "auto", False, scoped=bool(file or normalized_files))
         strategy = query_intent.Strategy("fts", False, inferred.intent, peak=True)
     else:

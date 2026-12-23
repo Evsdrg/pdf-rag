@@ -389,13 +389,15 @@ def status() -> dict:
     except Exception:
         log.exception("索引健康度采集失败")
         health = {"status": "unknown", "warnings": [
-            {"code": "HEALTH_UNAVAILABLE", "message": "索引健康度采集失败"}]}
+            {"code": "HEALTH_UNAVAILABLE", "message": "索引健康度采集失败"}],
+            "index_profile": None}
     payload = response(indexed=table is not None, files=len(files),
                        chunks=sum(f["chunks"] for f in files),
                        categories=len({f["category"] for f in files}),
                        last_ingest=last_ingest,
                        last_ingest_status="recorded" if last_ingest else "unknown",
                        source_status=source_status, warnings=warnings,
+                       index_profile=index_profile.profile(),
                        **inventory, health=health, ocr=ocr.status(),
                        checked_at=datetime.now().isoformat(timespec="seconds"))
     if json_size(payload) > MAX_RESPONSE_BYTES:

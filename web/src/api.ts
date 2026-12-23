@@ -23,6 +23,8 @@ export interface VectorStatus {
   current: string | null
 }
 
+export type IndexProfile = 'full' | 'fts_only' | 'unknown'
+
 export interface Stats {
   indexed: boolean
   files: number
@@ -32,6 +34,8 @@ export interface Stats {
   history: HistoryEntry[]
   skipped: string[]
   vectors?: VectorStatus
+  /** 索引契约：FTS-only 库上不能请求向量、模型重排或实体桥。 */
+  index_profile?: IndexProfile
 }
 
 export type IngestStatus = 'done' | 'partial' | 'failed'
@@ -63,6 +67,7 @@ export interface IndexHealthVectorPartition {
 export interface IndexHealth {
   status: 'ok' | 'degraded' | 'missing' | 'unknown' | string
   warnings: ApiWarning[]
+  index_profile?: IndexProfile | null
   rows?: number
   table_version?: number
   fts_index?: string[] | null
@@ -95,6 +100,7 @@ export interface LibraryStatus {
   missing_source_files: number | null
   source_status: string
   warnings: ApiWarning[]
+  index_profile?: IndexProfile
   health?: IndexHealth
   checked_at: string
 }
@@ -372,6 +378,7 @@ export const getState = () => get<IngestState>('/state')
 export const getStats = () => get<Stats>('/stats')
 export const getLibraryStatus = (signal?: AbortSignal) =>
   get<LibraryStatus>('/v2/status', signal)
+export const getHealth = () => get<{ ok: boolean; index_profile?: IndexProfile }>('/health')
 export const getCategories = async () =>
   (await get<{ categories: string[] }>('/v2/categories')).categories
 export async function getFiles(category?: string): Promise<FileEntry[]> {
@@ -444,9 +451,14 @@ export function searchMessages({ notice, warnings }: Pick<SearchResponse, 'notic
   return [...new Set(messages)]
 }
 
-/** 仅本地是整个检索入口的约束，也适用于历史记录和用户再次搜索。 */
-export function searchOptions(mode: string, rerank: boolean, autoRerank: 'policy' | 'on' | 'off', localOnly: boolean) {
-  if (localOnly) return { mode: 'fts', rerank: false }
+/**
+ * 仅本地是整个检索入口的约束，也适用于历史记录和用户再次搜索。
+ * FTS-only 库只支持纯全文：服务端会拒绝 vector / 重排 / 结构化，
+ * 这里直接降为 mode=fts、rerank=false，避免默认参数必然报错。
+ */
+export function searchOptions(mode: string, rerank: boolean, autoRerank: 'policy' | 'on' | 'off',
+  localOnly: boolean, ftsOnly = false) {
+  if (localOnly || ftsOnly) return { mode: 'fts', rerank: false }
   if (mode !== 'auto') return { mode, rerank }
   return { mode, rerank: autoRerank === 'policy' ? undefined : autoRerank === 'on' }
 }

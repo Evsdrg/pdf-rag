@@ -335,6 +335,7 @@ class HealthPartition(_Model):
 class IndexHealth(_Model):
     status: Literal["ok", "degraded", "missing", "unknown"]
     warnings: list[ApiWarning]
+    index_profile: Literal["full", "fts_only", "unknown"] | None = None
     rows: int | None = None
     table_version: int | None = None
     fts_index: list[str] | None = None
@@ -351,6 +352,7 @@ class OcrStatus(_Model):
 
 class StatusResponse(_Response):
     truncated: bool = False
+    index_profile: Literal["full", "fts_only", "unknown"] | None = None
     indexed: bool
     files: int
     chunks: int

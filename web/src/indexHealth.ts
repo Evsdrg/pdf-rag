@@ -28,7 +28,9 @@ export function ingestSummary(run: IngestState | HistoryEntry | NonNullable<Inde
   return { ...tag, running, files: `${done ?? '-'} / ${run.total_files ?? '-'}`, errors: errors ?? '-' }
 }
 
-export function vectorSummary(partitions: IndexHealth['vector_partitions']) {
+export function vectorSummary(partitions: IndexHealth['vector_partitions'], profile?: string | null) {
+  // FTS-only 按契约没有向量分区，不是“不可用”。
+  if (profile === 'fts_only') return '未启用（FTS-only）'
   if (!partitions?.length) return '不可用'
   // 旧服务不报告 selected；不要把未报告当成未选择。
   const active = partitions.filter(part => part.selected !== false)

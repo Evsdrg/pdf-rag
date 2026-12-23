@@ -676,8 +676,12 @@ def extract_chunks(path: str, rel: str, category_dir: str, ocr_dir: str, identit
         doc.close()
 
     if tracker.incomplete_native:
-        # 不把扫描/低文本的新版本当成完整索引覆盖旧原文，整文件待补。
-        chunks = []
+        # 单页封面/插图不等于整本扫描件：按全文件判别，只有需要 OCR 的页
+        # 占多数才拒绝整文件。少数页仍按原生文字入库并保留 FTS_ONLY_OCR_REQUIRED
+        # 告警；多数页需要 OCR 时整文件不发布替代结果，明确失败/partial、待补重试，
+        # 保留旧版索引，避免把扫描/低文本的新版本当成完整索引覆盖旧原文。
+        if len(tracker.incomplete_native) * 2 > n_pages:
+            chunks = []
     tracker.check_document(chunks, n_pages)
     meta["ocr"] = {"calls": tracker.ocr_calls, "failed": tracker.ocr_failed,
                    "decisions": tracker.decisions, "document": policy.summary()}

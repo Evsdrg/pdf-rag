@@ -130,6 +130,7 @@ test('only auto may delegate reranking; explicit overrides and actual strategy s
   assert.deepEqual(searchOptions('vector', false, 'on', false), { mode: 'vector', rerank: false })
   for (const mode of ['auto', 'mixed', 'vector', 'fts']) {
     assert.deepEqual(searchOptions(mode, true, 'on', true), { mode: 'fts', rerank: false })
+    assert.deepEqual(searchOptions(mode, true, 'on', false, true), { mode: 'fts', rerank: false })
   }
 })
 

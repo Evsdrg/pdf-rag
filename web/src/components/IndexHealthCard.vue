@@ -79,7 +79,7 @@ const coverageWarnings = computed<ApiWarning[]>(() => {
   return warnings
 })
 
-const vectorLabel = computed(() => vectorSummary(health.value?.vector_partitions))
+const vectorLabel = computed(() => vectorSummary(health.value?.vector_partitions, health.value?.index_profile))
 const snapshotLabel = computed(() => health.value?.entity_snapshot ? '已生成 · 可按版本复用' : '尚未生成')
 const fragmentLabel = computed(() => health.value?.fragmentation_ratio === undefined
   ? '-'
