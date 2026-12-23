@@ -167,7 +167,7 @@ def _check_graph_path(c, graph_path):
     try:
         if not p.parent.is_dir() or p.parent.resolve(strict=True) != p.parent or p.is_symlink():
             raise GraphError("graph parent missing, noncanonical, or path is a symlink")
-        if p.resolve() != p or p.is_relative_to(c.index_dir) or any(p.is_relative_to(r.path) for r in c.roots.values()):
+        if p.resolve() != p or p.is_relative_to(c.index_dir) or any(p.is_relative_to(r.path) for r in c.roots.values()) or any(p.is_relative_to(root) for root in c.protected_paths):
             raise GraphError("graph must be outside books index directory and source roots")
         if p.exists() and not p.is_file():
             raise GraphError("graph path is not an ordinary file")
@@ -545,7 +545,7 @@ def search(c, graph_path, query, *, graph=True, fill_only=False, top_k=None, max
         candidates = {}
         hydrate_cache = {}
         baseline_ids = {row["block_id"] for row in rows}
-        query_tokens = set(books.tokens(query, query=True))
+        query_tokens = set(books._profile_tokens(query,c.lexicon,query=True))
         visited = 0
         for seed in rows[:seeds]:
             start = _block_node(seed["block_id"])
@@ -582,7 +582,7 @@ def search(c, graph_path, query, *, graph=True, fill_only=False, top_k=None, max
                                 hit["version_id"] != nxt["version_id"]):
                             continue
                         if block_id not in baseline_ids:
-                            overlap = len(query_tokens.intersection(books.tokens(hit["text"])))
+                            overlap = len(query_tokens.intersection(books._profile_tokens(hit["text"],c.lexicon)))
                             path_priority = tuple(EDGE_TYPES.index(edge["type"]) for edge in trace)
                             order = (-overlap, len(trace), seed["rank"], path_priority, block_id)
                             old = candidates.get(block_id)
@@ -653,7 +653,7 @@ def main(argv=None):
     q.add_argument("--fill-only", action="store_true", help="only fill vacant top-k slots; never replace baseline hits")
     q.add_argument("--top-k", type=int)
     q.add_argument("--max-per-doc", type=int)
-    q.add_argument("--match", choices=("all","any"), default="all")
+    q.add_argument("--match", choices=("all","any","natural"), default="all")
     q.add_argument("--max-hops", type=int, default=2)
     q.add_argument("--fanout", type=int, default=DEFAULT_FANOUT)
     q.add_argument("--max-visits", type=int, default=DEFAULT_VISITS)

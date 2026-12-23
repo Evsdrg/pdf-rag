@@ -10,6 +10,10 @@
 | [Document/Locator](DOCUMENT-CONTRACT.md) | 静态解析、格式范围、分块与证据定位 |
 | [FTS-only 索引模式](FTS-ONLY.md) | 零模型入库、读写与安全选项 |
 | [书籍 Collection](BOOKS-COLLECTION.md) | 独立书籍库配置、CLI 和只读 MCP |
+| [Books 检索增强](BOOKS-LEXICAL-ENHANCEMENTS.md) | 自然问句、可选词典、精确标识符与数量约束的选用、MCP及兼容边界 |
+| [Books 词法 profile](books-lexical-profiles.md) | natural 查询、词典契约与独立分库 |
+| [技术标识符侧车](books-exact.md) | 严格标识符与有界构建 |
+| [物理量侧车](books-quantity.md) | 显式量值证据与 unknown 回退 |
 | [轻量 Graph Sidecar](GRAPH-SIDECAR.md) | 可选 SQLite 图构建和候选补召回 |
 | [图增强检索实验](GRAPH-EXPERIMENT.md) | 设计边界、固定预算与评测门槛 |
 

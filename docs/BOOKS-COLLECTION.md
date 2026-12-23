@@ -64,7 +64,7 @@ uv run --frozen python -m backend.books --registry "$REG" --collection books \
 
 ## 3. 独立只读 MCP（stdio）
 
-现有 pdf-rag MCP 保持不变。Books 单独启动固定 registry/collection；它仅有 `books_list`、`books_search`、`books_read` 三个工具，禁止导入、任意文件读取、模型请求、任意 collection 切换。必须先通过 CLI 建索引，然后用现有 Python venv 或 uv 启动：
+现有 pdf-rag MCP 保持不变。Books 单独启动固定 registry/collection；默认仅有 `books_list`、`books_search`、`books_read` 三个工具；操作者明确配置侧车才注册对应的只读增强工具，禁止导入、任意文件读取、模型请求、任意 collection 切换。必须先通过 CLI 建索引，然后用现有 Python venv 或 uv 启动：
 
 ```bash
 uv run --frozen python -m backend.books_mcp --registry "$REG" --collection books
@@ -85,6 +85,8 @@ uv run --frozen python -m backend.books_mcp --registry "$REG" --collection books
 ```
 
 若客户端不支持 cwd，但支持 env，可把仓库根加入该进程 PYTHONPATH；不需要开放网络端口。该接口面向本机可信操作者，**不作为对公网提供的多租户服务**：OS 文件权限和 stdio 进程配置是访问边界。工具响应 32KB UTF-8 JSON 预算；search 提供至多 1000 字符预览，必要时减少完整结果项并注明 omitted_for_budget，不能替代 `books_read`。工具名称与既有 pdf-rag MCP 不冲突。
+
+显式 `match=natural` 等价于同一范围、同一候选预算的 `any` OR 检索；默认仍为 `all`。可选词典 profile、精确标识符与数值辅助索引、MCP 启用方式见 [Books 检索增强](BOOKS-LEXICAL-ENHANCEMENTS.md)。
 
 ## 4. 内部设计及证据约定
 

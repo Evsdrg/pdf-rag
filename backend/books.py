@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -16,6 +16,8 @@ import stat
 import sys
 import tempfile
 import unicodedata
+
+from . import books_lexicon
 
 SCHEMA_VERSION = 1
 DB_FILENAME = "books.sqlite3"
@@ -161,6 +163,9 @@ class Collection:
     top_k: int
     max_per_doc: int
     candidate_pool: int
+    lexicon: books_lexicon.WordLexicon | None = None
+    # Operator path protections, not part of token/collection index contract.
+    protected_paths: tuple[Path, ...] = ()
 
     @property
     def database(self):
@@ -173,7 +178,7 @@ class Collection:
                       [(r.root_id, str(r.path), r.source,
                         sorted((q.source_prefix, q.category) for q in r.rules))
                        for r in sorted(self.roots.values(), key=lambda r: r.root_id)],
-                      "sqlite-fts5-cjk-v1"])
+                      "sqlite-fts5-cjk-v1" if self.lexicon is None else self.lexicon.contract_tag])
 
     def root(self, name):
         if name not in self.roots:
@@ -204,6 +209,7 @@ def load_collection(config_path, collection_id):
     if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_COLLECTIONS:
         raise BooksError("invalid collection list")
     collections = {}
+    lexicon_specs = {}
     for row in rows:
         _object(row, {"id", "index_dir", "roots", "ingest_profile", "query_profile"},
                 {"id", "index_dir", "roots", "ingest_profile", "query_profile"}, "collection")
@@ -237,10 +243,27 @@ def load_collection(config_path, collection_id):
                 seen.add(prefix)
                 rules.append(Rule(prefix, category))
             roots[rid] = SourceRoot(rid, rootpath, source, tuple(rules))
-        ingest = _object(row["ingest_profile"], {"max_chars", "max_file_bytes", "ocr"},
+        ingest = _object(row["ingest_profile"], {"max_chars", "max_file_bytes", "ocr", "lexicon"},
                          set(), "ingest profile")
         if ingest.get("ocr", False) is not False:
             raise BooksError("books supports native extraction only, no OCR")
+        spec = ingest.get("lexicon", {"kind": "v1"})
+        _object(spec, {"kind", "dictionary_path", "sha256"}, {"kind"}, "lexicon profile")
+        if spec["kind"] == "v1":
+            _object(spec, {"kind"}, {"kind"}, "v1 lexicon")
+        elif spec["kind"] == books_lexicon.KIND:
+            _object(spec, {"kind", "dictionary_path", "sha256"},
+                    {"kind", "dictionary_path", "sha256"}, "word dictionary lexicon")
+            raw_path = spec["dictionary_path"]
+            digest = spec["sha256"]
+            if (not isinstance(raw_path, str) or not raw_path or len(raw_path) > 4096
+                    or any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in raw_path)
+                    or Path(raw_path).anchor != "/" or ".." in Path(raw_path).parts
+                    or not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest)):
+                raise BooksError("word dictionary requires an absolute path and lowercase SHA256")
+            lexicon_specs[cid] = (Path(raw_path), digest)
+        else:
+            raise BooksError("unknown lexicon profile; no fallback")
         max_chars = _int(ingest.get("max_chars", 1200), 100, 8192, "max_chars")
         max_file_bytes = _int(ingest.get("max_file_bytes", 128 * 1024 * 1024), 1024,
                               256 * 1024 * 1024, "max_file_bytes")
@@ -260,9 +283,24 @@ def load_collection(config_path, collection_id):
                 raise BooksError("collection index directories must not overlap")
             if any(_overlap(c.index_dir, root.path) for root in d.roots.values()):
                 raise BooksError("collection index and source roots must not overlap")
+    for path, _digest in lexicon_specs.values():
+        for c in collections.values():
+            if (_overlap(path, c.index_dir)
+                    or any(_overlap(path, root.path) for root in c.roots.values())):
+                raise BooksError("dictionary must be outside all collection indexes and source roots")
     if collection_id not in collections:
         raise BooksError("unknown collection; no fallback")
-    return collections[collection_id]
+    protected = tuple(sorted({p for c in collections.values() for p in
+                              (c.index_dir, *(r.path for r in c.roots.values()))}, key=str))
+    selected = replace(collections[collection_id], protected_paths=protected)
+    if collection_id in lexicon_specs:
+        path, digest = lexicon_specs[collection_id]
+        try:
+            lexicon = books_lexicon.load_word_lexicon(path, digest, _cjk)
+        except books_lexicon.LexiconError as exc:
+            raise BooksError(f"word dictionary unavailable: {exc}") from exc
+        selected = replace(selected, lexicon=lexicon)
+    return selected
 
 
 def _verify_db_path(c, *, write):
@@ -411,15 +449,24 @@ def tokens(text, *, query=False):
             i += 1
 
 
-def _match_query(query, mode):
+def _profile_tokens(text, lexicon=None, *, query=False):
+    if lexicon is None:
+        yield from tokens(text, query=query)
+    else:
+        yield from lexicon.tokens(text, _cjk)
+
+
+def _match_query(query, mode, *, lexicon=None):
     if not isinstance(query, str) or not query.strip() or len(query) > MAX_QUERY_CHARS:
         raise BooksError(f"query must have 1..{MAX_QUERY_CHARS} characters")
-    terms = list(dict.fromkeys(tokens(query, query=True)))
+    terms = list(dict.fromkeys(_profile_tokens(query, lexicon, query=True)))
     if not terms or len(terms) > MAX_QUERY_TOKENS:
         raise BooksError("query contains no searchable tokens or too many; refine query")
-    if mode not in ("all", "any"):
-        raise BooksError("match must be all or any")
-    # tokens are not FTS syntax; quote each, no user operators.
+    if mode not in ("all", "any", "natural"):
+        raise BooksError("match must be all, any or natural")
+    # Explicit natural mode uses the same bounded OR BM25 path as any;
+    # it is not automatic query classification and never widens source scope.
+    # Tokens are not FTS syntax; quote each, no user operators.
     return (" AND " if mode == "all" else " OR ").join('"' + t.replace('"', '""') + '"' for t in terms)
 
 
@@ -574,7 +621,7 @@ def index_file(c, root_id, relative, *, force=False):
                                  (doc_id, root_id, relative, root.source, _json_field(raw_category), _json_field(category),
                                   header["title"] or file.name, header["format"], digest, header["source_md5"],
                                   version, header["parser_version"], _json_field(header), size, mtime_ns, 0))
-                    title_tokens = " ".join(tokens(header["title"]))
+                    title_tokens = " ".join(_profile_tokens(header["title"], c.lexicon))
                     count, warnings = 0, 0
                     for item in records:
                         if item.get("type") == "warning":
@@ -594,7 +641,7 @@ def index_file(c, root_id, relative, *, force=False):
                         cur = conn.execute("INSERT INTO blocks(doc_id,version_id,block_id,text,heading,record_json) VALUES (?,?,?,?,?,?)",
                                            (doc_id, version, block_id, text, heading, _json_field({k:v for k,v in item.items() if k != "text"}, MAX_BLOCK_JSON)))
                         conn.execute("INSERT INTO blocks_fts(rowid,body_tokens,heading_tokens,title_tokens) VALUES (?,?,?,?)",
-                                     (cur.lastrowid, " ".join(tokens(text)), " ".join(tokens(heading)), title_tokens))
+                                     (cur.lastrowid, " ".join(_profile_tokens(text, c.lexicon)), " ".join(_profile_tokens(heading, c.lexicon)), title_tokens))
             if count == 0:
                 raise BooksError("document yielded no indexable text (no OCR fallback)")
             # Re-resolve and hash original before publishing. Any failure rolls back whole document.
@@ -734,7 +781,7 @@ def search(c, query, *, top_k=None, max_per_doc=None, match="all", **scope):
     max_per_doc = c.max_per_doc if max_per_doc is None else _int(max_per_doc, 1, MAX_QUERY_HITS, "max_per_doc")
     if top_k > c.candidate_pool:
         raise BooksError("top_k exceeds collection candidate budget")
-    q = _match_query(query, match)
+    q = _match_query(query, match, lexicon=c.lexicon)
     # Collection, source, category and file restrictions apply inside the candidate SQL before LIMIT.
     filters, args = _scope(c, **scope)
     sql = """SELECT d.doc_id,d.root_id,d.file,d.source,d.source_category,d.category,d.title,d.format,
@@ -837,7 +884,8 @@ def main(argv=None):
     idx.add_argument("--force", action="store_true")
     se=subs.add_parser("search")
     se.add_argument("query"); se.add_argument("--top-k", type=int); se.add_argument("--max-per-doc",type=int)
-    se.add_argument("--match", choices=("all","any"),default="all")
+    se.add_argument("--match", choices=("all","any","natural"),default="all",
+                    help="all (default AND), any (OR), natural (explicit open-question OR; no scope widening)")
     _scope_args(se)
     li=subs.add_parser("list")
     li.add_argument("--limit",type=int,default=100)
