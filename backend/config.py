@@ -19,6 +19,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from .cpu_capacity import default_extract_workers
+
 ROOT = Path(__file__).resolve().parent.parent
 # stdio 客户端凭据只接受启动进程传入的值，不能由服务端 .env 自行授权。
 STDIO_MANUAL_TOKEN = os.getenv("PDF_RAG_MANUAL_TOKEN", "")
@@ -86,13 +88,13 @@ class Spec:
     (settings.json 的键、API 参数),永不显示给用户除非开"显示变量名"。
     """
 
-    __slots__ = ("name", "label", "kind", "default", "group", "desc", "env_key", "lo", "hi")
+    __slots__ = ("name", "label", "kind", "_default", "group", "desc", "env_key", "lo", "hi")
 
     def __init__(self, name, label, kind, default, group, desc, env_key=None, lo=None, hi=None):
         self.name = name
         self.label = label
         self.kind = kind
-        self.default = default
+        self._default = default
         self.group = group
         self.desc = desc
         self.env_key = env_key
@@ -117,10 +119,17 @@ class Spec:
             raise ValueError(f"「{self.label}」不能大于 {self.hi}")
         return val
 
+    @property
+    def default(self):
+        return self._default() if callable(self._default) else self._default
+
     def initial(self):
         """初始值:优先 .env,其次内置默认值。"""
         if self.env_key and os.getenv(self.env_key) is not None:
-            return self.coerce(os.getenv(self.env_key))
+            raw = os.getenv(self.env_key)
+            if self.name == "extract_workers" and raw.strip().lower() in ("", "auto"):
+                return self.default
+            return self.coerce(raw)
         return self.default
 
 
@@ -287,8 +296,8 @@ _SPECS = [
          "每批送嵌入接口的文本块数。服务商限流时调小", "EMBED_BATCH", 1, 512),
     Spec("embed_workers", "嵌入并发数", "int", 8, "索引吞吐",
          "嵌入并发线程数。限流(403/429)严重时调小", "EMBED_WORKERS", 1, 32),
-    Spec("extract_workers", "本地解析进程数", "int", 4, "索引吞吐",
-         "同时解析不同文档的进程数,含文本/表格/渲染;不控制 OCR 请求数。按 CPU 与内存调整,下一轮索引生效",
+    Spec("extract_workers", "本地解析进程数", "int", default_extract_workers, "索引吞吐",
+         "同时解析不同文档的进程数;默认按可用逻辑 CPU 和 Linux CPU quota（向下取整，1–32），可手动调节。与 OCR 请求并发独立，下一轮索引生效",
          "EXTRACT_WORKERS", 1, 32),
     Spec("ocr_workers", "索引 OCR 并发数", "int", 4, "索引吞吐",
          "整轮索引共用的 OCR 请求通路数,同一 PDF 的多页也可并发,不是每个解析进程各开一组。受服务商限流或本地 OCR 算力约束,下一轮索引生效",

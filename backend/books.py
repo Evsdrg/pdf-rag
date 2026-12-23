@@ -376,7 +376,13 @@ _CJK_RANGES = ((0x3400,0x4DBF),(0x4E00,0x9FFF),(0xF900,0xFAFF),(0x20000,0x323AF)
 
 
 def _cjk(ch):
-    return any(lo <= ord(ch) <= hi for lo, hi in _CJK_RANGES)
+    # Same code-point ranges as the v1 lexical contract above. Avoid a
+    # generator and repeated ord() calls for every character in mixed text.
+    # The exhaustive parity test keeps this hot path in sync with the ranges.
+    cp = ord(ch)
+    return (0x3040 <= cp <= 0x30FF or 0x3400 <= cp <= 0x4DBF
+            or 0x4E00 <= cp <= 0x9FFF or 0xAC00 <= cp <= 0xD7AF
+            or 0xF900 <= cp <= 0xFAFF or 0x20000 <= cp <= 0x323AF)
 
 
 def tokens(text, *, query=False):
