@@ -15,6 +15,10 @@ Web / pi     → /api/v2/*（查询、读页、目录与页图） /api/providers
                     └→ LanceDB：主表文本与 ICU 全文索引 + 按模型隔离的向量分区
 ```
 
+## 多领域书籍库（独立试用）
+
+现有器件手册的默认工作方式不变。新增不依赖模型的文档解析与引用契约、独立 FTS-only 索引模式，以及按来源和分类管理的书籍 Collection。EPUB、HTML、TXT 与 PDF/Markdown 可通过独立书籍入口做离线索引、查询和版本核验；不需要将 EPUB 伪装成 PDF。详见 [阶段一实施与迁移边界](docs/IMPLEMENTATION-PHASE1.md)、[Document/Locator](docs/DOCUMENT-CONTRACT.md)、[FTS-only](docs/FTS-ONLY.md) 与 [书籍 Collection](docs/BOOKS-COLLECTION.md)。使用独立的索引目录，不要直接覆盖现有向量库。
+
 ## 核心特性
 
 - **三路混合召回**：语义向量负责跨语言与近义表达，ICU 全文索引支持中英文混排词切分，型号子串专门覆盖 `W25Q32` → `W25Q32JW` 这类前缀匹配盲区；支持按一级或任意多级目录前缀缩小范围。

@@ -18,12 +18,13 @@ from collections import Counter
 
 import httpx
 
-from . import config
+from . import config, index_profile
 
 
 # 只有固定错误码能穿过进程队列和读页接口。HTTP 异常可能包含 URL、上游正文等。
 _ERRORS = {
     "OCR_FAILED": "OCR 调用失败",
+    "FTS_ONLY_OCR_REQUIRED": "FTS-only 禁止 OCR，保留原生文字",
     "OCR_TRUNCATED": "OCR 输出被截断",
     "OCR_INVALID_RESPONSE": "OCR 响应异常或未正常结束",
     "OCR_EMPTY": "OCR 未返回可读文本",
@@ -168,6 +169,8 @@ def ocr_image(img_path: str, timeout: float | None = None, *, client=None,
     顺带把本次真实调用的结果记进进程内状态(见 status),供前端展示——
     **不额外发任何探测请求**:状态完全由真实使用推导。
     """
+    if index_profile.is_fts_only():
+        return "", "FTS_ONLY_OCR_REQUIRED"
     if table and not table_ocr_enabled():
         return "", "TABLE_REGION_DISABLED"
     timeout = timeout or config.get("ocr_timeout")

@@ -2,6 +2,15 @@
 
 先按任务选文档，不要在多份文档之间寻找同一问题的不同版本。每份文档遵循以下职责边界。
 
+## 多领域知识库阶段一
+
+| 文档 | 职责 |
+|---|---|
+| [阶段一实施与迁移边界](IMPLEMENTATION-PHASE1.md) | 现有 datasheet 与独立书籍库的兼容边界、验收、后续阶段 |
+| [Document/Locator](DOCUMENT-CONTRACT.md) | 静态解析、格式范围、分块与证据定位 |
+| [FTS-only 索引模式](FTS-ONLY.md) | 零模型入库、读写与安全选项 |
+| [书籍 Collection](BOOKS-COLLECTION.md) | 独立书籍库配置、CLI 和只读 MCP |
+
 ## 使用与接入
 
 | 文档 | 只负责什么 |

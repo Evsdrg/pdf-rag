@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pymupdf as fitz
 
-from . import config, doc_utils, library
+from . import config, doc_utils, index_profile, library
 from .agent_paging import (MAX_RESPONSE_BYTES, bounded_items, decode_cursor,
                            encode_cursor, fingerprint, json_size)
 
@@ -38,8 +38,9 @@ def resolve(file: str) -> str:
 
 def revision(full: str) -> str:
     stat = Path(full).stat()
-    return fingerprint((full, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
-                        stat.st_ctime_ns, tuple(config.get(k) for k in _EXTRACT_PARAMS)))
+    key = (full, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
+           stat.st_ctime_ns, tuple(config.get(k) for k in _EXTRACT_PARAMS))
+    return fingerprint(key + ("fts_only",) if index_profile.is_fts_only() else key)
 
 
 def clear_cache():
@@ -164,12 +165,16 @@ class Reader:
                 return {"text": self.md[number - 1], "ocr": False, "warnings": []}
             if self.policy is None and config.get("ocr_smart_filter"):
                 try:
-                    thin = len(self.doc[number - 1].get_text("text").strip()) < config.get("ocr_min_chars")
+                    threshold = config.get("ocr_min_chars")
+                    if index_profile.is_fts_only():
+                        threshold = max(200, threshold)
+                    thin = len(self.doc[number - 1].get_text("text").strip()) < threshold
                 except Exception:
                     thin = True
                 if thin:
                     from .ocr_policy import DocumentPolicy
-                    self.policy = DocumentPolicy(self.doc)
+                    self.policy = (DocumentPolicy(self.doc, threshold=max(200, config.get("ocr_min_chars")))
+                                   if index_profile.is_fts_only() else DocumentPolicy(self.doc))
             return doc_utils.read_page_content(self.doc, number, self.policy)
         result = _cached((self.revision, number), extract)
         self._check_revision()

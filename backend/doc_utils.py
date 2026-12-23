@@ -11,7 +11,7 @@ from collections.abc import Iterable, Iterator
 from functools import lru_cache
 from pathlib import Path
 
-from . import config
+from . import config, index_profile
 
 
 def resolve_under(root: str, rel: str) -> str:
@@ -472,6 +472,27 @@ def page_text_with_tables(page, text: str | None = None, warnings: list | None =
     return text
 
 
+def lexical_page_issue(page, text: str, needs_ocr: bool) -> dict | None:
+    """原生文本稀少时区分纯文字/空白与疑似扫图、矢量内容、坏文字层。
+    仅 FTS-only 调用，不读取 OCR 服务、不渲染页面。
+    """
+    if text.strip() and not needs_ocr:
+        return None
+    try:
+        graphical = (bool(page.get_image_info()) or bool(page.get_drawings())
+                     or page.first_annot is not None or page.first_widget is not None)
+    except Exception:
+        graphical = True  # 检查失败不能作为页面完整的证据。
+    text = text.strip()
+    if not graphical and not text:
+        return {"code": "FTS_ONLY_EMPTY_PAGE", "message": "未见原生文字/图形，保留物理页号"}
+    visible = [c for c in text if not c.isspace()]
+    if (not graphical and visible and "\ufffd" not in text
+            and sum(c.isalnum() for c in visible) >= len(visible) / 2):
+        return {"code": "FTS_ONLY_SPARSE_NATIVE", "message": "页文字稀少但有原生文字且未见图形，按原文索引"}
+    return {"code": "FTS_ONLY_OCR_REQUIRED", "message": "原生文字不足或页面存在图形，未调用 OCR，请核对原件"}
+
+
 def read_page_content(doc, page_number: int, policy=None) -> dict:
     """提取未截断的页文本,同时保留 OCR 来源与可恢复的提取告警。"""
     import tempfile
@@ -487,12 +508,19 @@ def read_page_content(doc, page_number: int, policy=None) -> dict:
             text = policy.texts[page_number - 1].strip()
     else:
         text = policy.texts[page_number - 1].strip()
-    needs_ocr = len(text) < config.get("ocr_min_chars")
-    if needs_ocr and policy is None and config.get("ocr_smart_filter"):
-        policy = ocr_policy.DocumentPolicy(doc)
+    lexical = index_profile.is_fts_only()
+    threshold = max(200, config.get("ocr_min_chars")) if lexical else config.get("ocr_min_chars")
+    needs_ocr = len(text) < threshold
+    if needs_ocr and (policy is None or lexical and policy.threshold < threshold) and config.get("ocr_smart_filter"):
+        policy = ocr_policy.DocumentPolicy(doc, threshold=threshold) if lexical else ocr_policy.DocumentPolicy(doc)
     if needs_ocr and policy is not None:
         needs_ocr = policy.decide(page_number - 1).needs_ocr
     used_ocr = False
+    if lexical:
+        issue = lexical_page_issue(page, text, needs_ocr)
+        if issue:
+            warnings.append(issue)
+        needs_ocr = False
     if needs_ocr:
         try:
             from . import ocr as ocr_mod

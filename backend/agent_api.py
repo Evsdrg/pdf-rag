@@ -3,7 +3,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime
 
-from . import agent_documents, agent_grep, config, library, retrieval, scope as query_scope, search_cache
+from . import agent_documents, agent_grep, config, index_profile, library, retrieval, scope as query_scope, search_cache
 from .agent_paging import MAX_RESPONSE_BYTES, bounded_items, fingerprint, json_size
 
 log = logging.getLogger("pdfrag.agent_api")
@@ -260,7 +260,7 @@ def search(query: str, category: str = "", top_k: int = 5, file: str = "",
            structured: bool = False, files: list[str] | None = None,
            detail: str = "standard", manufacturer: str = "", *, _context: SearchContext | None = None) -> dict:
     _check_search(query, top_k, max_per_doc, mode, rerank, structured, detail)
-    if rerank is None and mode != "auto":
+    if rerank is None and mode != "auto" and not index_profile.is_fts_only():
         rerank = True
     files = query_scope.validate_files(files)
     context = _context or SearchContext.open(category)

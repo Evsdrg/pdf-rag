@@ -33,7 +33,7 @@ from pathlib import Path
 
 import zstandard as zstd
 
-from . import config, doc_utils, library, provider_bindings
+from . import config, doc_utils, index_profile, library, provider_bindings
 
 BUNDLE_FORMAT = "pdf-rag-bundle"
 BUNDLE_VERSION = 1
@@ -277,6 +277,8 @@ def export_bundle(dest: Path, include_docs: bool = True, level: int = DEFAULT_LE
         if progress:
             progress(msg)
 
+    if index_profile.is_fts_only():
+        raise ValueError("FTS-only 数据包迁移暂不支持；请保留原件和索引目录标记")
     _require_stable_index()  # 先于清单扫描,不能把暂时移走的主表当作空库。
     manifest = _manifest()
     manifest["includes_documents"] = bool(include_docs)
@@ -563,7 +565,11 @@ def import_bundle(src: Path, restore_docs: bool = True, replace_index: bool = Tr
     t0 = time.time()
     tx = _Restore()
     try:
+        if index_profile.is_fts_only():
+            raise ValueError("FTS-only 数据包迁移暂不支持；禁止覆盖仅全文索引")
         manifest = inspect_bundle(src)
+        if manifest.get("index_profile") == "fts_only":
+            raise ValueError("该包为 FTS-only，当前数据包格式不支持迁移")
         reason = _check_compatible(manifest, apply_provider=apply_provider, replace_index=replace_index)
         if reason:
             return {"ok": False, "error": reason}
@@ -579,6 +585,8 @@ def import_bundle(src: Path, restore_docs: bool = True, replace_index: bool = Tr
             if json.loads((workdir / MANIFEST_NAME).read_bytes()) != manifest:
                 raise ValueError("解包期间清单已变化,请重新导入")
 
+            if (workdir / INDEX_ARCNAME / index_profile.MARKER).exists():
+                raise ValueError("包内存在 FTS-only 标记；当前数据包格式不支持迁移")
             pending, skipped, bindings = [], 0, None
             if restore_docs:
                 pending, skipped = _preflight_documents(workdir / DOCS_ARCNAME, manifest,

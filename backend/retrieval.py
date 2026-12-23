@@ -32,7 +32,7 @@ import time
 import httpx
 import pyarrow as pa
 
-from . import config, library, model_limits, model_outputs, query_intent, query_lex, search_cache
+from . import config, index_profile, library, model_limits, model_outputs, query_intent, query_lex, search_cache
 from .search_cache import SearchInvalidated, SearchSnapshot, search_snapshot
 from .doc_utils import product_label as _product_label
 from .windows import (active_terms as _active_terms, best_window as _best_window,
@@ -151,6 +151,7 @@ def _post_retry(url: str, payload: dict):
     原先一次失败即降级,结果质量无声下滑而调用方毫无察觉 ——
     实测连续 55 条评测中有 19 条被服务商限流(403),分数因此被严重低估。
     """
+    index_profile.require_models("检索模型请求")
     attempts = config.get("retry_attempts")
     base = config.get("retry_base_delay")
     last = ""
@@ -198,6 +199,7 @@ def embed_query(text: str, input_type_override: str | None = None,
     A 模型的查询向量去搜 B 模型建的向量,相似度毫无意义却毫无声响。
     缓存键因此包含服务地址及这三个值。
     """
+    index_profile.require_models("查询嵌入")
     epoch, base_url = search_snapshot()
     dim = dim_override if dim_override is not None else config.get("embed_dimensions")
     input_type = (input_type_override if input_type_override is not None
@@ -925,6 +927,9 @@ def _finish_diagnostics(diag: dict, candidates: int, returned: int):
     diag["warnings"] = [{"code": code.upper().replace(":", "_"),
                          "message": messages.get(code, "检索通道降级")}
                         for code in degraded]
+    if index_profile.is_fts_only():
+        diag["warnings"].append({"code": "FTS_ONLY_PROFILE",
+                                 "message": "FTS-only: 仅全文召回，不使用型号子串、向量、模型重排或 OCR"})
     diag["notice"] = "; ".join(item["message"] for item in diag["warnings"])
 
 
@@ -958,13 +963,14 @@ def _recall_channels(table, query: str, limit: int, category, file, mode: str,
             else:
                 _channel_fts(table, query, limit, category, file, cands, degraded, files=files)
             timings["fts"] = _ms(t0)
-            t0 = time.perf_counter()
-            if files is None:
-                _channel_substring(table, query, limit, category, file, cands, degraded)
-            else:
-                _channel_substring(table, query, limit, category, file, cands, degraded,
-                                   files=files)
-            timings["substring"] = _ms(t0)
+            if not index_profile.is_fts_only():
+                t0 = time.perf_counter()
+                if files is None:
+                    _channel_substring(table, query, limit, category, file, cands, degraded)
+                else:
+                    _channel_substring(table, query, limit, category, file, cands, degraded,
+                                       files=files)
+                timings["substring"] = _ms(t0)
     finally:
         if vec_future is not None:
             timings["vector"] = vec_future.result()
@@ -1068,7 +1074,14 @@ def _search(table, query: str, category: str | None = None, top_k: int = 5,
     diag["cached"] = False
     max_per_doc = max_per_doc or config.get("max_per_doc")
     normalized_files = _normalize_files(files)
-    strategy = query_intent.resolve(query, mode, rerank, scoped=bool(file or normalized_files))
+    lexical = index_profile.is_fts_only()
+    if lexical:
+        if mode == "vector" or rerank is True or structured:
+            raise library.LibraryError("FTS-only 不支持向量、模型重排或器件实体桥", code="MODEL_DISABLED")
+        inferred = query_intent.resolve(query, "auto", False, scoped=bool(file or normalized_files))
+        strategy = query_intent.Strategy("fts", False, inferred.intent, peak=True)
+    else:
+        strategy = query_intent.resolve(query, mode, rerank, scoped=bool(file or normalized_files))
     if strategy.intent:
         diag["strategy"] = strategy.summary()
     if normalized_files == ():
@@ -1082,7 +1095,7 @@ def _search(table, query: str, category: str | None = None, top_k: int = 5,
     search_cache.check_epoch(epoch)
     t0 = time.perf_counter()
     ckey = _cache_key(table, query, category, top_k, strategy.mode, strategy.rerank, file, max_per_doc,
-                      structured, normalized_files) + (strategy,)
+                      structured, normalized_files) + (strategy, lexical)
     cache = search_cache.results
     ttl = config.get("query_cache_ttl")
     cached, future, leader = cache.acquire(ckey, epoch, ttl=ttl)

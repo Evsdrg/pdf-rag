@@ -23,6 +23,7 @@ from . import ingest_lock
 from . import ingest_recovery
 from . import library
 from . import model_limits, model_outputs
+from . import index_profile
 from . import ocr_policy
 from . import ocr_queue
 from . import provider_bindings
@@ -530,6 +531,7 @@ class _PageText:
         self.ocr_calls = 0
         self.ocr_failed = 0
         self.decisions: dict[str, int] = {}
+        self.incomplete_native: list[int] = []
 
     def harvest(self, page, number: int, ocr_dir: str, policy=None, pending=None) -> str:
         """返回该页最终文本(含表格 markdown)。"""
@@ -538,6 +540,13 @@ class _PageText:
         text = policy.texts[number - 1]
         decision = policy.decide(number - 1)
         self.decisions[decision.reason] = self.decisions.get(decision.reason, 0) + 1
+        if index_profile.is_fts_only():
+            issue = doc_utils.lexical_page_issue(page, text, decision.needs_ocr)
+            if issue:
+                self.warnings.append(f"p{number} {issue['code']}: {issue['message']}")
+                if issue["code"] == "FTS_ONLY_OCR_REQUIRED":
+                    self.incomplete_native.append(number)
+            return self._append_tables(page, number, text)
         if decision.needs_ocr and config.get("ocr_min_chars") > 0:
             producer = ocr_queue.producer()
             if producer is not None and pending is not None:
@@ -650,7 +659,8 @@ def extract_chunks(path: str, rel: str, category_dir: str, ocr_dir: str, identit
         # 文档标题:优先 PDF 元数据标题,否则型号,否则留空(由调用方兜底)
         meta["title"] = (doc.metadata or {}).get("title", "").strip() or meta.get("model_no", "")
         n_pages = len(doc)                     # 必须在此取值:doc.close() 后不可再访问
-        policy = ocr_policy.DocumentPolicy(doc)
+        policy = (ocr_policy.DocumentPolicy(doc, threshold=max(200, config.get("ocr_min_chars")))
+                  if index_profile.is_fts_only() else ocr_policy.DocumentPolicy(doc))
         pending = []
         pages = []
         producer = ocr_queue.producer()
@@ -665,6 +675,9 @@ def extract_chunks(path: str, rel: str, category_dir: str, ocr_dir: str, identit
     finally:
         doc.close()
 
+    if tracker.incomplete_native:
+        # 不把扫描/低文本的新版本当成完整索引覆盖旧原文，整文件待补。
+        chunks = []
     tracker.check_document(chunks, n_pages)
     meta["ocr"] = {"calls": tracker.ocr_calls, "failed": tracker.ocr_failed,
                    "decisions": tracker.decisions, "document": policy.summary()}
@@ -675,10 +688,12 @@ def extract_chunks(path: str, rel: str, category_dir: str, ocr_dir: str, identit
 # ---------- embedding ----------
 
 def _new_client() -> httpx.Client:
+    index_profile.require_models("嵌入请求")
     return httpx.Client(timeout=180, headers=config.embedding_headers())
 
 
 def embed_batch(client: httpx.Client, texts: list[str], *, profile: dict | None = None) -> list[list[float]]:
+    index_profile.require_models("嵌入请求")
     # 预建分区只读显式契约，不在进程中替换当前配置或密钥。
     get = config.get if profile is None else profile.__getitem__
     url = f"{str(get('embed_base_url')).rstrip('/')}/embeddings"
@@ -824,6 +839,8 @@ def extract_one(args):
         # 存储位置名（如 lab42）也不能成为 fallback_model 的候选料号。
         physical = os.path.relpath(full, root).replace(os.sep, "/")
         meta, chunks = extract_chunks(full, physical, category_dir, ocr_dir, *identity)
+        if index_profile.is_fts_only() and file_md5(full) != md5:
+            raise ValueError("SOURCE_CHANGED: 提取期间原件变化，保留旧索引并等待重试")
         return rel, full, md5, meta, chunks
     finally:
         try:
@@ -981,6 +998,8 @@ def rebuild_vectors(db, model: str, *, client: httpx.Client, profile: dict, drop
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--fts-only", action="store_true",
+                    help="为独立空库启用纯全文索引；禁嵌入、重排与 OCR。可用 INDEX_PROFILE=fts_only 持续部署")
     ap.add_argument("--rebuild", action="store_true",
                     help="同盘暂存并重建主表和当前分区,复用未变化的向量,不改动其他模型分区")
     ap.add_argument("--only", nargs="+", default=None,
@@ -997,6 +1016,8 @@ def main():
     ap.add_argument("--rebuild-fts", action="store_true",
                     help="仅重建主表全文索引(切换/升级分词器时使用,不重提 PDF、不重算向量)")
     args = ap.parse_args()
+    if args.fts_only:
+        os.environ["INDEX_PROFILE"] = "fts_only"
 
     acquire_lock()
     try:
@@ -1035,21 +1056,30 @@ def _plan_work(files: dict, known: dict, args, state: dict, retry: set[str]) -> 
     return todo
 
 
+def _init_fts_worker(values):
+    # 子进程即使只知道持久 marker，也不能因配置/工作路径变化落入 OCR。
+    os.environ["INDEX_PROFILE"] = "fts_only"
+    config.override_local(values)
+
+
 def _extract_phase(to_index: list, root: str, state: dict, t0: float) -> list:
     """本地多文档进程池与整轮共用的 OCR 线程通路。"""
     total = len(to_index)
     parse_workers = min(config.get("extract_workers"), max(1, total))
-    workers = config.get("ocr_workers")
+    lexical = index_profile.is_fts_only()
+    workers = 0 if lexical else config.get("ocr_workers")
     state.update({"phase": "extracting", "extract": {"done": 0, "total": total},
                   "concurrency": {"extract_workers": parse_workers, "ocr_workers": workers}})
     write_state(state)
     extracted = []
     values = {name: item["value"] for name, item in config.snapshot().items()}
     context = multiprocessing.get_context("spawn")
-    with ocr_queue.OCRPool(context, parse_workers, workers) as pool:
+    from contextlib import nullcontext
+    with (nullcontext() if lexical else ocr_queue.OCRPool(context, parse_workers, workers)) as pool:
+        initializer = _init_fts_worker if lexical else ocr_queue.initialize_worker
+        initargs = (values,) if lexical else (values, pool.channels)
         with ProcessPoolExecutor(parse_workers, mp_context=context,
-                                 initializer=ocr_queue.initialize_worker,
-                                 initargs=(values, pool.channels)) as ex:
+                                 initializer=initializer, initargs=initargs) as ex:
             futures = {ex.submit(extract_one, (rel, full, md5, root or source_root(rel), *identity)): rel
                        for rel, full, md5, *identity in to_index}
             for done, fut in enumerate(as_completed(futures), 1):
@@ -1081,7 +1111,8 @@ def _extract_phase(to_index: list, root: str, state: dict, t0: float) -> list:
     return extracted
 
 
-def _rows_from_embedding(emb: list, rel: str, md5: str, meta: dict) -> tuple[list[dict], list[dict]]:
+def _rows_from_embedding(emb: list, rel: str, md5: str, meta: dict,
+                         *, lexical: bool = False) -> tuple[list[dict], list[dict]]:
     """把嵌入结果拆成 (主表行, 分区行)。
 
     主表行含文本与元数据(无向量),分区行只含 uid + 过滤列 + 向量。两侧按 uid 对应。
@@ -1097,10 +1128,11 @@ def _rows_from_embedding(emb: list, rel: str, md5: str, meta: dict) -> tuple[lis
             "c_id": meta["c_id"], "version": meta["version"],
             "title": meta.get("title", ""), "md5": md5, "uid": uid,
         })
-        vec_rows.append({
-            "uid": uid, "file": rel, "page": page,
-            "category": meta["category"], "md5": md5, "vector": e["vector"],
-        })
+        if not lexical:
+            vec_rows.append({
+                "uid": uid, "file": rel, "page": page,
+                "category": meta["category"], "md5": md5, "vector": e["vector"],
+            })
     return main_rows, vec_rows
 
 
@@ -1140,9 +1172,15 @@ class _BatchWriter:
             if self.table is None:
                 self.table = self.db.create_table("chunks", data=self.main_rows, schema=schema())
             else:
-                if overwrite:
-                    _delete_files_batch(self.table, overwrite)
-                self.table.add(self.main_rows)
+                if index_profile.is_fts_only() and overwrite:
+                    # 一个事务替换本批文件:失败不先删除现役原文;与模型双写旧契约无关。
+                    where = "file IN (" + ",".join(f"'{esc_file(f)}'" for f in overwrite) + ")"
+                    merge = self.table.merge_insert("uid").when_matched_update_all()
+                    merge.when_not_matched_insert_all().when_not_matched_by_source_delete(where).execute(self.main_rows)
+                else:
+                    if overwrite:
+                        _delete_files_batch(self.table, overwrite)
+                    self.table.add(self.main_rows)
             if self.part is not None and self.vec_rows:
                 if overwrite:
                     _delete_files_batch(self.part, overwrite)
@@ -1166,14 +1204,21 @@ def _index_phase(db, table, extracted: list, state: dict, t0: float, n_batches: 
                  known_files: set[str] | None = None, *, pending=None, reuse=None):
     """阶段二:并发 embedding,主线程批量写库。返回 (table, 已写入块数)。"""
     total = len(extracted)
-    state.update({"phase": "indexing", "done": 0, "embed": {"done": 0, "total": total}})
-    slug = vecstore.current_slug()
-    dim = config.get("embed_dimensions")
+    lexical = index_profile.is_fts_only()
+    state.update({"phase": "indexing", "done": 0, "embed": {"done": 0, "total": 0 if lexical else total}})
+    if lexical:
+        state["native_index"] = {"done": 0, "total": total}
+    slug = index_profile.LEXICAL_PENDING_SLUG if lexical else vecstore.current_slug()
+    dim = 0 if lexical else config.get("embed_dimensions")
     part = vecstore.ensure_partition(db, slug, dim) if dim else None
     existing = known_files if known_files is not None else _table_files(table) | _table_files(part)
     writer = _BatchWriter(db, table, part, existing, state, pending)
 
-    def work(rel, chunks):
+    def work(rel, chunks, full, md5):
+        if lexical:
+            if file_md5(full) != md5:
+                raise ValueError("SOURCE_CHANGED: 索引前原件变化，保留待补状态")
+            return [{"text": text, "page": page, "vector": None} for text, page in chunks]
         if reuse and rel in reuse:
             return [{"text": text, "page": page, "vector": None} for text, page in chunks]
         result = embed_file(rel, chunks, n_batches)
@@ -1182,14 +1227,14 @@ def _index_phase(db, table, extracted: list, state: dict, t0: float, n_batches: 
         return result
 
     with ThreadPoolExecutor(config.get("embed_workers")) as ex:
-        futures = {ex.submit(work, rel, chunks): (rel, md5, meta)
-                   for rel, _, md5, meta, chunks in extracted}
+        futures = {ex.submit(work, rel, chunks, full, md5): (rel, md5, meta)
+                   for rel, full, md5, meta, chunks in extracted}
         for i, fut in enumerate(as_completed(futures), 1):
             rel, md5, meta = futures.pop(fut)
-            state.update({"embed": {"done": i, "total": total},
+            state.update({"native_index" if lexical else "embed": {"done": i, "total": total},
                           "current": rel, "elapsed": round(time.time() - t0, 1)})
             try:
-                main_rows, vec_rows = _rows_from_embedding(fut.result(), rel, md5, meta)
+                main_rows, vec_rows = _rows_from_embedding(fut.result(), rel, md5, meta, lexical=lexical)
             except Exception as e:
                 print(f"  [失败] {rel}: {e}")
                 state["errors"].append(f"{rel}: {e}")
@@ -1203,7 +1248,8 @@ def _index_phase(db, table, extracted: list, state: dict, t0: float, n_batches: 
 
 def _finish_tables(db, table, slug: str, removed: set[str], state: dict, *, optimize: bool = True):
     """即使主表已无该文件,仍需清理上次中断遗留的现役分区行。"""
-    part = vecstore.open_partition(db, slug)
+    lexical = index_profile.is_fts_only()
+    part = None if lexical else vecstore.open_partition(db, slug)
     if removed:
         for target in (table, part):
             if target is not None:
@@ -1216,7 +1262,10 @@ def _finish_tables(db, table, slug: str, removed: set[str], state: dict, *, opti
     if table is not None:
         ensure_fts_index(table)
     if optimize:
-        _auto_optimize([("chunks", table), (slug, part), (vecstore.META_TABLE, vecstore._meta_table(db))])
+        tables = [("chunks", table)]
+        if not lexical:
+            tables += [(slug, part), (vecstore.META_TABLE, vecstore._meta_table(db))]
+        _auto_optimize(tables)
 
 
 def _append_history(added: int, removed: int, n_chunks: int, elapsed: float, skipped: list,
@@ -1252,7 +1301,9 @@ def _finish_job(state, t0):
 
 
 def _rebuild_documents(db, extracted, removed, state, t0, pending, n_batches):
-    slug, dim = vecstore.current_slug(), config.get("embed_dimensions")
+    lexical = index_profile.is_fts_only()
+    slug = index_profile.LEXICAL_PENDING_SLUG if lexical else vecstore.current_slug()
+    dim = 0 if lexical else config.get("embed_dimensions")
     estimated = sum(len(text.encode()) + 4 * dim + 256
                     for *_, chunks in extracted for text, _ in chunks)
     with ingest_recovery.rebuild_stage(db, estimated, include_meta=bool(dim)) as stage:
@@ -1295,6 +1346,7 @@ def _selected_files(paths: list[str]) -> dict:
 
 def _connect():
     db = lancedb.connect(config.DB_PATH)
+    index_profile.prepare_write(db)
     ingest_recovery.recover(db)
     return db
 
@@ -1317,7 +1369,7 @@ def _sync_inventory(db, table, args, pending, state):
     """扫描有所有权的命名空间。普通增量只额外读取明确待补的外部文件。"""
     if args.only is not None:
         files = _selected_files(args.only)
-        part = vecstore.open_partition(db, vecstore.current_slug())
+        part = None if index_profile.is_fts_only() else vecstore.open_partition(db, vecstore.current_slug())
         existing = _existing_files(table, part, list(files))
         return files, {}, existing, set()
 
@@ -1333,7 +1385,7 @@ def _sync_inventory(db, table, args, pending, state):
     columns = ["file", "md5", "model_no", "c_id", "category"] if external else ["file", "md5"]
     pairs = library.scan_arrow(table, columns, where=where).to_pylist() if table is not None else []
     known = {row["file"]: row for row in pairs}
-    part = vecstore.open_partition(db, vecstore.current_slug())
+    part = None if index_profile.is_fts_only() else vecstore.open_partition(db, vecstore.current_slug())
     existing = set(known)
     if part is not None:
         existing.update(library.scan_arrow(part, ["file"], where=where).column("file").to_pylist())
@@ -1374,6 +1426,11 @@ def _sync_inventory(db, table, args, pending, state):
 def _run_plan(db, table, to_index, removed, *, known_files, state, t0, pending, rebuild, only=False):
     n_batches = [0]
     extracted = []
+    lexical = index_profile.is_fts_only()
+    if lexical and to_index and not rebuild:
+        # 增量/only 可能写入部分文件，尝试前登记以便同 hash 也重试；
+        # 全量重建在 staging 原子切换，失败不得增加未改变旧文件的 pending。
+        pending.save(pending.files | {entry[0] for entry in to_index})
     if to_index and not (rebuild and state["errors"]):
         extracted = _extract_phase(to_index, None, state, t0)
     if rebuild:
@@ -1386,8 +1443,9 @@ def _run_plan(db, table, to_index, removed, *, known_files, state, t0, pending, 
             table, _ = _index_phase(db, table, extracted, state, t0, n_batches,
                                     known_files=known_files, pending=pending)
         if pending.written or removed:
-            should_optimize = bool(removed) or not only or len(pending.written) >= 5
-            _finish_tables(db, table, vecstore.current_slug(), removed, state, optimize=should_optimize)
+            should_optimize = lexical or bool(removed) or not only or len(pending.written) >= 5
+            slug = index_profile.LEXICAL_PENDING_SLUG if lexical else vecstore.current_slug()
+            _finish_tables(db, table, slug, removed, state, optimize=should_optimize)
             pending.save(pending.files - pending.written - removed)
             _refresh_entity_snapshot(table)
     if n_batches[0]:
@@ -1406,7 +1464,11 @@ def _run_documents(kind, *, only=None, force=None, rebuild=False):
         doc_utils.source_roots()
         db = _connect()
         table = db.open_table("chunks") if "chunks" in vecstore.table_names(db) else None
-        pending = ingest_recovery.Pending(db, vecstore.current_slug())
+        lexical = index_profile.is_fts_only()
+        if lexical:
+            state["index_profile"] = "fts_only"
+        slug = index_profile.LEXICAL_PENDING_SLUG if lexical else vecstore.current_slug()
+        pending = ingest_recovery.Pending(db, slug)
         args = argparse.Namespace(only=only, force=force, rebuild=rebuild)
         files, known, existing, removed = _sync_inventory(db, table, args, pending, state)
         todo = _plan_work(files, known, args, state, pending.files)
@@ -1442,6 +1504,7 @@ def _run(args):
         sys.exit("--drop-old-vectors 只能与 --rebuild-vectors 一起用"
                  "(它是「是否保留该模型的孤立向量」的开关)")
     if getattr(args, "rebuild_vectors", None):
+        index_profile.require_models("向量重建")
         profile = {name: spec["value"] for name, spec in config.snapshot().items() if name.startswith("embed_")}
         with _new_client() as client:
             rebuild_vectors(_connect(), args.rebuild_vectors, client=client, profile=profile,

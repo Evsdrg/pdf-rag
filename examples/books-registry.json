@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "collections": [
+    {
+      "id": "books",
+      "index_dir": "/absolute/path/to/new-books-index",
+      "roots": [
+        {
+          "id": "gutenberg",
+          "source": "gutenberg",
+          "path": "/absolute/path/to/read-only-originals/gutenberg",
+          "category_map": [
+            {
+              "source_prefix": ["Fiction"],
+              "category": ["literature", "fiction"]
+            },
+            {
+              "source_prefix": ["History"],
+              "category": ["history"]
+            }
+          ]
+        },
+        {
+          "id": "local",
+          "source": "local",
+          "path": "/absolute/path/to/read-only-originals/local",
+          "category_map": []
+        }
+      ],
+      "ingest_profile": {
+        "max_chars": 1200,
+        "max_file_bytes": 134217728,
+        "ocr": false
+      },
+      "query_profile": {
+        "mode": "fts",
+        "rerank": false,
+        "embedding_model": null,
+        "reranker_model": null,
+        "top_k": 10,
+        "max_per_doc": 3,
+        "candidate_pool": 200
+      }
+    }
+  ]
+}
