@@ -15,8 +15,12 @@ const healthRefreshToken = ref(0)
 let timer: number | undefined
 let lastFinishedAt: string | undefined
 let finishedBaselineReady = false
+let polling = false
+let disposed = false
 
 async function poll() {
+  if (polling || disposed) return
+  polling = true
   try {
     const next = await getState()
     state.value = next
@@ -28,33 +32,35 @@ async function poll() {
     } else if (ingestFinishedSince(lastFinishedAt, next.finished_at)) {
       lastFinishedAt = next.finished_at
       healthRefreshToken.value += 1
-      invalidateSWR('stats')
+      invalidateSWR()
     }
   } catch (e) {
     err.value = `无法连接后端服务:${(e as Error).message}`
-  }
+  } finally { polling = false }
 }
 
 /** 运行时 1s 高频轮询;空闲/终态降到 10s —— 页面常开着也不该每天白发 8.6 万个请求 */
-const summary = computed(() => state.value?.phase ? ingestSummary(state.value) : null)
+const summary = computed(() => state.value && (state.value.phase || state.value.task_active === true) ? ingestSummary(state.value) : null)
 const running = computed(() => summary.value?.running ?? false)
 const FAST_MS = 1000
 const SLOW_MS = 10000
 
 function schedule() {
   window.clearInterval(timer)
+  if (disposed) return
   timer = window.setInterval(poll, running.value ? FAST_MS : SLOW_MS)
 }
 
 onMounted(() => {
   poll().then(schedule)
 })
-onUnmounted(() => window.clearInterval(timer))
+onUnmounted(() => { disposed = true; window.clearInterval(timer) })
 
 // 阶段一变(开始/结束)即切换频率
 watch(running, schedule)
 
 async function start(rebuild: boolean) {
+  if (!state.value || state.value.current_index_profile === 'unknown' || running.value) return
   starting.value = true
   try {
     const r = await runIngest(rebuild)
@@ -73,15 +79,19 @@ async function start(rebuild: boolean) {
 
 const exD = computed(() => state.value?.extract?.done ?? 0)
 const exT = computed(() => state.value?.extract?.total ?? 0)
-const emD = computed(() => state.value?.embed?.done ?? 0)
-const emT = computed(() => state.value?.embed?.total ?? 0)
+const profile = computed(() => state.value?.current_index_profile ?? state.value?.index_profile)
+const lexical = computed(() => profile.value === 'fts_only')
+const indexProgress = computed(() => lexical.value ? state.value?.native_index : state.value?.embed)
+const emD = computed(() => indexProgress.value?.done ?? 0)
+const emT = computed(() => indexProgress.value?.total ?? 0)
+const preparing = computed(() => state.value?.task_active === true && !['extracting', 'indexing'].includes(state.value.phase ?? ''))
 const eta = computed(() => {
   const s = state.value
-  if (!s || !running.value) return '-'
-  const cur = s.phase === 'extracting' ? exD.value : emD.value
-  const tot = s.phase === 'extracting' ? exT.value : emT.value
-  const rate = s.elapsed && s.elapsed > 0 ? cur / s.elapsed : 0
-  return rate > 0 ? Math.round((tot - cur) / rate) + 's' : '-'
+  // elapsed is total job elapsed, not time spent in indexing. Only show a
+  // rough estimate during the extraction stage; do not invent a fixed ETA.
+  if (!s || !running.value || s.phase !== 'extracting' || preparing.value) return '-'
+  const rate = s.elapsed && s.elapsed > 0 ? exD.value / s.elapsed : 0
+  return rate > 0 ? Math.max(0, Math.round((exT.value - exD.value) / rate)) + 's' : '-'
 })
 </script>
 
@@ -95,14 +105,14 @@ const eta = computed(() => {
           <n-tag v-else type="default">未运行</n-tag>
         </n-space>
         <n-space align="center" :size="8">
-          <n-button size="small" type="primary" :loading="starting" :disabled="running" @click="start(false)">
+          <n-button size="small" type="primary" :loading="starting"  :disabled="running || !state || profile === 'unknown'" @click="start(false)">
             增量索引
           </n-button>
           <n-popconfirm @positive-click="start(true)">
             <template #trigger>
-              <n-button size="small" type="warning" :loading="starting" :disabled="running">全量重建</n-button>
+              <n-button size="small" type="warning" :loading="starting" :disabled="running || !state || profile === 'unknown'">全量重建</n-button>
             </template>
-            全量重建会清空索引后重新处理全部 PDF,耗时约 5 分钟,确认?
+            全量重建将重新处理所有源文档并使用暂存工作区切换索引；可能需要额外磁盘空间，耗时取决于资料及配置。确认启动？
           </n-popconfirm>
         </n-space>
       </div>
@@ -114,23 +124,27 @@ const eta = computed(() => {
       </div>
 
       <template v-else-if="state">
+        <n-alert v-if="preparing" type="info">任务已启动，等待新的入库状态…</n-alert>
+        <template v-else>
         <div class="block">
-          <div class="row-label"><span>提取 PDF 文本</span></div>
+          <div class="row-label"><span>提取文档文本</span></div>
           <ProgressBar :done="exD" :total="exT" color="#89b4fa" />
         </div>
         <div class="block">
-          <div class="row-label"><span>向量化写入索引库（已处理）</span></div>
+          <div class="row-label"><span>{{ lexical ? '原生全文索引写入（无模型调用）' : profile === 'full' ? '向量化写入索引库（已处理）' : '索引写入进度（模式待确认）' }}</span></div>
           <ProgressBar :done="emD" :total="emT" :color="summary?.type === 'error' ? '#f38ba8' : summary?.type === 'warning' ? '#f9e2af' : '#a6e3a1'" />
         </div>
 
+        <div v-if="state.concurrency" class="phase">实际提取进程 {{ state.concurrency.extract_workers }} · OCR 并发 {{ state.concurrency.ocr_workers }}</div>
+        <div v-if="state.ocr" class="phase">OCR 调用 {{ state.ocr.calls }} · 失败 {{ state.ocr.failed }}</div>
         <div v-if="summary" class="phase">
           成功 / 计划 {{ summary.files }} · 移除 {{ state.removed ?? '-' }} · 错误 {{ summary.errors }}
         </div>
         <div class="stats">
-          <div class="stat"><b>{{ state.chunks ?? 0 }}</b><span>分块</span></div>
-          <div class="stat"><b>{{ state.db_size_mb ?? 0 }} MB</b><span>索引库大小</span></div>
-          <div class="stat"><b>{{ state.elapsed }}s</b><span>已耗时</span></div>
-          <div class="stat"><b>{{ eta }}</b><span>预计剩余</span></div>
+          <div class="stat"><b>{{ state.chunks ?? '—' }}</b><span>分块</span></div>
+          <div class="stat"><b>{{ state.db_size_mb ?? '—' }} MB</b><span>索引库大小</span></div>
+          <div class="stat"><b>{{ state.elapsed ?? '—' }}s</b><span>已耗时</span></div>
+          <div class="stat"><b>{{ eta }}</b><span>提取预计剩余</span></div>
         </div>
 
         <div class="current" :class="{ dim: !running }">
@@ -139,6 +153,9 @@ const eta = computed(() => {
           <template v-else-if="!summary">暂无索引任务</template>
         </div>
 
+        <n-alert v-if="state.warnings?.length" type="warning" title="入库警告" class="gap">
+          <div v-for="warning in state.warnings" :key="warning">{{ warning }}</div>
+        </n-alert>
         <template v-if="state.errors?.length">
           <n-alert type="error" title="错误" class="gap">
             <div v-for="e in state.errors" :key="e">{{ e }}</div>
@@ -149,6 +166,7 @@ const eta = computed(() => {
             <div v-for="s in state.skipped" :key="s">{{ s }}</div>
           </n-alert>
         </template>
+        </template>
       </template>
     </n-spin>
   </n-card>
@@ -158,6 +176,7 @@ const eta = computed(() => {
 .head {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 16px;
 }
 .phase {
@@ -174,14 +193,14 @@ const eta = computed(() => {
 }
 .stats {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(min(120px, 100%), 1fr));
   gap: 12px;
   margin: 22px 0;
 }
 .stat {
-  background: #1e1e2e;
-  border: 1px solid #313244;
-  border-radius: 8px;
+  background: var(--rag-surface);
+  border: 1px solid var(--rag-border);
+  border-radius: 4px;
   padding: 10px 14px;
 }
 .stat b {
@@ -191,7 +210,7 @@ const eta = computed(() => {
 }
 .stat span {
   font-size: 11px;
-  color: #6c7086;
+  color: var(--rag-muted);
 }
 .current {
   font-family: Consolas, monospace;
@@ -201,7 +220,7 @@ const eta = computed(() => {
   margin: 8px 0;
 }
 .dim {
-  color: #6c7086;
+  color: var(--rag-muted);
 }
 .gap {
   margin-top: 16px;

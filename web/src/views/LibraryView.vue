@@ -139,14 +139,14 @@ const histCols: DataTableColumns<HistoryEntry> = [
 <style scoped>
 .cards {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr));
   gap: 12px;
   margin-bottom: 18px;
 }
 .card {
-  background: #1e1e2e;
-  border: 1px solid #313244;
-  border-radius: 8px;
+  background: var(--rag-surface);
+  border: 1px solid var(--rag-border);
+  border-radius: 4px;
   padding: 14px 16px;
 }
 .card b {
@@ -156,11 +156,11 @@ const histCols: DataTableColumns<HistoryEntry> = [
 }
 .card span {
   font-size: 12px;
-  color: #6c7086;
+  color: var(--rag-muted);
 }
 .grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 16px;
   align-items: start;
 }
@@ -178,7 +178,7 @@ const histCols: DataTableColumns<HistoryEntry> = [
 }
 .hint {
   font-size: 12px;
-  color: #6c7086;
+  color: var(--rag-muted);
 }
 .hint.sub {
   margin-top: 10px;
@@ -190,4 +190,5 @@ const histCols: DataTableColumns<HistoryEntry> = [
 .empty {
   padding: 60px 0;
 }
+@media(max-width: 760px) { .grid { grid-template-columns: 1fr; } }
 </style>

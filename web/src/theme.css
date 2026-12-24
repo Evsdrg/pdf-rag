@@ -1,0 +1,18 @@
+/* Shared semantic tokens. New pages reuse these instead of duplicating RGBs. */
+:root {
+  color-scheme: dark;
+  --rag-canvas: #151621;
+  --rag-surface: #1e1e2c;
+  --rag-border: #38394b;
+  --rag-accent: #89b4fa;
+  --rag-text: #e2e6f1;
+  --rag-muted: #acb2c4;
+  --rag-gap: 14px;
+}
+.rag-page-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
+.rag-page-header h1 { margin: 2px 0 6px; line-height: 1.25; font-size: clamp(24px, 3vw, 32px); font-weight: 650; color: var(--rag-text); }
+.rag-page-header p { margin: 0; }
+.rag-eyebrow { color: var(--rag-accent); font-size: 12px; font-weight: 600; letter-spacing: .02em; }
+.rag-muted { color: var(--rag-muted); }
+.rag-link { color: var(--rag-accent); display: inline-block; text-underline-offset: 3px; }
+a:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--rag-accent); outline-offset: 3px; }

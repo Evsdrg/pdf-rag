@@ -3,7 +3,7 @@ import { computed, onUnmounted, shallowRef, watch } from 'vue'
 import { NAlert, NButton, NCard, NEmpty, NProgress, NSpace, NSpin, NTag } from 'naive-ui'
 import { getLibraryStatus } from '../api'
 import type { ApiWarning, LibraryStatus } from '../api'
-import { coveragePercentage, ingestSummary, vectorSummary } from '../indexHealth'
+import { coveragePercentage, ingestSummary, sourceIndexedCount, vectorSummary } from '../indexHealth'
 
 const props = defineProps<{ refreshToken?: number }>()
 
@@ -15,6 +15,7 @@ let controller: AbortController | undefined
 const health = computed(() => status.value?.health)
 const lastResult = computed(() => health.value?.last_ingest ? ingestSummary(health.value.last_ingest) : null)
 const coverage = computed(() => coveragePercentage(status.value))
+const indexedSourceCount = computed(() => sourceIndexedCount(status.value))
 const coverageLabel = computed(() => {
   if (coverage.value === null) return '—'
   return Number.isInteger(coverage.value) ? String(coverage.value) : coverage.value.toFixed(1)
@@ -46,7 +47,7 @@ const statusLabel = computed(() => ({
   ok: '健康', degraded: '需关注', missing: '索引缺失', unknown: '暂不可用',
 }[health.value?.status ?? ''] ?? '未读取'))
 const caption = computed(() => {
-  if (status.value?.source_status === 'unavailable') {
+  if (status.value?.source_status !== 'ok') {
     return '源目录不可读，无法核对文件覆盖率'
   }
   if (status.value?.unindexed_files) {
@@ -58,7 +59,8 @@ const caption = computed(() => {
   if (health.value?.warnings.length) {
     return '索引可用，存在需要处理的维护项'
   }
-  return '文件覆盖完整，索引结构正常'
+  if (status.value?.source_files === 0) return '没有源文档，覆盖率不适用'
+  return coverage.value === 100 ? '源文档覆盖完整' : '索引状态待核对'
 })
 const healthWarnings = computed(() => health.value?.warnings ?? [])
 const coverageWarnings = computed<ApiWarning[]>(() => {
@@ -140,7 +142,7 @@ onUnmounted(() => controller?.abort())
             <n-progress type="line" :percentage="coverage ?? 0" :status="coverageStatus"
               :height="8" border-radius="0" :show-indicator="false" />
             <div class="coverage-count">
-              {{ coverage === null ? '覆盖率未知' : `${status.indexed_files} / ${status.source_files} 已索引` }}
+              {{ coverage === null ? '覆盖率未知' : `${indexedSourceCount} / ${status.source_files} 源文件已索引` }}
             </div>
           </div>
         </div>
@@ -230,8 +232,8 @@ onUnmounted(() => controller?.abort())
 <style scoped>
 .health-card {
   margin-bottom: 20px;
-  border-color: #414766;
-  background: linear-gradient(115deg, rgba(137, 180, 250, 0.055), rgba(30, 30, 46, 0) 48%);
+  border-color: var(--rag-border);
+  background: var(--rag-surface);
 }
 .summary {
   display: flex;
@@ -242,59 +244,59 @@ onUnmounted(() => controller?.abort())
 }
 .summary-copy { min-width: 0; }
 .summary-title { color: #e8edf9; font-size: 15px; font-weight: 600; }
-.summary-note { margin-top: 5px; color: #7c839f; font-size: 12px; line-height: 1.6; }
+.summary-note { margin-top: 5px; color: var(--rag-muted); font-size: 12px; line-height: 1.6; }
 .coverage {
   flex: 0 0 220px;
   padding-left: 24px;
-  border-left: 1px solid #34394f;
+  border-left: 1px solid var(--rag-border);
 }
 .coverage-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
 .coverage strong { color: #a6e3a1; font-size: 22px; font-weight: 500; line-height: 1; }
 .coverage strong span { margin-left: 2px; font-size: 13px; }
-.coverage small { color: #7c839f; font-size: 11px; }
-.coverage-count { margin-top: 6px; color: #6c748f; font-size: 11px; text-align: right; }
+.coverage small { color: var(--rag-muted); font-size: 11px; }
+.coverage-count { margin-top: 6px; color: var(--rag-muted); font-size: 11px; text-align: right; }
 .storage { padding: 15px 0 0; }
-.storage-head { display: flex; justify-content: space-between; margin-bottom: 8px; color: #8993aa; font-size: 11px; }
-.storage-head small { color: #68728c; }
+.storage-head { display: flex; justify-content: space-between; margin-bottom: 8px; color: var(--rag-muted); font-size: 11px; }
+.storage-head small { color: var(--rag-muted); }
 .storage-bar { display: flex; gap: 2px; height: 8px; overflow: hidden; background: #2c3144; }
 .storage-part { min-width: 1px; }
 .storage-legend { display: flex; flex-wrap: wrap; gap: 8px 22px; margin-top: 8px; }
-.legend-item { display: flex; align-items: center; gap: 6px; color: #7c839f; font-size: 11px; }
+.legend-item { display: flex; align-items: center; gap: 6px; color: var(--rag-muted); font-size: 11px; }
 .legend-item i { width: 7px; height: 7px; }
 .legend-item strong { margin-left: 2px; color: #aab5cb; font-weight: 400; font-variant-numeric: tabular-nums; }
 .metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  border-top: 1px solid #31364c;
-  border-bottom: 1px solid #31364c;
+  border-top: 1px solid var(--rag-border);
+  border-bottom: 1px solid var(--rag-border);
 }
 .metric {
   min-width: 0;
   padding: 16px 18px;
-  border-right: 1px solid #31364c;
+  border-right: 1px solid var(--rag-border);
 }
 .metric:first-child { padding-left: 0; }
 .metric:last-child { border-right: 0; }
-.label { display: block; margin-bottom: 7px; color: #8a92ad; font-size: 12px; }
+.label { display: block; margin-bottom: 7px; color: var(--rag-muted); font-size: 12px; }
 .metric strong { display: block; overflow: hidden; color: #e2e9f6; font-size: 20px; font-weight: 500; white-space: nowrap; text-overflow: ellipsis; }
 .metric strong.small-value { font-size: 15px; line-height: 26px; }
 .metric strong.attention { color: #f2cd97; }
-.unit { color: #8993aa; font-size: 13px; }
-.note { display: block; overflow: hidden; margin-top: 5px; color: #6c748f; font-size: 11px; white-space: nowrap; text-overflow: ellipsis; }
+.unit { color: var(--rag-muted); font-size: 13px; }
+.note { display: block; overflow: hidden; margin-top: 5px; color: var(--rag-muted); font-size: 11px; white-space: nowrap; text-overflow: ellipsis; }
 .services { display: flex; flex-wrap: wrap; gap: 10px 26px; padding: 14px 0; }
 .service { display: flex; gap: 8px; font-size: 12px; }
-.service-name { color: #79829b; }
+.service-name { color: var(--rag-muted); }
 .service-value { color: #a6e3a1; }
 .service-value.bad { color: #f2cd97; }
 .warnings { border-left: 2px solid #d6a85d; background: rgba(214, 168, 93, 0.065); }
 .warning-row { display: flex; gap: 10px; padding: 8px 12px; color: #d8bd91; font-size: 12px; line-height: 1.65; }
 .warning-mark { flex: 0 0 auto; width: 16px; color: #f2cd97; font-weight: 700; }
-.history { margin-top: 12px; color: #818ba4; font-size: 11px; }
-.footnote { margin-top: 4px; color: #606981; font-size: 11px; }
+.history { margin-top: 12px; color: var(--rag-muted); font-size: 11px; }
+.footnote { margin-top: 4px; color: var(--rag-muted); font-size: 11px; }
 @media (max-width: 960px) {
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .metric:nth-child(2) { border-right: 0; }
-  .metric:nth-child(n + 3) { border-top: 1px solid #31364c; }
+  .metric:nth-child(n + 3) { border-top: 1px solid var(--rag-border); }
   .metric:nth-child(3) { padding-left: 0; }
 }
 @media (max-width: 560px) {

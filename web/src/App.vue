@@ -1,67 +1,90 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
-import {
-  darkTheme,
-  NConfigProvider,
-  NGlobalStyle,
-  NLayout,
-  NLayoutSider,
-  NLayoutContent,
-  NMenu,
-  NMessageProvider,
-} from 'naive-ui'
-import type { MenuOption } from 'naive-ui'
+import { ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import { darkTheme, NConfigProvider, NGlobalStyle, NMessageProvider, NButton } from 'naive-ui'
+import type { GlobalThemeOverrides } from 'naive-ui'
+import './theme.css'
 
-const router = useRouter()
 const route = useRoute()
+const menuOpen = ref(false)
+watch(() => route.fullPath, () => { menuOpen.value = false })
 
-const menuOptions: MenuOption[] = [
-  { label: '索引状态', key: 'status' },
-  { label: '资料库', key: 'library' },
-  { label: '文件库', key: 'files' },
-  { label: '检索测试', key: 'search' },
-  { label: '元器件数据源', key: 'providers' },
-  { label: '配置中心', key: 'settings' },
-  { label: '数据管理', key: 'data' },
+// Group by tasks while preserving legacy hash route names and URLs.
+const menuGroups = [
+  { label: '工作台', items: [{ label: '总览', name: 'overview' }, { label: '检索与证据', name: 'search' }] },
+  { label: '知识库', items: [{ label: '资料库统计', name: 'library' }, { label: '文档列表', name: 'files' }, { label: '数据源', name: 'providers' }] },
+  { label: '运维', items: [{ label: '任务与健康', name: 'status' }, { label: '配置中心', name: 'settings' }, { label: '备份与迁移', name: 'data' }] },
 ]
 
-const activeKey = computed(() => route.name as string)
-
-function onSelect(key: string) {
-  router.push({ name: key })
+const themeOverrides: GlobalThemeOverrides = {
+  common: {
+    bodyColor: '#151621',
+    cardColor: '#1e1e2c',
+    borderColor: '#38394b',
+    textColorBase: '#e2e6f1',
+    textColor1: '#e2e6f1',
+    textColor2: '#c5cbdb',
+    textColor3: '#acb2c4',
+    primaryColor: '#89b4fa',
+    primaryColorHover: '#a7ccff',
+    primaryColorPressed: '#76a5ef',
+    borderRadius: '4px',
+  },
+  Card: { borderRadius: '4px' },
 }
 </script>
 
 <template>
-  <n-config-provider :theme="darkTheme">
+  <n-config-provider :theme="darkTheme" :theme-overrides="themeOverrides">
     <n-global-style />
     <n-message-provider>
-      <n-layout has-sider style="height: 100vh">
-        <n-layout-sider bordered width="200" :native-scrollbar="false" content-style="padding: 16px 12px">
-          <div class="brand">PDF-RAG</div>
-          <div class="subtitle">元器件手册检索</div>
-          <n-menu :options="menuOptions" :value="activeKey" @update:value="onSelect" />
-        </n-layout-sider>
-        <n-layout-content content-style="padding: 24px; height: 100vh; overflow: auto">
+      <div class="app-shell">
+        <aside class="sidebar" aria-label="侧栏">
+          <header class="brand-row">
+            <router-link class="brand" to="/overview">PDF-RAG <span class="subtitle">本地知识库</span></router-link>
+            <n-button class="mobile-toggle" text :aria-expanded="menuOpen" aria-controls="main-navigation" @click="menuOpen = !menuOpen">
+              {{ menuOpen ? '收起导航' : '展开导航' }}
+            </n-button>
+          </header>
+          <nav id="main-navigation" :class="{ expanded: menuOpen }" aria-label="主导航">
+            <div v-for="group in menuGroups" :key="group.label" class="nav-group">
+              <div class="nav-heading">{{ group.label }}</div>
+              <router-link v-for="item in group.items" :key="item.name" class="nav-link" :to="{ name: item.name }">
+                {{ item.label }}
+              </router-link>
+            </div>
+          </nav>
+        </aside>
+        <main class="content" id="main-content">
           <router-view />
-        </n-layout-content>
-      </n-layout>
+        </main>
+      </div>
     </n-message-provider>
   </n-config-provider>
 </template>
 
 <style scoped>
-.brand {
-  font-size: 18px;
-  font-weight: 700;
-  color: #89b4fa;
-  letter-spacing: 1px;
-}
-.subtitle {
-  font-size: 12px;
-  color: #6c7086;
-  margin: 4px 0 16px;
+.app-shell { display: grid; grid-template-columns: 208px minmax(0, 1fr); height: 100vh; height: 100dvh; background: var(--rag-canvas); }
+.sidebar { border-right: 1px solid var(--rag-border); padding: 18px 12px; overflow: auto; background: var(--rag-surface); }
+.brand-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.brand { padding: 4px 8px; font-size: 19px; font-weight: 700; color: var(--rag-accent); text-decoration: none; letter-spacing: 1px; line-height: 1.4; }
+.subtitle { display: block; font-size: 12px; margin-top: 4px; letter-spacing: 0; color: var(--rag-muted); font-weight: normal; }
+.mobile-toggle { display: none; }
+.nav-group { margin-top: 22px; }
+.nav-heading { color: var(--rag-muted); font-size: 12px; padding: 4px 10px; }
+.nav-link { display: block; margin: 3px 0; padding: 9px 10px; text-decoration: none; color: var(--rag-text); border-left: 2px solid transparent; }
+.nav-link:hover { background: #282e40; }
+.nav-link.router-link-exact-active { background: #25324c; border-left-color: var(--rag-accent); color: var(--rag-accent); font-weight: 600; }
+.content { min-width: 0; overflow: auto; padding: clamp(14px, 2.5vw, 32px); }
+@media (max-width: 820px) {
+  .app-shell { height: auto; min-height: 100vh; min-height: 100dvh; display: block; }
+  .sidebar { border-right: 0; border-bottom: 1px solid var(--rag-border); padding: 10px 14px; }
+  .brand .subtitle { display: inline; margin-left: 6px; }
+  .brand { padding: 3px 0; }
+  .mobile-toggle { display: inline-flex; }
+  nav { display: none; }
+  nav.expanded { display: block; }
+  .nav-group { margin-top: 12px; }
+  .content { overflow: visible; }
 }
 </style>
-

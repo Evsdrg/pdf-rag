@@ -13,8 +13,8 @@ import {
 import type { DataTableColumns } from 'naive-ui'
 import {
   applyBundle, buildBundle, bundleDownloadUrl, bundleImportBlocker, bundleWarning, configExportUrl, deleteBundle,
-  importConfig, inspectBundle, listBundles,
-  type BundleEntry, type InspectResult,
+  getHealth, importConfig, inspectConfigImport, inspectBundle, listBundles, invalidateSWR,
+  type BundleEntry, type InspectResult, type ConfigImportPreview, type IndexProfile,
 } from '../api'
 
 const message = useMessage()
@@ -22,6 +22,16 @@ const loading = ref(true)
 const building = ref(false)
 const importing = ref(false)
 const bundles = ref<BundleEntry[]>([])
+const profile = ref<IndexProfile>('unknown')
+const canMigrate = computed(() => profile.value === 'full')
+const profileNotice = computed(() => profile.value === 'fts_only'
+  ? '当前为 FTS-only，仅全文索引的数据包迁移暂不支持；禁止构建或导入向量数据包。'
+  : '无法确认当前索引模式，暂不执行数据包构建或导入。')
+
+async function loadProfile() {
+  try { profile.value = (await getHealth(AbortSignal.timeout(5000))).index_profile ?? 'unknown' }
+  catch { profile.value = 'unknown' }
+}
 
 // 构建参数
 const includeDocs = ref(true)
@@ -59,6 +69,7 @@ async function load() {
 }
 
 async function build() {
+  if (!canMigrate.value) return
   building.value = true
   buildNotice.value = null
   try {
@@ -96,7 +107,7 @@ const changedProviders = computed(() =>
 
 async function doImport() {
   const target = inspected.value
-  if (!target || blocking.value) return
+  if (!target || blocking.value || !canMigrate.value) return
   importing.value = true
   try {
     const r = await applyBundle(target.name, restoreDocs.value, replaceIndex.value, applyProvider.value)
@@ -107,6 +118,7 @@ async function doImport() {
         ? `,已应用包内服务配置(${Object.keys(r.provider_applied).join('、')})` : ''),
     )
     inspected.value = null
+    invalidateSWR()
   } catch (e) {
     message.error(`导入失败:${(e as Error).message}`)
   } finally {
@@ -124,8 +136,10 @@ async function remove(name: string) {
   }
 }
 
-/** 导入配置文件:用隐藏 file input 读本地 JSON 再推给后端 */
+/** 选择文件只做预检；由服务端生成可审阅差异与修订，用户再确认应用。 */
 const fileInput = ref<HTMLInputElement | null>(null)
+const configCandidate = ref<{ payload: Record<string, unknown>; preview: ConfigImportPreview } | null>(null)
+const configLoading = ref(false)
 
 function pickConfig() {
   fileInput.value?.click()
@@ -135,14 +149,43 @@ async function onConfigPicked(e: Event) {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file) return
+  if (!file || configLoading.value) return
+  configLoading.value = true
+  configCandidate.value = null
   try {
-    const payload = JSON.parse(await file.text())
-    const r = await importConfig(payload)
-    const n = Object.keys(r.specs ?? {}).length
-    message.success(`配置已导入并生效(${n} 项)`)
+    if (file.size > 2 * 1024 * 1024) throw new Error('配置文件超过 2 MiB')
+    const payload: unknown = JSON.parse(await file.text())
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('配置必须为 JSON 对象')
+    const preview = await inspectConfigImport(payload)
+    if (!preview.ok || !preview.revision || !Array.isArray(preview.changes)) throw new Error('预检响应无效')
+    configCandidate.value = { payload: payload as Record<string, unknown>, preview }
   } catch (err) {
-    message.error(`导入配置失败:${(err as Error).message}`)
+    message.error(`配置预检失败:${(err as Error).message}`)
+  } finally {
+    configLoading.value = false
+  }
+}
+
+function displayConfig(value: unknown) {
+  if (value === null || value === undefined) return '—'
+  return typeof value === 'string' ? (value || '（空）') : JSON.stringify(value)
+}
+
+async function applyConfig() {
+  const candidate = configCandidate.value
+  if (!candidate || !candidate.preview.changes.length || configLoading.value) return
+  configLoading.value = true
+  try {
+    await importConfig({ ...candidate.payload, expected_revision: candidate.preview.revision })
+    configCandidate.value = null
+    invalidateSWR()
+    message.success('已应用确认的配置差异')
+  } catch (err) {
+    // A conflict or changed settings require a fresh preview before any retry.
+    configCandidate.value = null
+    message.error(`导入失败，请重新选择配置预检：${(err as Error).message}`)
+  } finally {
+    configLoading.value = false
   }
 }
 
@@ -150,7 +193,7 @@ function mb(bytes: number) {
   return `${(bytes / 1048576).toFixed(1)} MB`
 }
 
-onMounted(load)
+onMounted(() => { void load(); void loadProfile() })
 
 const columns = computed<DataTableColumns<BundleEntry>>(() => [
   { title: '包名', key: 'name', ellipsis: { tooltip: true } },
@@ -202,12 +245,40 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
       </div>
       <n-space style="margin-top: 12px">
         <n-button tag="a" :href="configExportUrl()" type="primary" secondary>导出配置</n-button>
-        <n-button @click="pickConfig">导入配置</n-button>
+        <n-button :loading="configLoading" @click="pickConfig">选择配置并预检</n-button>
         <input ref="fileInput" type="file" accept="application/json,.json" hidden @change="onConfigPicked" />
       </n-space>
+      <template v-if="configCandidate">
+        <div class="config-preview">
+          <div class="ptitle">后端预检 · {{ configCandidate.preview.changes.length }} 项差异（尚未应用）</div>
+          <n-alert v-for="warning in configCandidate.preview.warnings" :key="warning" type="warning" class="gap">{{ warning }}</n-alert>
+          <div v-if="configCandidate.preview.changes.length" class="preview-table-wrap">
+            <table class="ptable config-table">
+              <thead><tr><th>配置</th><th>当前</th><th>拟应用</th><th>生效方式 / 风险</th></tr></thead>
+              <tbody>
+                <tr v-for="item in configCandidate.preview.changes" :key="item.name">
+                  <td>{{ item.label }}<br><code>{{ item.name }}</code></td>
+                  <td>{{ displayConfig(item.current) }}</td><td>{{ displayConfig(item.value) }}</td><td>{{ item.effect }} / {{ item.risk }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p v-else class="hint">没有需要应用的差异。</p>
+          <n-space class="gap">
+            <n-popconfirm @positive-click="applyConfig">
+              <template #trigger>
+                <n-button type="primary" :loading="configLoading" :disabled="!configCandidate.preview.changes.length">应用上述差异</n-button>
+              </template>
+              确认应用后端预检的差异？变更服务地址或模型可能影响已有索引及外发目标。
+            </n-popconfirm>
+            <n-button :disabled="configLoading" @click="configCandidate = null">取消</n-button>
+          </n-space>
+        </div>
+      </template>
     </n-card>
 
     <n-card title="数据包(向量索引 + 手册)" class="card">
+      <n-alert v-if="!canMigrate" type="warning" class="gap">{{ profileNotice }}</n-alert>
       <div class="hint">用 zstd 压缩为单个 <code>.tar.zst</code>，用于迁移索引与所选手册。</div>
       <n-space align="center" style="margin-top: 12px" :size="16">
         <n-space align="center" :size="6">
@@ -222,7 +293,7 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
           <span class="label">压缩级别</span>
           <n-input-number v-model:value="level" size="small" :min="1" :max="19" style="width: 110px" />
         </n-space>
-        <n-button type="primary" :loading="building" @click="build">构建数据包</n-button>
+        <n-button type="primary" :loading="building" :disabled="!canMigrate" @click="build">构建数据包</n-button>
       </n-space>
       <div class="hint small">{{ buildHint }} 外部来源手册默认不打包,只有勾选后才加入数据包。</div>
       <n-alert v-if="buildNotice" type="warning" :title="buildNotice.title" class="gap">
@@ -245,6 +316,7 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
     </n-card>
 
     <n-card v-if="inspected" title="导入预检" class="card">
+      <n-alert v-if="!canMigrate" type="warning" class="gap">{{ profileNotice }}</n-alert>
       <n-alert v-if="blocking" type="error" style="margin-bottom: 12px">{{ blocking }}</n-alert>
       <n-alert v-else-if="!inspectedNotice" type="success" style="margin-bottom: 12px">可以导入。</n-alert>
       <n-alert v-if="inspectedNotice" type="warning" :title="inspectedNotice.title" class="gap">
@@ -302,7 +374,7 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
       </n-alert>
 
       <n-space style="margin-top: 12px">
-        <n-button type="primary" :loading="importing" :disabled="!!blocking" @click="doImport">
+        <n-button type="primary" :loading="importing" :disabled="!!blocking || !canMigrate" @click="doImport">
           执行导入
         </n-button>
         <n-button @click="inspected = null">取消</n-button>
@@ -315,10 +387,10 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
 .page { max-width: 1100px; }
 .card { margin-bottom: 16px; }
 .hint { font-size: 12.5px; color: #a6adc8; line-height: 1.6; }
-.hint.small { font-size: 12px; color: #6c7086; margin-top: 10px; }
+.hint.small { font-size: 12px; color: var(--rag-muted); margin-top: 10px; }
 .hint code { color: #89b4fa; }
 .label { font-size: 13px; color: #cdd6f4; }
-.muted { color: #6c7086; font-size: 12.5px; }
+.muted { color: var(--rag-muted); font-size: 12.5px; }
 .gap { margin: 12px 0; }
 .grid {
   display: grid;
@@ -327,12 +399,17 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
   font-size: 13px;
   color: #cdd6f4;
 }
-.k { display: inline-block; width: 76px; color: #6c7086; }
-.provider { margin-top: 14px; }
+.k { display: inline-block; width: 76px; color: var(--rag-muted); }
+.provider, .config-preview { margin-top: 14px; }
+.preview-table-wrap { max-height: 340px; overflow: auto; }
+.config-table { width: 100%; overflow-wrap: anywhere; }
+.config-table td { max-width: 260px; white-space: pre-wrap; }
+.config-table code { color: var(--rag-muted); }
 .ptitle { font-size: 12.5px; color: #a6adc8; margin-bottom: 6px; }
 .ptable { border-collapse: collapse; font-size: 12.5px; }
 .ptable th, .ptable td { border: 1px solid #313244; padding: 4px 10px; text-align: left; }
-.ptable th { color: #6c7086; font-weight: 500; }
+.ptable th { color: var(--rag-muted); font-weight: 500; }
 .ptable .bundle { color: #89b4fa; }
-.ptable .cur { color: #6c7086; }
+.ptable .cur { color: var(--rag-muted); }
+@media(max-width: 760px) { .grid { grid-template-columns: 1fr; } }
 </style>

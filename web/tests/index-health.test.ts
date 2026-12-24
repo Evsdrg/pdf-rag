@@ -67,3 +67,20 @@ test('a new ingest completion marker triggers a health refresh, repeat polls do 
   // 基线还没有完成记录时,第一次真实完成应当刷新。
   assert.equal(ingestFinishedSince(undefined, '2026-11-10T10:05:00'), true)
 })
+
+test('orphaned index entries cannot cover newly added source documents', () => {
+  assert.equal(coveragePercentage({
+    source_status: 'ok', source_files: 10, indexed_files: 10,
+    unindexed_files: 3, missing_source_files: 3,
+  }), 70)
+  assert.equal(coveragePercentage({ source_status: 'ok', source_files: 0, indexed_files: 0, unindexed_files: 0 }), null)
+})
+
+test('recorded running state can be interrupted or preparing based on backend process state', () => {
+  const interrupted = ingestSummary({ phase: 'indexing', task_active: false })
+  assert.equal(interrupted.running, false)
+  assert.equal(interrupted.label, '中断')
+  const preparing = ingestSummary({ phase: 'done', done: 3, total_files: 3, task_active: true })
+  assert.equal(preparing.running, true)
+  assert.equal(preparing.files, '- / -')
+})

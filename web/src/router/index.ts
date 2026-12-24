@@ -3,7 +3,8 @@ import { createRouter, createWebHashHistory } from 'vue-router'
 const router = createRouter({
   history: createWebHashHistory(),
   routes: [
-    { path: '/', redirect: '/status' },
+    { path: '/', redirect: '/overview' },
+    { path: '/overview', name: 'overview', component: () => import('../views/OverviewView.vue') },
     { path: '/status', name: 'status', component: () => import('../views/IndexStatusView.vue') },
     { path: '/library', name: 'library', component: () => import('../views/LibraryView.vue') },
     { path: '/files', name: 'files', component: () => import('../views/FileListView.vue') },

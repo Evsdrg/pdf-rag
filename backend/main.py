@@ -21,6 +21,7 @@ from . import (agent_api, agent_routes, api_models, archive_layout, archive_rule
                index_profile, ingest_lock, library, log_filters, manual_access, manual_service, provider_routes,
                provider_service, retrieval, vecstore)
 from .file_guard import data_guard
+from .overview import active_ingest, router as overview_router
 
 ROOT = Path(__file__).resolve().parent
 
@@ -62,6 +63,7 @@ log_filters.install_probe_filter()
 log_filters.install_health_access_filter()
 app.include_router(agent_routes.router)
 app.include_router(provider_routes.router)
+app.include_router(overview_router)
 
 
 class SelectiveGZip:
@@ -129,7 +131,11 @@ def get_health() -> dict:
 
 @app.get("/api/state")
 def get_state() -> dict:
-    return _load_state()
+    # Keep the legacy recorded fields, but expose current process/profile
+    # separately so an interrupted state file cannot masquerade as a live job.
+    recorded = _load_state()
+    return {**(recorded if isinstance(recorded, dict) else {}),
+            "task_active": active_ingest(), "current_index_profile": index_profile.profile()}
 
 
 @app.get("/api/stats")

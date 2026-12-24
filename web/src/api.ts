@@ -107,6 +107,13 @@ export interface LibraryStatus {
 }
 
 export interface IngestState {
+  task_active?: boolean | null
+  current_index_profile?: IndexProfile
+  index_profile?: IndexProfile
+  native_index?: { done: number; total: number }
+  concurrency?: { extract_workers: number; ocr_workers: number }
+  ocr?: { calls: number; failed: number; decisions: Record<string, number> }
+  warnings?: string[]
   phase?: 'extracting' | 'indexing' | IngestStatus
   /** 已成功写入的文件数，不是提取/向量化已处理数。 */
   done?: number
@@ -1254,7 +1261,18 @@ export async function importProviderDocument(provider: string, productId: string
 
 export const configExportUrl = () => `${BASE}/export/config`
 
-/** 把本地配置 JSON 推给后端应用 */
+export interface ConfigImportPreview {
+  ok: boolean
+  revision: string
+  changes: { name: string; label: string; current: unknown; value: unknown; risk: string; effect: string }[]
+  warnings: string[]
+}
+
+/** 预检只读，差异、类型/范围和修订由后端计算。 */
+export const inspectConfigImport = (payload: unknown) =>
+  post<ConfigImportPreview>('/import/config/inspect', payload)
+
+/** 把明确预检和确认过的配置 JSON 推给后端应用，后端仍重新验证。 */
 export const importConfig = (payload: unknown) =>
   post<{ ok: boolean; specs: Record<string, ConfigSpec> }>('/import/config', payload)
 
