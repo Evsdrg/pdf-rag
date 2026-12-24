@@ -4,8 +4,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 from tools import build_release
+from tests.fixtures import integration
 
 
+@integration
 class StageFrontendTest(unittest.TestCase):
     def test_overwrites_dist_already_present_from_git_archive(self):
         with tempfile.TemporaryDirectory() as tmp:

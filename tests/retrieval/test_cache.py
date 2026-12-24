@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 import lancedb
 from backend import entity, library, vecstore
+from tests.fixtures import integration
 
 
 # cache
@@ -197,6 +198,7 @@ def vector(row, values=(1.0, 0.0)):
     return {key: row[key] for key in ("uid", "file", "page", "category", "md5")} | {"vector": list(values)}
 
 
+@integration
 class RetrievalFreshnessTest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

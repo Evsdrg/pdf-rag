@@ -1,6 +1,6 @@
 """测试包:把配置持久化文件重定向到临时目录。
 
-**必须在任何 test 模块导入 config 之前生效**,所以放在包初始化里而不是 support.py
+**必须在任何 test 模块导入 config 之前生效**,所以放在包初始化里而不是 fixtures 模块
 ——后者只有部分测试模块导入,漏掉的那些仍会写到线上配置。
 
 背景:`config.set_many()` 会落盘到 `config.SETTINGS_FILE`(即仓库的

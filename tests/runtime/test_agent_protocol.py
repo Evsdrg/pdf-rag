@@ -14,8 +14,10 @@ from fastmcp import Client
 from backend import agent_api, agent_routes, config, doc_utils
 from tests.fixtures import override_config
 import server
+from tests.fixtures import integration
 
 
+@integration
 class ProtocolTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

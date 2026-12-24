@@ -10,8 +10,10 @@ from unittest.mock import patch
 import httpx
 from backend import config, ingest, model_limits, ocr, retrieval
 from tests.fixtures import override_config
+from tests.fixtures import integration
 
 
+@integration
 class ModelLimitsTest(unittest.TestCase):
     def setUp(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())

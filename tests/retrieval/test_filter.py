@@ -11,11 +11,13 @@ from types import SimpleNamespace
 import pyarrow as pa
 from backend import entity, vecstore
 from tests.fixtures import reset_retrieval_cache
+from tests.fixtures import integration
 
 
 # archive_basics
 # 通用知识库/档案第一阶段优化：多级目录分类过滤与 Markdown frontmatter 解析。
 
+@integration
 class SubcategoryFilterTest(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()

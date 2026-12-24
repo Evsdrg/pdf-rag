@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 import pymupdf as fitz
 from backend import agent_documents, config, doc_utils, ingest, ocr, retrieval, table_regions
 from tests.fixtures import override_config
+from tests.fixtures import integration
 
 
 # table_facts
@@ -199,6 +200,7 @@ def _otsl(*rows):
     return "".join("".join("<fcel>" + cell if cell else "<ecel>" for cell in row) + "<nl>" for row in rows)
 
 
+@integration
 class NativeTablesTest(unittest.TestCase):
     def test_independent_coordinates_not_collapsed_cells(self):
         table, words = _fixture()
@@ -318,6 +320,7 @@ class RegionTablesTest(unittest.TestCase):
         self.assertEqual(table_regions.recognize_table_region(page, clip, client=client), ("", "TABLE_UNCERTAIN"))
 
 
+@integration
 class RegionCliTest(unittest.TestCase):
     clip = (40, 60, 240, 120)
 

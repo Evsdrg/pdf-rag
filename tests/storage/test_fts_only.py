@@ -1,9 +1,11 @@
 """FTS-only integration tests: real LanceDB+CLI under explicit network denial."""
+from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
+import socket
 import sys
 import tempfile
 import unittest
@@ -11,8 +13,10 @@ from unittest.mock import patch
 import lancedb
 import pymupdf as fitz
 from backend import config, index_profile, library, vecstore
+from tests.fixtures import integration
 
 
+@integration
 class FTSOnlyIntegration(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -74,6 +78,57 @@ socket.socket.connect_ex=guarded_connect_ex
         self.assertEqual(r.returncode, 0, r.stdout)
         return r.stdout
 
+    def seed_marked_native(self, name, text):
+        """Build a real native-text fixture without a CLI whose behavior is covered elsewhere.
+
+        Used only for API/profile/transaction tests that need existing valid rows,
+        not to replace the end-to-end ingest, marker persistence or recovery cases.
+        Keep the same production profile, extraction, schema, UID and FTS index.
+        """
+        from backend import ingest
+        self.md(name, text)
+        source = self.pdf / name
+        attempts = []
+        original_connect = socket.socket.connect
+        original_connect_ex = socket.socket.connect_ex
+
+        def guarded(original):
+            def call(sock, address):
+                if sock.family in (socket.AF_INET, socket.AF_INET6):
+                    attempts.append(address)
+                    raise AssertionError("TEST_NETWORK_DENIED")
+                return original(sock, address)
+            return call
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, {"INDEX_PROFILE": "fts_only"}))
+            stack.enter_context(patch.multiple(config, PDF_ROOT=str(self.pdf), DB_PATH=str(self.db_path),
+                                               EXTERNAL_ROOT=str(self.root / "external"), EXTERNAL_ROOTS_JSON="{}",
+                                               SETTINGS_FILE=self.repo / "data" / "settings.json",
+                                               _loaded=False, _overrides={}))
+            stack.enter_context(patch.object(socket.socket, "connect", guarded(original_connect)))
+            stack.enter_context(patch.object(socket.socket, "connect_ex", guarded(original_connect_ex)))
+            db = lancedb.connect(str(self.db_path))
+            self.assertTrue(index_profile.prepare_write(db))
+            digest = ingest.file_md5(source)
+            rel, _, actual_md5, meta, chunks = ingest.extract_one(
+                (name, str(source), digest, str(self.pdf), None))
+            self.assertTrue(chunks)
+            rows, vectors = ingest._rows_from_embedding(
+                [{"text": chunk, "page": page} for chunk, page in chunks],
+                rel, actual_md5, meta, lexical=True)
+            self.assertEqual(vectors, [])
+            table = db.create_table("chunks", data=rows, schema=ingest.schema())
+            ingest.ensure_fts_index(table)
+            self.assertEqual(vecstore.table_names(db), ["chunks"])
+            self.assertNotIn("vector", table.schema.names)
+            self.assertTrue(all(row["md5"] == digest for row in rows))
+        self.assertEqual(attempts, [])
+        # Check the durable marker with no explicit profile; it must not depend on
+        # the environment used to initialize the fixture.
+        with patch.dict(os.environ, {"INDEX_PROFILE": ""}):
+            self.assertTrue(index_profile.is_fts_only(self.db_path))
+
     def table(self):
         return lancedb.connect(str(self.db_path)).open_table("chunks")
 
@@ -122,8 +177,7 @@ socket.socket.connect_ex=guarded_connect_ex
         doc.close()
 
     def test_corrupt_marker_status(self):
-        self.md("book.md", "cerulean chronometer")
-        self.cli("--fts-only", "--only", "book.md")
+        self.seed_marked_native("book.md", "cerulean chronometer")
         (self.db_path/index_profile.MARKER).write_text("{", encoding="utf-8")
         self.evaluate("""
 from fastapi.testclient import TestClient
@@ -247,8 +301,7 @@ assert "FTS_ONLY_OCR_REQUIRED" in [w["code"] for w in page["warnings"]],page
 
     def test_failed_atomic_native_merge_keeps_old_rows_and_pending(self):
         from backend import ingest, ingest_recovery
-        self.md("book.md","first source")
-        self.cli("--fts-only","--only","book.md")
+        self.seed_marked_native("book.md", "first source")
         db=lancedb.connect(self.db_path)
         table=db.open_table("chunks")
         before=table.to_arrow().to_pylist()
@@ -264,8 +317,7 @@ assert "FTS_ONLY_OCR_REQUIRED" in [w["code"] for w in page["warnings"]],page
         self.assertEqual(pending.files,{"book.md"})
 
     def test_bundle_fail_closed(self):
-        self.md("book.md","native only text")
-        self.cli("--fts-only","--only","book.md")
+        self.seed_marked_native("book.md", "native only text")
         with patch.object(config,"DB_PATH",str(self.db_path)):
             from backend import bundle
             with self.assertRaises(ValueError):
@@ -293,8 +345,7 @@ assert "FTS_ONLY_OCR_REQUIRED" in [w["code"] for w in page["warnings"]], page
         self.assertEqual(json.loads(pending.read_text()), ["mostly_scanned.pdf"])
 
     def test_health_and_status_report_fts_only_without_vector_warnings(self):
-        self.md("book.md", "native only text")
-        self.cli("--fts-only", "--only", "book.md")
+        self.seed_marked_native("book.md", "native only text")
         with patch.object(config, "DB_PATH", str(self.db_path)):
             health = library.index_health(lancedb.connect(str(self.db_path)).open_table("chunks"))
         self.assertEqual(health["index_profile"], "fts_only")

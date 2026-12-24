@@ -13,6 +13,7 @@ from backend import ingest, library, vecstore
 from tests.fixtures import override_config
 from fastapi.testclient import TestClient
 from backend import config, main
+from tests.fixtures import integration
 
 
 # index_health
@@ -36,6 +37,7 @@ def _chunks(n: int = 20):
             for i in range(n)]
 
 
+@integration
 class IndexHealthTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -251,6 +253,7 @@ class IndexHealthTest(unittest.TestCase):
         self.assertIn("warnings", health)
 
 
+@integration
 class StatusIntegrationTest(unittest.TestCase):
     def test_status_payload_contains_health(self):
         """status 必须带上 health 字段,否则前端/客户端看不到诊断。"""
@@ -271,6 +274,7 @@ class StatusIntegrationTest(unittest.TestCase):
 # 线上现象:资料库的“索引历史”一直为空。原因是 ingest/main/library 各自从代码根目录
 # (/app/ingest_history.json)读写;容器重建后文件消失,运行数据没有进入 data/ 挂载。
 
+@integration
 class IngestHistoryTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -11,8 +11,10 @@ import tempfile
 import unittest
 from backend import books, books_sidecar as sc
 from tests.fixtures import requires_books_source
+from tests.fixtures import integration
 
 
+@integration
 @requires_books_source
 class SidecarLifecycleTest(unittest.TestCase):
     def setUp(self):

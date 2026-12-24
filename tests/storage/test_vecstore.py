@@ -8,11 +8,13 @@ from backend import retrieval, vecstore
 from tests.fixtures import override_config, cleanup_temp_dir, setup_temp_lance
 import random
 from unittest import mock
+from tests.fixtures import integration
 
 
 # retrieval_optimizations
 # 检索质量、并发召回、grep 下推与入库去碎片化的回归测试。
 
+@integration
 class VectorIndexCacheTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
@@ -79,6 +81,7 @@ class SlugTest(unittest.TestCase):
         self.assertEqual(s, "qwen_qwen3_embedding_8b__768__")
 
 
+@integration
 class PartitionStoreTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
@@ -161,6 +164,7 @@ class PartitionStoreTest(unittest.TestCase):
         self.assertEqual(t.count_rows(), 0)
 
 
+@integration
 class VectorIndexTest(unittest.TestCase):
     """向量索引是可选加速:没有它必须照样能查,且结果不能变。"""
 
@@ -232,6 +236,7 @@ class VectorIndexTest(unittest.TestCase):
             self.assertFalse(vecstore.ensure_vector_index(p))
 
 
+@integration
 class SelectPartitionsTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()

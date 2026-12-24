@@ -6,11 +6,13 @@ from backend import config
 from backend.main import app
 import server
 from tests.fixtures import REPO_ROOT
+from tests.fixtures import integration
 
 
 ROOT = REPO_ROOT
 
 
+@integration
 class DocumentationContractTest(unittest.TestCase):
     def test_http_reference_covers_every_registered_api_path(self):
         text = (ROOT / "docs" / "HTTP-API.md").read_text(encoding="utf-8")

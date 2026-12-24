@@ -20,6 +20,7 @@ from backend import (
     library,
 )
 from tests.fixtures import REPO_ROOT
+from tests.fixtures import integration
 
 
 class PortablePaths(unittest.TestCase):
@@ -89,6 +90,7 @@ class AtomicReplace(unittest.TestCase):
             replace.assert_called_once()
 
 
+@integration
 class RealProcessLocks(unittest.TestCase):
     def test_process_exit_while_handle_retained(self):
         with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) as proc:
@@ -147,6 +149,7 @@ class CacheCompatibility(unittest.TestCase):
             self.assertEqual(library._META_CACHE, {})
 
 
+@integration
 class BindingConfig(unittest.TestCase):
     def test_bind_env_precedence(self):
         # Import startup module in a temporary copy so its existing logging

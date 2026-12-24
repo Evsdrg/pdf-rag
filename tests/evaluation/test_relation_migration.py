@@ -8,8 +8,10 @@ import unittest
 from unittest.mock import patch
 import lancedb
 from tools import eval_relations as er, migrate_relations as migration
+from tests.fixtures import integration
 
 
+@integration
 class RelationMigrationTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))

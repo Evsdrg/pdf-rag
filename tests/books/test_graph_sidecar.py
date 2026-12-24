@@ -12,8 +12,10 @@ import unittest
 from unittest.mock import patch
 from backend import books, graph_sidecar as graph
 from tests.fixtures import requires_books_source
+from tests.fixtures import integration
 
 
+@integration
 @requires_books_source
 class GraphTests(unittest.TestCase):
     def setUp(self):

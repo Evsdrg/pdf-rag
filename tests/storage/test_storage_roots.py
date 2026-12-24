@@ -25,8 +25,10 @@ from backend import (
     scope,
     vecstore,
 )
+from tests.fixtures import integration
 
 
+@integration
 class StorageRootsTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))

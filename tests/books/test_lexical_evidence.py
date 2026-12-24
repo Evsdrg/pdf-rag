@@ -18,11 +18,13 @@ from backend.books_sidecar import SidecarError, build_sidecar
 from tests.fixtures import requires_books_source
 from decimal import Decimal
 from backend import books_quantity as q, books_sidecar
+from tests.fixtures import integration
 
 
 # books_exact
 # Books exact optional sidecar: literal boundaries, scope, stale safety and CLI.
 
+@integration
 class ExactTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -297,6 +299,7 @@ class ParserTests(unittest.TestCase):
                 q.validate_request(req)
 
 
+@integration
 @requires_books_source
 class SidecarTests(unittest.TestCase):
     def setUp(self):

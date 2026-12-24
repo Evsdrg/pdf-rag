@@ -9,6 +9,7 @@ import random
 import re
 import pyarrow as pa
 from backend import agent_api, entity, query_lex
+from tests.fixtures import integration
 
 
 # query_intent
@@ -116,6 +117,7 @@ class QueryIntentTest(unittest.TestCase):
 # query_lex
 # 查询词法在实体、子串、片段与身份提示之间必须一致。
 
+@integration
 class QueryLexTest(unittest.TestCase):
     def test_full_part_number_suffixes_are_neither_models_nor_values(self):
         for part in ("SSP1117-3.3V", "AMS1117-3.3S", "ICM-42605-HXY", "74LVC1G04GW"):

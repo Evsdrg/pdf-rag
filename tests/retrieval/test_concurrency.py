@@ -6,8 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from backend import agent_api, library, retrieval, search_cache, vecstore
 from tests.fixtures import override_config, reset_retrieval_cache
+from tests.fixtures import integration
 
 
+@integration
 class ParallelMixedRecallTest(unittest.TestCase):
     tearDown = reset_retrieval_cache
 
@@ -86,6 +88,7 @@ def _tracking_future_type(waiters: threading.Event, expected: int = 7):
     return TrackingFuture
 
 
+@integration
 class SingleFlightTest(unittest.TestCase):
     setUp = reset_retrieval_cache
 

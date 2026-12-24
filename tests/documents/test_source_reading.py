@@ -10,6 +10,7 @@ import hashlib
 from types import SimpleNamespace
 from fastapi.testclient import TestClient
 from backend import agent_documents, main
+from tests.fixtures import integration
 
 
 # archive_basics
@@ -106,6 +107,7 @@ class ResolveUnderTest(unittest.TestCase):
 # source_versions
 # Cross-generation library handles and version-pinned reads of live sources.
 
+@integration
 class SourceVersionTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

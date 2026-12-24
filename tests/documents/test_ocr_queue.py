@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pymupdf as fitz
 from backend import config, ingest, ocr, ocr_queue
 from tests.fixtures import override_config
+from tests.fixtures import integration
 
 
 NATIVE = "Native paragraph for deterministic page ordering and fallback. "
@@ -25,6 +26,7 @@ def make_pdf(path, pages=8):
         doc.save(path)
 
 
+@integration
 class QueueTest(unittest.TestCase):
     def test_capacity_is_acquired_before_render_and_results_can_arrive_out_of_order(self):
         capacity = threading.BoundedSemaphore(2)
@@ -93,6 +95,7 @@ class QueueTest(unittest.TestCase):
                 self.assertEqual(client.post.call_count, 1)
 
 
+@integration
 class ExtractionParallelTest(unittest.TestCase):
     def test_one_document_uses_multiple_ocr_lanes_and_matches_serial_output(self):
         with override_config(extract_workers=1, ocr_workers=4, ocr_smart_filter=False, ocr_dpi=72):

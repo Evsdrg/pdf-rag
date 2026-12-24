@@ -14,11 +14,13 @@ from backend import bundle, config, ingest, library, vecstore
 from tests.fixtures import override_config
 import time
 from tests.fixtures import cleanup_temp_dir, setup_temp_lance
+from tests.fixtures import integration
 
 
 # ingest_recovery
 # 入库故障注入:真实临时 LanceDB、Markdown 提取、本地假向量,不访问上游。
 
+@integration
 class IngestRecoveryTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -424,6 +426,7 @@ class IngestRecoveryTest(unittest.TestCase):
 # retrieval_optimizations
 # 检索质量、并发召回、grep 下推与入库去碎片化的回归测试。
 
+@integration
 class IngestBatchingAndCompactTest(unittest.TestCase):
     setUp = setup_temp_lance
 

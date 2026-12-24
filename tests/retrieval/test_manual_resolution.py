@@ -24,8 +24,10 @@ from backend import (
 )
 from backend.agent_paging import json_size, MAX_RESPONSE_BYTES
 import server
+from tests.fixtures import integration
 
 
+@integration
 class ManualResolutionTest(unittest.TestCase):
     first = "chips/vendor-A/ABC123_rev1.md"
     second = "chips/vendor-B/ABC123_rev2.md"

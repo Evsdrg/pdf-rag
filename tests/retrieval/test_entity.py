@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 import lancedb
 from tools.entity_cache_benchmark import measure_entity_cache
+from tests.fixtures import integration
 
 
 # entity
@@ -290,6 +291,7 @@ def _rows(tag: str, n: int = 3):
             for i in range(n)]
 
 
+@integration
 class SnapshotTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

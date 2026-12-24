@@ -38,6 +38,7 @@ from backend import (
 from backend.providers import LCSCProvider, ProductDetail, ProviderRegistry
 from backend.providers.lcsc import LCSCAttachment
 from tests.fixtures import override_config
+from tests.fixtures import integration
 
 
 BRANDS = [dict(name='A', aliases=['原厂甲', 'Alpha'], successor='B', acquired_on='2018-03-05'),
@@ -117,6 +118,7 @@ class ArchiveRuleTest(unittest.TestCase):
                 archive_rules.Rules(**patch_)
 
 
+@integration
 class IngestSchedulingTest(unittest.TestCase):
     def test_rest_and_mcp_share_one_reservation_across_both_start_orders(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -180,6 +182,7 @@ class IngestSchedulingTest(unittest.TestCase):
                 self.assertFalse(rest_lock.exists(), 'REST must not reserve a separate lock')
 
 
+@integration
 class ArchiveIntegrationTest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

@@ -11,8 +11,10 @@ import unittest
 from backend import books, bundle
 from tools.deployment_smoke import isolated_full
 from tests.fixtures import BOOKS_SECURE_SOURCE, REPO_ROOT
+from tests.fixtures import integration
 
 
+@integration
 class CrossPlatformMigrationTest(unittest.TestCase):
     def test_full_profile_bundle_roundtrip_new_root(self):
         # Separate processes prevent already-open LanceDB file handles from
@@ -64,6 +66,7 @@ class CrossPlatformMigrationTest(unittest.TestCase):
                     self.assertFalse(index.exists())
 
 
+@integration
 @unittest.skipIf(BOOKS_SECURE_SOURCE, "platform provides POSIX no-follow directory descriptors")
 class BooksNativeUnsupportedTest(unittest.TestCase):
     def test_native_platform_refuses_books_source_open_without_secure_primitives(self):

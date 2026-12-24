@@ -32,6 +32,7 @@ from backend.providers.models import (
     ProductSummary,
 )
 from tests.fixtures.lcsc import _annex_result, _detail, _search_product, _success
+from tests.fixtures import integration
 
 
 class FakeProvider(Provider):
@@ -59,6 +60,7 @@ class FakeProvider(Provider):
         return (ProductAttachment("https://atta.szlcsc.com/test.pdf", "manual.pdf", "spec"),)
 
 
+@integration
 class ProviderAPITest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

@@ -40,8 +40,10 @@ from backend.providers import (
 )
 from backend.providers.lcsc import LCSCAttachment
 from tests.fixtures import override_config
+from tests.fixtures import integration
 
 
+@integration
 class ExternalSourceTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -9,6 +9,7 @@ import server
 from backend import agent_api, agent_images, agent_tasks, library
 from fastapi.testclient import TestClient
 from tests.fixtures.mcp import ACCEPT, INITIALIZE, _parse_sse
+from tests.fixtures import integration
 
 
 # mcp_discovery
@@ -27,6 +28,7 @@ def wire(result):
     return result.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8")
 
 
+@integration
 class MCPDiscoveryTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")))
@@ -241,6 +243,7 @@ class MCPDiscoveryTest(unittest.IsolatedAsyncioTestCase):
 # 这些测试直接打 ASGI 传输层,而不是 `fastmcp.Client` 的内存传输——
 # 后者根本不会产生 Mcp-Session-Id,测不到线上故障的那条路径。
 
+@integration
 class StatelessHTTPTest(unittest.TestCase):
     def setUp(self):
         # path="/" 与 backend/main.py 的挂载方式一致;stateless_http 是本测试的对象。

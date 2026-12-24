@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 from backend import config, cpu_capacity
+from tests.fixtures import integration
 
 
 class CapacityTest(unittest.TestCase):
@@ -71,6 +72,7 @@ class CapacityTest(unittest.TestCase):
             self.assertEqual(list(cpu_capacity._quota_limits()),[])
 
 
+@integration
 class AdaptiveConfigTest(unittest.TestCase):
     def setUp(self):
         self.temp=self.enterContext(tempfile.TemporaryDirectory())

@@ -7,6 +7,7 @@ import tempfile
 import lancedb
 from backend import library
 import tests  # noqa: F401 — triggers isolated test configuration
+from tests.fixtures import integration
 
 
 # bundle
@@ -111,6 +112,7 @@ class ApplyPartitionPriorityTest(unittest.TestCase):
         self.assertEqual(config.get("vector_models_priority"), "")
 
 
+@integration
 class SettingsRestoreOrderTest(unittest.TestCase):
     """包内 settings 恢复后,后续配置写入必须以它为基础,不能覆盖回旧值。
 
@@ -164,6 +166,7 @@ class SettingsRestoreOrderTest(unittest.TestCase):
 # `list_tables()` 返回 `ListTablesResponse` 对象 —— 空库时 `bool()` 仍为真,
 # 保护形同虚设,紧接着 `open_table("chunks")` 抛 ValueError:导出空库直接 500。
 
+@integration
 class EmptyIndexTest(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())

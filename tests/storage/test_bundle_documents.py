@@ -12,6 +12,7 @@ import lancedb
 import zstandard as zstd
 from tests.fixtures import symlink_or_skip
 from backend import bundle, config, library, provider_bindings
+from tests.fixtures import integration
 
 
 def document(rel, data):
@@ -79,6 +80,7 @@ class BundleFixture(unittest.TestCase):
         self.assertFalse(list(self.root.glob("index.lance.bak-*")))
 
 
+@integration
 class ReleaseIntegrityTest(BundleFixture):
     def test_release_ignores_backup_workspaces_but_keeps_active_pending_metadata(self):
         from tools import build_release
@@ -115,6 +117,7 @@ class ReleaseIntegrityTest(BundleFixture):
                 build_release.stage_docs(self.root / "other")
 
 
+@integration
 class BundleIntegrityTest(BundleFixture):
     def test_rebuild_in_package_blocks_index_restore_but_not_documents_only(self):
         # 旧包可能没有目录条目,只含 switching 下面的文件。
@@ -240,6 +243,7 @@ class BundleIntegrityTest(BundleFixture):
         self.assertEqual({k: config.get(k) for k in clear}, clear)
 
 
+@integration
 class BundleRollbackTest(BundleFixture):
     def _prepare(self):
         (self.internal / "a.pdf").write_bytes(b"old")
@@ -414,6 +418,7 @@ class BundleRollbackTest(BundleFixture):
         self._assert_rollback(result)
 
 
+@integration
 class BundleDocumentsTest(BundleFixture):
     def test_documents_only_ignores_provider_and_model_compatibility(self):
         for apply_provider in (True, False):

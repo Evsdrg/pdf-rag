@@ -10,8 +10,10 @@ from unittest.mock import patch
 import lancedb
 import eval_retrieval
 from backend import config, ingest, retrieval
+from tests.fixtures import integration
 
 
+@integration
 class EvalTuningTest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

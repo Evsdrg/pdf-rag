@@ -11,8 +11,10 @@ from unittest.mock import patch
 import httpx
 import lancedb
 from backend import config, ingest, library, vecstore, vector_profile
+from tests.fixtures import integration
 
 
+@integration
 class ShadowPartitionTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))

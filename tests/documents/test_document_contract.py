@@ -10,6 +10,7 @@ import warnings
 import zipfile
 from tests.fixtures import symlink_or_skip
 from backend import document_contract as dc
+from tests.fixtures import integration
 
 
 NS = "http://www.w3.org/1999/xhtml"
@@ -54,6 +55,7 @@ def members(epub2=False):
         "OEBPS/Text/noise.xhtml":xhtml("<p>NONSPINE_NOISE</p>"),"OEBPS/Text/notes.xhtml":notes}
 
 
+@integration
 class DocumentContractTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

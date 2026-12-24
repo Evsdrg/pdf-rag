@@ -25,8 +25,10 @@ from backend import (
 )
 from tests.fixtures import override_config
 import server
+from tests.fixtures import integration
 
 
+@integration
 class QueryExperienceTest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

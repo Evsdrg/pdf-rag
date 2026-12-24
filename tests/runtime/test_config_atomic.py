@@ -5,8 +5,10 @@ from pathlib import Path
 from unittest.mock import patch
 from fastapi.testclient import TestClient
 from backend import config, ingest_lock, main
+from tests.fixtures import integration
 
 
+@integration
 class AtomicConfigTest(unittest.TestCase):
     def setUp(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())

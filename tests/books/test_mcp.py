@@ -9,11 +9,13 @@ from fastmcp.client.transports import StdioTransport
 from backend import books
 from tests.fixtures import requires_books_source, REPO_ROOT
 from backend import books_exact, books_quantity
+from tests.fixtures import integration
 
 
 # books_mcp
 # Exercise independent read-only books server over the actual stdio protocol.
 
+@integration
 @requires_books_source
 class BooksMCPTests(unittest.IsolatedAsyncioTestCase):
     async def test_stdio_discovery_scoped_search_and_verified_read(self):
@@ -61,6 +63,7 @@ class BooksMCPTests(unittest.IsolatedAsyncioTestCase):
 # books_mcp_lexical
 # Opt-in lexical sidecar tools through real read-only stdio Books MCP.
 
+@integration
 @requires_books_source
 class LexicalMCPTests(unittest.IsolatedAsyncioTestCase):
     async def test_optional_tools_scope_quantity_unknown_and_stale(self):

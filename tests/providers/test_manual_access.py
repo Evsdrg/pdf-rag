@@ -28,6 +28,7 @@ from backend import (
     provider_service,
 )
 from tests.fixtures.mcp import ACCEPT, _parse_sse
+from tests.fixtures import integration
 
 
 OPTIONS = '/api/providers/archive-options'
@@ -59,6 +60,7 @@ def mcp_call(client, name, args=None, headers=(), path='/mcp/'):
     return payload
 
 
+@integration
 class ManualAccessTest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -378,6 +380,7 @@ class ManualAccessTest(unittest.TestCase):
             local.assert_not_called()
 
 
+@integration
 class StdioAccessTest(unittest.TestCase):
     def test_real_launcher_keeps_child_output_off_protocol_stream(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

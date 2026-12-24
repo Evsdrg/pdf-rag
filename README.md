@@ -111,8 +111,12 @@ docs/                                            架构、协议、配置、运�
 
 ## 开发与验证
 
+后端测试按业务域组织，快速/集成/完整入口见 [测试指南](tests/README.md)。
+
 ```bash
 uv sync --frozen --group test
+# 日常快速回归（完整回归仍须执行下方命令）
+uv run --frozen --group test python -m tests --suite quick
 uv run --frozen --group test python -X dev -W error::ResourceWarning -W error::FutureWarning -m unittest discover -s tests -t .
 pnpm --dir web install --frozen-lockfile && pnpm --dir web test && pnpm --dir web run build
 node --experimental-strip-types --test clients/pi/pdf-rag-pi/tests/adapter.test.mjs

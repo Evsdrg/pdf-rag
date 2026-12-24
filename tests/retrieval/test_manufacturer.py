@@ -35,6 +35,7 @@ from backend import (
     provider_service,
     retrieval,
 )
+from tests.fixtures import integration
 
 
 # manufacturer
@@ -151,6 +152,7 @@ class ManufacturerTest(unittest.TestCase):
 # manufacturer_scope
 # 厂家只限制本地手册范围，不充当关键词或证据。
 
+@integration
 class ManufacturerScopeTest(unittest.TestCase):
     first = "chips/a/part_1.md"
     other = "chips/a/part_2.md"

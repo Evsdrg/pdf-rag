@@ -2,6 +2,7 @@
 import contextlib
 import os
 import unittest
+from pathlib import Path
 
 from backend import config
 
@@ -38,7 +39,6 @@ def symlink_or_skip(testcase, link, target, *, target_is_directory=False):
 
 
 # Shared root independent of test module nesting.
-from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -61,3 +61,9 @@ def cleanup_temp_dir(case):
 
 def remember_embed_model(case):
     case.cur = str(config.get("embed_model"))
+
+
+def integration(case):
+    """Mark real cross-component/process/DB tests; never changes discovery or skips."""
+    case.__pdfrag_integration__ = True
+    return case

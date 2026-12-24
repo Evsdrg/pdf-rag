@@ -35,6 +35,7 @@ from backend.providers import (
     ProviderRegistry,
     ProviderTransportError,
 )
+from tests.fixtures import integration
 
 
 PROVIDERS = "/api/providers"
@@ -80,6 +81,7 @@ GUIDE = "chips/guide.md"
 MANUAL = "chips/manual.pdf"
 
 
+@integration
 class OpenAPIContractTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

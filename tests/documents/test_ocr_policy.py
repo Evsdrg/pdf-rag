@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 from backend import ocr
+from tests.fixtures import integration
 
 
 # ocr_policy
@@ -216,6 +217,7 @@ class DocumentPolicyTest(unittest.TestCase):
                              (4, 1, .25, 1))
 
 
+@integration
 class PolicyIntegrationTest(unittest.TestCase):
     def test_read_page_does_not_call_ocr_for_native_sparse(self):
         with override_config(ocr_smart_filter=True, ocr_min_chars=200):
@@ -319,6 +321,7 @@ def _response(text, finish="stop"):
     return {"choices": [{"finish_reason": finish, "message": {"content": text}}]}
 
 
+@integration
 class OCRQualityTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(ocr, "_last", {}))

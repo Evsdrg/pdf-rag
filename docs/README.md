@@ -75,5 +75,6 @@
 - 改配置或命令时同步配置说明、运维手册、`.env.example` 和交付包文本。
 - 改架构时检查相关不变量，避免把历史实现步骤写成当前约束。
 - 链接使用相对当前文件的路径；移动文件后先查引用。
+- [测试目录与运行分层](../tests/README.md)：快速单测、集成回归和完整 CI 的执行入口。
 - 运行 `python -B -m unittest tests.runtime.test_docs` 核对路由、工具和配置数量，再用 `python -B tools/check_docs.py` 检查跟踪文档的链接和跟踪文件中的敏感信息。
 - `.env` 只保存本机配置与密钥；`.env.example` 只保留示例。手册、索引、运行数据和内部运维记录不提交。发布源码以 `git archive HEAD` 为准。

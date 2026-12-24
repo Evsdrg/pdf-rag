@@ -12,11 +12,13 @@ import subprocess
 import sys
 from tools import rename_manuals
 from tests.fixtures import REPO_ROOT
+from tests.fixtures import integration
 
 
 # migrate_paths
 # 索引路径免重算迁移工具的回归测试。
 
+@integration
 class MigratePathsTest(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
@@ -181,6 +183,7 @@ class GenericDocTest(unittest.TestCase):
         self.assertIn("I2C", filename, out)
 
 
+@integration
 class ApplyRenameTest(unittest.TestCase):
     def test_dry_run_does_not_touch_files(self):
         with tempfile.TemporaryDirectory() as tmp:

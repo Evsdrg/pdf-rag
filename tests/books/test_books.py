@@ -14,8 +14,10 @@ import sys
 import unittest
 from backend import books, document_contract
 from tests.fixtures import requires_books_source
+from tests.fixtures import integration
 
 
+@integration
 class BooksTests(unittest.TestCase):
     def setUp(self):
         self.temp=TemporaryDirectory()

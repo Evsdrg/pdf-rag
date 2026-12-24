@@ -14,6 +14,7 @@ from unittest.mock import patch
 from backend import books, books_lexicon
 from tests.fixtures import requires_books_source, REPO_ROOT
 import random
+from tests.fixtures import integration
 
 
 # books_natural_profile
@@ -63,6 +64,7 @@ class Fixture:
         return json.loads(result.stdout) if ok else result
 
 
+@integration
 @requires_books_source
 class NaturalProfileTests(unittest.TestCase):
     def setUp(self):
@@ -201,6 +203,7 @@ class NaturalProfileTests(unittest.TestCase):
         self.assertEqual(self.f.cli("search","自然语言 不存在","--category","literature",cid="words")["results"],[])
 
 
+@integration
 @requires_books_source
 class NaturalMCPTests(unittest.IsolatedAsyncioTestCase):
     async def test_actual_stdio_natural_word_profile_scope_and_read(self):
