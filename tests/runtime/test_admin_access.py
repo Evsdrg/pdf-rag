@@ -105,6 +105,22 @@ class AdminAccessTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/admin/access").json(),
                          {"mode": "unavailable", "available": False})
 
+    def test_manual_rest_route_trusted_without_legacy_admin_header(self):
+        config.ADMIN_AUTH_MODE = "trusted_local"
+        url = "/api/providers/lcsc/products/C1/archive/" + "a" * 64
+        with patch.object(main.manual_service, "preview",
+                          return_value={"schema_version": 2, "file": "fixture.pdf", "reused": False, "warnings": []}) as preview:
+            response = self.client.get(url)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["file"], "fixture.pdf")
+            config.MANUAL_ACCESS = "token"
+            config.MANUAL_TOKEN = FIXTURE_MANUAL
+            self.assertEqual(self.client.get(url).status_code, 403)
+            self.assertEqual(self.client.get(url, headers={"X-Admin-Token": FIXTURE_ADMIN}).status_code, 403)
+            preview.assert_called_once()
+            self.assertEqual(self.client.get(url, headers={"X-Manual-Token": FIXTURE_MANUAL}).status_code, 200)
+            self.assertEqual(preview.call_count, 2)
+
     def test_lifecycle_refuses_busy_ingestion(self):
         config.ADMIN_AUTH_MODE = "trusted_local"
         self.busy.return_value = True
