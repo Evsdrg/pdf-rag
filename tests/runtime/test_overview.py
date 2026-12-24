@@ -29,7 +29,7 @@ class OverviewTest(unittest.TestCase):
         self.enterContext(patch.multiple(config, PDF_ROOT=str(self.source), DB_PATH=str(self.db),
                                          EXTERNAL_ROOT=str(self.external), EXTERNAL_ROOTS_JSON='{}',
                                          SETTINGS_FILE=self.root / 'settings.json'))
-        self.enterContext(patch.dict(os.environ, {'INDEX_PROFILE': ''}))
+        self.enterContext(patch.dict(os.environ, {'INDEX_PROFILE': '', 'BOOKS_WEB_REGISTRY': ''}))
         self.enterContext(patch.object(overview, '_cached', None))
         self.enterContext(patch.object(overview, 'STATE_PATH', self.root / 'run_state.json'))
         self.enterContext(patch.object(ingest_lock, 'LOCK_FILE', self.root / 'ingest.lock'))
@@ -79,6 +79,16 @@ class OverviewTest(unittest.TestCase):
         self.assertEqual(data['storage']['index']['logical_bytes'], 0)
         self.assertEqual(data['providers'], [{'name': 'fixture', 'enabled': False}])
         self.assertFalse(self.db.exists(), 'overview must not initialize a missing index')
+
+    def test_collection_catalog_names_only_and_separate_counts(self):
+        with patch.object(overview.collection_service, "catalog", return_value={
+            "enabled": True, "available": True,
+            "collections": [{"id": "fixture-books", "index_dir": "/private/index", "root_count": 1}],
+        }):
+            data = self.get()
+        self.assertEqual(data["collections"], ["fixture-books"])
+        self.assertEqual(data["source"]["files"], 0)
+        self.assertNotIn("/private/index", json.dumps(data))
 
     def test_real_index_source_counts_storage_and_volume_deduplication(self):
         self.seed()

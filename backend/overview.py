@@ -15,7 +15,7 @@ from typing import Literal
 from fastapi import APIRouter, Response
 from pydantic import BaseModel, Field
 
-from . import config, doc_utils, index_profile, ingest_lock, library, provider_service
+from . import collection_service, config, doc_utils, index_profile, ingest_lock, library, provider_service
 
 TTL_SECONDS = 60
 MAX_ENTRIES = 100_000
@@ -94,6 +94,8 @@ class Overview(BaseModel):
     task: Task
     last_ingest: str | None
     providers: list[Source] | None
+    # Independent Books indices must not be mixed into datasheet counts.
+    collections: list[str] | None = None
     warnings: list[Warning] = Field(default_factory=list)
 
 
@@ -425,6 +427,15 @@ def sample() -> Overview:
     except Exception:
         providers = None
         _warn(warnings, "PROVIDERS_UNKNOWN", "数据源注册信息不可读。")
+    try:
+        catalog = collection_service.catalog()
+        collections = [row["id"] for row in catalog["collections"]] if catalog["available"] else (
+            None if catalog["enabled"] else [])
+        if collections is None:
+            _warn(warnings, "COLLECTIONS_UNKNOWN", "已配置独立书籍库，但登记信息暂不可读。")
+    except (collection_service.CollectionError, OSError, ValueError, KeyError, TypeError):
+        collections = None
+        _warn(warnings, "COLLECTIONS_UNKNOWN", "独立书籍库登记信息不可读。")
     history = library.read_ingest_history()
     task = _task()
     last = _date(history[-1].get("time")) if history else None
@@ -434,7 +445,8 @@ def sample() -> Overview:
                     missing_source_files=len(indexed_paths - source_paths) if comparable else None,
                     storage=Storage(source=source_bytes, index=index_bytes,
                                     volumes=list(volumes.rows.values()), volumes_complete=volumes.complete),
-                    task=task, last_ingest=last or task.finished_at, providers=providers, warnings=warnings)
+                    task=task, last_ingest=last or task.finished_at, providers=providers, collections=collections,
+                    warnings=warnings)
 
 
 # One computation per expiry in this process; concurrent HTTP callers share it.

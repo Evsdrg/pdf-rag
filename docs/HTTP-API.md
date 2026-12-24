@@ -105,6 +105,18 @@ GET /api/v2/grep?pattern=AT%2BMODE&match_mode=literal&files=A.md&files=B.pdf
 
 配置类别、优先级和生效时机见[配置说明](CONFIGURATION.md)。
 
+### 独立 Books Collection（只读，默认禁用）
+
+需在部署环境中登记可信 registry；见 [独立书籍库](BOOKS-COLLECTION.md)。各 endpoint 只接受逻辑 collection ID、源 ID、检索条件和版本绑定的游标/证据 ID，不接收本机路径。不会自动构建索引或调用模型。
+
+| 方法与路径 | 用途 |
+|---|---|
+| `GET /api/collections` | 已登记库和来源/能力的有界目录 |
+| `GET /api/collections/{cid}/status` | 该库的索引契约、版本、索引文档/块/大小、来源与格式统计 |
+| `GET /api/collections/{cid}/documents` | 条件过滤与版本绑定的游标分页 |
+| `GET /api/collections/{cid}/search` | 仅本地 FTS，显式启用且已登记时可选择精确/数值/图 fill-only |
+| `GET /api/collections/{cid}/read` | 按文档版本和 block ID 校验原件；失败不得引用旧文本 |
+
 ## 4. 索引任务
 
 | 方法与路径 | 用途 |

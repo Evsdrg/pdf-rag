@@ -41,6 +41,7 @@ export interface Overview {
   }
   last_ingest: string | null
   providers: { name: string; enabled: boolean }[] | null
+  collections?: string[] | null
   warnings: { code: string; message: string }[]
 }
 

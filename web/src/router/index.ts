@@ -8,6 +8,7 @@ const router = createRouter({
     { path: '/status', name: 'status', component: () => import('../views/IndexStatusView.vue') },
     { path: '/library', name: 'library', component: () => import('../views/LibraryView.vue') },
     { path: '/files', name: 'files', component: () => import('../views/FileListView.vue') },
+    { path: '/collections', name: 'collections', component: () => import('../views/CollectionsView.vue') },
     { path: '/search', name: 'search', component: () => import('../views/SearchView.vue') },
     { path: '/providers', name: 'providers', component: () => import('../views/ProvidersView.vue') },
     { path: '/settings', name: 'settings', component: () => import('../views/SettingsView.vue') },

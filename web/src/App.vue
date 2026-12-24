@@ -12,7 +12,7 @@ watch(() => route.fullPath, () => { menuOpen.value = false })
 // Group by tasks while preserving legacy hash route names and URLs.
 const menuGroups = [
   { label: '工作台', items: [{ label: '总览', name: 'overview' }, { label: '检索与证据', name: 'search' }] },
-  { label: '知识库', items: [{ label: '资料库统计', name: 'library' }, { label: '文档列表', name: 'files' }, { label: '数据源', name: 'providers' }] },
+  { label: '知识库', items: [{ label: '手册库统计', name: 'library' }, { label: '文档列表', name: 'files' }, { label: '独立知识库', name: 'collections' }, { label: '数据源', name: 'providers' }] },
   { label: '运维', items: [{ label: '任务与健康', name: 'status' }, { label: '配置中心', name: 'settings' }, { label: '备份与迁移', name: 'data' }] },
 ]
 

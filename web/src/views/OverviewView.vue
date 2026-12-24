@@ -77,7 +77,7 @@ const healthLabels = { ready: '全文索引就绪', degraded: '全文索引待�
       <div>
         <p class="rag-eyebrow">PDF-RAG · 本地知识库</p>
         <h1>总览</h1>
-        <p class="rag-muted">本地资料、索引和数据源概况。仅采集汇总，不调用上游模型或查询数据源。</p>
+        <p class="rag-muted">主手册库的资料、索引和占用概况；独立知识库单列登记信息。仅采集汇总，不调用上游模型或查询数据源。</p>
       </div>
       <n-button secondary :loading="loading" @click="refresh">刷新总览</n-button>
     </header>
@@ -94,7 +94,7 @@ const healthLabels = { ready: '全文索引就绪', degraded: '全文索引待�
         </n-alert>
         <div class="metrics">
           <n-card class="metric" size="small">
-            <span class="label">本地文档 · 源文件</span>
+            <span class="label">主手册库 · 源文件</span>
             <strong>{{ formatCount(snapshot.source.files, snapshot.source.status) }}</strong>
             <span class="detail">PDF {{ formatCount(snapshot.source.pdf, snapshot.source.status) }} · Markdown {{ formatCount(snapshot.source.markdown, snapshot.source.status) }}</span>
           </n-card>
@@ -166,8 +166,18 @@ const healthLabels = { ready: '全文索引就绪', degraded: '全文索引待�
               <router-link class="quick" to="/search"><strong>检索与证据</strong><span>搜索资料、阅读原文</span></router-link>
               <router-link class="quick" to="/files"><strong>文档列表</strong><span>按条件浏览本地索引</span></router-link>
               <router-link class="quick" to="/library"><strong>知识库统计</strong><span>类别、向量分区、历史</span></router-link>
+              <router-link class="quick" to="/collections"><strong>独立知识库</strong><span>按库查询、证据回读</span></router-link>
               <router-link class="quick" to="/data"><strong>备份与迁移</strong><span>配置、数据包及预检</span></router-link>
             </div>
+          </n-card>
+          <n-card title="已登记独立知识库" size="small">
+            <p v-if="snapshot.collections === null" class="rag-muted">登记信息暂不可读。</p>
+            <n-empty v-else-if="!snapshot.collections?.length" description="暂无已启用的独立知识库" size="small" />
+            <div v-else class="provider-list">
+              <n-tag v-for="cid in snapshot.collections" :key="cid" :bordered="false" size="small">{{ cid }}</n-tag>
+            </div>
+            <p class="rag-muted footnote">独立索引的文档与占用不计入主手册库；进入各库查看状态和索引数据量。</p>
+            <router-link class="rag-link" to="/collections">查看独立知识库 →</router-link>
           </n-card>
         </div>
       </template>

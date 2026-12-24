@@ -9,7 +9,7 @@
 | [阶段一实施与迁移边界](IMPLEMENTATION-PHASE1.md) | 现有 datasheet 与独立书籍库的兼容边界、验收、后续阶段 |
 | [Document/Locator](DOCUMENT-CONTRACT.md) | 静态解析、格式范围、分块与证据定位 |
 | [FTS-only 索引模式](FTS-ONLY.md) | 零模型入库、读写与安全选项 |
-| [书籍 Collection](BOOKS-COLLECTION.md) | 独立书籍库配置、CLI 和只读 MCP |
+| [书籍 Collection](BOOKS-COLLECTION.md) | 独立书籍库配置、CLI、只读 MCP 与可选 Web REST |
 | [Books 检索增强](BOOKS-LEXICAL-ENHANCEMENTS.md) | 自然问句、可选词典、精确标识符与数量约束的选用、MCP及兼容边界 |
 | [Books 词法 profile](books-lexical-profiles.md) | natural 查询、词典契约与独立分库 |
 | [技术标识符侧车](books-exact.md) | 严格标识符与有界构建 |
@@ -26,6 +26,7 @@
 | [uv 裸机部署](DEPLOY-UV.md) | Linux/NAS、Windows x64（试行）安装启动、回退与本地 OCR 环境 |
 | [Docker Compose 部署](DEPLOY-DOCKER.md) | Linux/NAS、Windows WSL2、挂载/权限/命名卷、升级和回滚 |
 | [配置说明](CONFIGURATION.md) | 配置来源与优先级、密钥边界、模型切换、OCR 与并发生效时机 |
+| [数据源插件配置](PROVIDER-CONFIGURATION.md) | Provider 能力、归档兼容、受限的请求及缓存预算 |
 | [pi 接入](../clients/pi/pdf-rag-pi/README.md) | pi 扩展安装、能力范围和离线适配测试 |
 
 ## 接口与运维
