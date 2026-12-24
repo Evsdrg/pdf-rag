@@ -31,9 +31,21 @@ uv sync
 uv run run_backend.py
 ```
 
-Docker Compose 则在准备 `.env` 后运行：
+Docker Compose 部署时，先在项目根目录的 `.env` 中设置以下路径和参数。已有实例保留原来的宿主机目录、端口和运行用户。
+
+```dotenv
+MANUALS_HOST_DIR=../manuals
+PDF_ROOT=/manuals
+PDF_RAG_PORT=8100
+PDF_RAG_USER=1000:1000
+PDF_RAG_IMAGE=pdf-rag:latest
+```
+
+Compose 默认读取 `.env`，容器也将它挂载到 `/app/.env`。若另用 `.env.compose` 做插值，每次命令都要显式加 `docker compose --env-file .env.compose`，容器内配置仍来自 `.env`。先确认手册目录存在，创建可写的运行目录，再启动。
 
 ```bash
+mkdir -p index.lance parsed logs data
+docker compose config --quiet
 docker compose up -d --build
 docker compose ps
 ```
@@ -50,7 +62,18 @@ EXTERNAL_ROOTS_JSON='{"nas":"/mnt/manuals-ext"}'
 
 管理员在「配置中心 → 手册归档 → 存储位置」选择 `nas`，填相对前缀 `研发/手册`，得到逻辑路径 `external/@roots/nas/研发/手册/…`。不在 Web 登记磁盘路径；根缺失不回退到 `default`。迁移时[另备份映射和归档规则](docs/OPERATIONS.md#3-数据包迁移)。
 
-更新代码时重建镜像，再 `docker compose up -d --pull never`。不要用代码同步命令覆盖 `.env`、`data/`、`index.lance/`、日志或手册目录。
+升级前确认没有正在执行的入库或维护任务。修改前端时用 Node.js 24 在 `web/` 中运行 `pnpm install --frozen-lockfile` 和 `pnpm build`，将 `web/dist` 与源码一起提交。Docker 构建直接复制该目录。以下命令适用于已有的单容器 Git 部署，在原 Compose 项目目录执行。
+
+```bash
+rev=$(git rev-parse --short HEAD)
+docker compose config --quiet &&
+docker image tag "$(docker inspect -f '{{.Image}}' pdf-rag)" "pdf-rag:before-$rev" &&
+docker compose build --build-arg VCS_REF="$(git rev-parse HEAD)" pdf-rag &&
+docker compose up -d --no-build --pull never pdf-rag
+docker compose ps
+```
+
+若新容器启动失败，检查 `docker compose logs --tail 100 pdf-rag`。本次升级未变更数据格式时，可在同一终端运行 `PDF_RAG_IMAGE="pdf-rag:before-$rev" docker compose up -d --no-build --pull never pdf-rag` 回退镜像。不要用代码同步命令覆盖 `.env`、`data/`、`index.lance/`、日志或手册目录。
 
 ### 2.2 验证
 

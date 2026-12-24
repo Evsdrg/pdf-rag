@@ -1,6 +1,5 @@
-# pdf-rag 后端(含 Web UI) + MCP 服务共用镜像。
-# pdf/ parsed/ index.lance/ 三份(共约 620MB)不进镜像 —— 由 compose bind mount
-# 提供,镜像只含代码与依赖(~400MB),升级代码不必动数据。
+# Web、REST 和 MCP 共用镜像。修改前端后先在 web/ 下执行 pnpm build。
+# 配置和运行数据由 Compose 挂载，构建上下文由 .dockerignore 限定。
 FROM python:3.14-slim
 
 # 中文路径/文件名必需:slim 默认 POSIX locale 会让文件系统编码退化为 ASCII
@@ -21,6 +20,9 @@ COPY backend/ backend/
 COPY web/dist/ web/dist/
 COPY tools/ tools/
 COPY server.py run_backend.py ./
+
+ARG VCS_REF=local
+LABEL org.opencontainers.image.revision=$VCS_REF
 
 # 构建端 umask 可能为 077；非 root 用户也必须能导入子包、读取前端资源。
 # 仅处理镜像内的应用文件，不改数据卷。守护进程仍需在 /app 下创建锁。
