@@ -51,6 +51,7 @@ GET /api/v2/grep?pattern=AT%2BMODE&match_mode=literal&files=A.md&files=B.pdf
 | 方法与路径 | 主要参数 | 用途 |
 |---|---|---|
 | `GET /api/providers` | 无 | 对应 `pdf_rag_list_providers`，列出 `name/enabled/capabilities` 与顶层 `manual_access`，不访问上游 |
+| `GET /api/providers/plugins` | 无 | 已注册网站插件的公开信息、启用状态、能力与数字预算；不访问上游、不探测可达性、不包含密钥 |
 | `GET /api/providers/archive-options` | 手册权限；`limit` 1–100（默认 50）、`cursor` | 对应 `pdf_rag_archive_options`，每页返回 `default_location`、位置 ID 数组 `locations`，仅 `categories[{id,primary,secondary}]` 分页；不返回根、前缀、厂家、补录或规则映射 |
 | `GET /api/providers/{provider}/search` | `query`、`limit`（1–30，默认 30）、`page`、`sort`、`stock` | 按需查商品候选，不自动选第一项。兼容旧请求，默认不限现货 |
 | `GET /api/providers/{provider}/catalogs` | `match`、`leaf`、`limit`（默认 30，最大 100）、`cursor` | 商城分类、完整路径与 `catalog_id`；与本地手册类别不同 |
