@@ -41,6 +41,7 @@
 | 文档 | 只负责什么 |
 |---|---|
 | [架构设计](ARCHITECTURE.md) | 分层、检索/索引流水线、设计理由与关键不变量；改代码前先读 |
+| [前后端能力对齐与总览页开发计划](FRONTEND-BACKEND-REFRESH-PLAN-2026-12-24.md) | 总览、配置职责、Provider、证据查询与独立知识库的界面和接口实施顺序 |
 | [向量分区](VECTOR-PARTITION.md) | 向量存储契约、覆盖率、多模型选择和迁移设计 |
 | [工具入口与执行边界](../tools/README.md) | 区分默认可能调用模型、强制离线验证、仅准备输入和写索引维护；不批量执行工具 |
 | [评测与实验记录](BENCHMARKS.md) | 带环境、样本与日期约束的基线、性能、否定性实验；证据效率阶段按离线验证收尾 |
@@ -79,4 +80,3 @@
 - 运行 `python -B -m unittest tests.runtime.test_docs` 核对路由、工具和配置数量，再用 `python -B tools/check_docs.py` 检查跟踪文档的链接和跟踪文件中的敏感信息。
 - `.env` 只保存本机配置与密钥；`.env.example` 只保留示例。手册、索引、运行数据和内部运维记录不提交。发布源码以 `git archive HEAD` 为准。
 
-- [前后端能力对齐与总览页开发计划](FRONTEND-BACKEND-REFRESH-PLAN-2026-12-24.md)
