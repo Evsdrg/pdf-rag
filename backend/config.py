@@ -55,7 +55,8 @@ EMBED_API_KEY = os.getenv("EMBED_API_KEY", "")
 # 但密钥绝不进 —— 与 EMBED_API_KEY 同一条边界。
 OCR_API_KEY = os.getenv("OCR_API_KEY", "")
 
-# 管理接口令牌:为空时 /api/admin/* 全部返回 403(默认关闭)
+# 管理权限默认令牌模式；可信自用实例可显式启用 trusted_local。
+ADMIN_AUTH_MODE = os.getenv("ADMIN_AUTH_MODE", "token").strip().lower()
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
 
 # 单份附件的权限独立于管理操作；空模式兼容只配置 ADMIN_TOKEN 的旧部署。

@@ -1,4 +1,3 @@
-import hmac
 import json
 import os
 import subprocess
@@ -20,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from . import (agent_api, agent_routes, api_models, archive_layout, archive_rules, bundle, collection_routes, config, doc_utils, document_import,
                index_profile, ingest_lock, library, log_filters, manual_access, manual_service, provider_routes,
                provider_service, retrieval, vecstore)
+from . import admin_access
 from .file_guard import data_guard
 from .overview import active_ingest, router as overview_router
 from .providers.legacy import LEGACY_C_ID_PROVIDER
@@ -92,6 +92,11 @@ class SelectiveGZip:
 
 
 app.add_middleware(SelectiveGZip)
+
+
+# Trusted mode's existing config/index/package writes also need CSRF protection.
+# This is not full-site authentication; the network remains the boundary.
+app.add_middleware(admin_access.BrowserGuard)
 if _mcp_subapp is not None:
     # 挂在 / 静态资源之前注册:Starlette 按注册顺序匹配,否则被 StaticFiles 吞掉
     app.mount(config.MCP_PATH, _mcp_subapp)
@@ -296,6 +301,7 @@ def get_config() -> dict:
         "model_max_concurrency": config.MODEL_MAX_CONCURRENCY,
         "model_queue_timeout": config.MODEL_QUEUE_TIMEOUT,
         "mcp_inproc": config.MCP_INPROC,
+        "admin_access": admin_access.public_policy(),
         "providers": provider_service.deployment_summary(),
         "credentials": {
             "embed": bool(config.EMBED_API_KEY), "ocr": bool(config.OCR_API_KEY),
@@ -546,7 +552,7 @@ def get_pdf(
 
 # ---------- 管理接口:自行重启 / 关闭 ----------
 # 用途:进程被其他会话/终端占用(无法从外部 kill)时,通过 HTTP 让后端自己退出。
-# 鉴权:X-Admin-Token 头必须等于 .env 的 ADMIN_TOKEN;未配置令牌时接口一律 403。
+# 默认令牌鉴权；部署者可显式选择可信自用模式。
 
 def _supervised() -> bool:
     """本进程是否由 run_backend.py 守护拉起(守护会给子进程注入 BACKEND_DAEMON_PID)。
@@ -558,16 +564,22 @@ def _supervised() -> bool:
     return pid.isdigit() and ingest_lock.pid_alive(int(pid))
 
 
-def _require_admin(token: str) -> None:
-    if not config.ADMIN_TOKEN or not hmac.compare_digest(token, config.ADMIN_TOKEN):
-        raise HTTPException(403, "forbidden")
+@app.get("/api/admin/access")
+def get_admin_access(response: Response) -> dict:
+    """公开非敏感管理模式，使 UI 不要求不必要的令牌。"""
+    response.headers["Cache-Control"] = "no-store"
+    return admin_access.public_policy()
+
+
+def _require_admin(token: str, request: Request | None = None) -> None:
+    admin_access.require(token, request)
 
 
 @app.post("/api/providers/{provider}/sync")
 def sync_provider_documents(provider: str,
-                            x_admin_token: Annotated[str, Header()] = "") -> dict:
+                            x_admin_token: Annotated[str, Header()] = "", request: Request = None) -> dict:
     """同步外部手册目录（不触碰普通手册），并非在线刷新商品。"""
-    _require_admin(x_admin_token)
+    _require_admin(x_admin_token, request)
     try:
         document_import.require_capability(provider, "sync")
         ingest_lock.spawn([], module="backend.external_ingest")
@@ -607,9 +619,9 @@ ManualHeader = Annotated[str, Header(alias=manual_access.policy().header or 'X-M
 
 
 @app.get('/api/admin/archive')
-def get_archive_rules(x_admin_token: Annotated[str, Header()] = '') -> dict:
+def get_archive_rules(x_admin_token: Annotated[str, Header()] = '', request: Request = None) -> dict:
     """只返回已登记存储根的名称，不公开主机绝对路径。"""
-    _require_admin(x_admin_token)
+    _require_admin(x_admin_token, request)
     try:
         return {'roots': list(doc_utils.external_roots()), 'rules': archive_rules.load().model_dump()}
     except (ValueError, OSError):
@@ -617,9 +629,9 @@ def get_archive_rules(x_admin_token: Annotated[str, Header()] = '') -> dict:
 
 
 @app.put('/api/admin/archive')
-def put_archive_rules(payload: archive_rules.Rules, x_admin_token: Annotated[str, Header()] = '') -> dict:
+def put_archive_rules(payload: archive_rules.Rules, x_admin_token: Annotated[str, Header()] = '', request: Request = None) -> dict:
     """更新新文件的归档策略和厂家检索关系，不改动存量文件。"""
-    _require_admin(x_admin_token)
+    _require_admin(x_admin_token, request)
     try:
         archive_rules.save(payload)
         return {'roots': list(doc_utils.external_roots()), 'rules': payload.model_dump()}
@@ -639,9 +651,9 @@ class ArchiveDirectories(BaseModel):
 
 
 @app.post('/api/admin/archive/directories')
-def archive_directories(payload: ArchiveDirectories, x_admin_token: Annotated[str, Header()] = '') -> dict:
+def archive_directories(payload: ArchiveDirectories, x_admin_token: Annotated[str, Header()] = '', request: Request = None) -> dict:
     """预建选定分类，仅显式传 catalog_ids 时读取商城分类，不创建厂家目录。"""
-    _require_admin(x_admin_token)
+    _require_admin(x_admin_token, request)
     if not 1 <= len(payload.category_ids) + len(payload.catalog_ids) <= 2000:
         raise HTTPException(422, '请选择 1–2000 个预设或来源分类')
     try:
@@ -729,9 +741,11 @@ def _exit_soon(code: int) -> None:
 
 
 @app.post("/api/admin/restart")
-def admin_restart(x_admin_token: Annotated[str, Header()] = "") -> dict:
+def admin_restart(x_admin_token: Annotated[str, Header()] = "", request: Request = None) -> dict:
     """重启后端:有守护监管时退出后由守护拉起,否则自行派生守护再退出。"""
-    _require_admin(x_admin_token)
+    _require_admin(x_admin_token, request)
+    if ingest_lock.busy(ingest_lock.LOCK_FILE):
+        raise HTTPException(409, "索引任务进行中，暂不能重启")
     supervised = _supervised()
     if not supervised:
         _spawn_daemon()
@@ -740,9 +754,11 @@ def admin_restart(x_admin_token: Annotated[str, Header()] = "") -> dict:
 
 
 @app.post("/api/admin/shutdown")
-def admin_shutdown(x_admin_token: Annotated[str, Header()] = "") -> dict:
+def admin_shutdown(x_admin_token: Annotated[str, Header()] = "", request: Request = None) -> dict:
     """关闭后端并以 rc=0 退出,守护进程收到后不再重启。"""
-    _require_admin(x_admin_token)
+    _require_admin(x_admin_token, request)
+    if ingest_lock.busy(ingest_lock.LOCK_FILE):
+        raise HTTPException(409, "索引任务进行中，暂不能关闭")
     _exit_soon(0)
     return {"ok": True, "action": "shutdown"}
 

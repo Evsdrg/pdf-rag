@@ -42,7 +42,8 @@
 | `OCR_API_KEY` | 远程 OCR 凭据，只在环境层 |
 | `MANUAL_ACCESS` | 留空自动选择或显式 `trusted` / `token`，见下表。仅用于归档选项、预览、仅下载和单附件导入（含重试） |
 | `MANUAL_TOKEN` / `MANUAL_TOKEN_HEADER` | 独立手册令牌和可选专用头名，默认 `X-Manual-Token`；配置后重启 |
-| `ADMIN_TOKEN` | `/api/admin/*`（含归档规则和预建目录）与 Provider 全量同步要求 `X-Admin-Token`；未配置或令牌不符返回 403。不是全站鉴权 |
+| `ADMIN_AUTH_MODE` | 默认 `token`；明确设 `trusted_local` 后管理员功能免令牌。未知值拒绝管理接口，不能在 Web 修改 |
+| `ADMIN_TOKEN` | 在 `token` 管理模式下，归档规则、预建目录、重启关闭及 Provider 全量同步要求 `X-Admin-Token`；未配置或令牌不符返回 403。不是全站鉴权 |
 | `MCP_MANUAL_BACKEND` | 只用于独立 MCP 的手册委托。跨容器指定唯一后端服务源地址，如 `http://pdf-rag:8100`，不含路径、凭据、查询或片段 |
 | `MCP_INPROC` / `MCP_PATH` | 默认 `1`，与后端同进程挂载 `/mcp`；设 `0` 只取消挂载，不自动拉起独立服务 |
 | `MCP_TRANSPORT` / `MCP_HOST` / `MCP_PORT` | 独立 `server.py` 默认 `stdio`；选择 `http` 时默认监听 `0.0.0.0:8101` |
@@ -51,12 +52,18 @@
 
 `.env.example` 是示例，不是所有部署都应照抄的服务契约。完整可调项及范围以 Web 配置中心和 `backend/config.py` 注册表为准。
 
+### 自用管理模式
+
+仅在受控本机、可信 LAN 或有可靠入口认证的环境中设 `ADMIN_AUTH_MODE=trusted_local`，重启服务。Web 自动隐藏管理员令牌输入，支持归档规则、目录预建、数据源同步及设置页高级服务操作；所有能直连该实例的客户端都能调用管理接口。不要发布公网端口，也不要把任意转发头、客户端 IP 或浏览器来源检查当作身份认证。可信模式拒绝跨站 API 写操作和跨站管理请求；原生客户端无浏览器来源头仍允许访问。反向代理应传递原始 Host 并配置正确的外部 HTTPS 协议，不允许任意 Host；绑定可信 IP/防火墙/入口认证仍是必需的安全边界。
+
+`ADMIN_AUTH_MODE` 不可由 Web 设置、配置导入或数据包改变。单份手册仍遵守显式的独立 `MANUAL_ACCESS` 策略；可信管理模式仅取消未显式配置手册策略时因旧 `ADMIN_TOKEN` 产生的兼容鉴权。恢复 `ADMIN_AUTH_MODE=token` 并重启即可恢复原管理令牌模式。关闭/重启动作保留确认，索引任务占用时拒绝；Docker 自动重启策略可能在请求关闭后重新拉起服务。
+
 ### 单份手册的访问权限
 
 | 配置 | 手册权限 |
 |---|---|
-| 全部留空 | `trusted`，不发送令牌。**从旧版升级后，原本因未配管理员令牌被拒绝的单附件操作会开放** |
-| 仅设置 `ADMIN_TOKEN`，未配置手册策略 | 兼容模式，仍以 `X-Admin-Token` 校验管理员令牌 |
+| 全部留空或可信管理模式未显式配置手册策略 | `trusted`，不发送令牌。**从旧版升级后，原本因未配管理员令牌被拒绝的单附件操作会开放** |
+| 仅设置 `ADMIN_TOKEN`，未配置手册策略，且非可信管理模式 | 兼容模式，仍以 `X-Admin-Token` 校验管理员令牌 |
 | 显式 `MANUAL_ACCESS=trusted`，手册令牌和头名留空 | 即便启用管理员令牌，手册操作也免令牌 |
 | 设置独立 `MANUAL_TOKEN`，模式留空或设为 `token` | 客户端发送一次配置的 `X-Manual-Token`（或自定义头），不再用管理头替代 |
 

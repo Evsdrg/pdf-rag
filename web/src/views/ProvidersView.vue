@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onScopeDispose, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { NAlert, NButton, NCard, NCheckbox, NCollapse, NCollapseItem, NDescriptions, NDescriptionsItem,
   NEmpty, NInput, NSelect, NSpace, NSpin, NTable, NTag, useMessage } from 'naive-ui'
-import { getProviders, providerExternalUrl, syncProviderDocuments, type ProviderDocumentKind,
+import { getAdminAccess, getProviders, providerExternalUrl, syncProviderDocuments, type AdminAccess, type ProviderDocumentKind,
   type ProviderInfo, type ProviderSort, type ProviderSummary } from '../api'
 import ProviderFilters from '../components/ProviderFilters.vue'
 import { newProviderFilter, providerConditions } from '../composables/useProviderFilters'
@@ -11,6 +11,7 @@ import { useProviderArchive, useProviderSearch } from '../composables/useProvide
 
 const message = useMessage()
 const router = useRouter()
+const route = useRoute()
 const query = ref('')
 const sources = ref<ProviderInfo[]>([])
 const providers = computed(() => sources.value.map(({ name, enabled }) => ({
@@ -20,6 +21,10 @@ const products = useProviderSearch(message)
 const { provider, result, candidates, hasMore, selected, localQuery, searching, selecting, importing, downloading, refreshing,
   search, clearSearch, turnPage, lookupLocal, selectProduct, importDocument, downloadDocument, refreshLocalDocuments } = products
 const adminToken = ref('')
+const adminAccess = ref<AdminAccess>()
+const adminTrusted = computed(() => adminAccess.value?.mode === 'trusted_local' && adminAccess.value.available)
+const adminReady = computed(() => !!adminAccess.value?.available && (adminTrusted.value || !!adminToken.value.trim()))
+const syncing = ref(false)
 watch(provider, () => { adminToken.value = '' }, { flush: 'sync' })
 onScopeDispose(() => { adminToken.value = '' })
 const source = computed(() => sources.value.find((item) => item.name === provider.value))
@@ -98,28 +103,41 @@ async function viewProduct(item: ProviderSummary, localOnly = false) {
   productPanel.value?.scrollIntoView({ block: 'nearest' })
 }
 
+function selectRequestedProvider() {
+  const requested = route.query.provider
+  if (typeof requested === 'string' && sources.value.some(item => item.name === requested)) {
+    provider.value = requested
+    return true
+  }
+  return false
+}
+watch(() => route.query.provider, selectRequestedProvider)
+
 async function loadProviders() {
   try {
     const result = await getProviders()
     manualAccess.value = result.manual_access
     sources.value = result.providers
     const preferred = sources.value.find((item) => item.enabled) ?? sources.value[0]
-    if (!source.value?.enabled && preferred) provider.value = preferred.name
+    if (!selectRequestedProvider() && !source.value && preferred) provider.value = preferred.name
   } catch (e) {
     message.error(`读取数据源失败:${(e as Error).message}`)
   }
 }
 loadProviders()
+void getAdminAccess().then(access => { adminAccess.value = access }).catch(error => message.error('读取管理权限失败：' + (error as Error).message))
 
 async function syncDocuments() {
-  if (!adminToken.value.trim()) return message.warning('同步索引需要填写 ADMIN_TOKEN')
+  if (!adminReady.value || syncing.value) return
   const source = provider.value
+  if (!window.confirm(`启动 ${source} 全量外部手册同步？这可能消耗 CPU、存储及模型请求额度。`)) return
+  syncing.value = true
   try {
-    await syncProviderDocuments(source, adminToken.value)
+    await syncProviderDocuments(source, adminToken.value, adminAccess.value)
     message.success(`已启动 ${source} 外部手册目录同步`)
   } catch (e) {
     message.error(`${source} 同步失败:${(e as Error).message}`)
-  }
+  } finally { syncing.value = false }
 }
 
 function searchLocal() {
@@ -168,9 +186,11 @@ function searchLocal() {
       <n-collapse v-if="supports('sync')">
         <n-collapse-item title="管理员操作 · 同步外部手册索引" name="sync">
           <n-space align="center" wrap>
-            <n-input v-model:value="adminToken" type="password" show-password-on="click" clearable placeholder="同步专用 ADMIN_TOKEN"
+            <n-input v-if="adminAccess?.mode === 'token' && adminAccess.available" v-model:value="adminToken" type="password" show-password-on="click" clearable placeholder="同步专用 ADMIN_TOKEN"
               :input-props="{ autocomplete: 'off', 'aria-label': '同步管理令牌' }" style="width: 310px" />
-            <n-button secondary :disabled="!source?.enabled || !adminToken.trim()" @click="syncDocuments">同步外部手册索引</n-button>
+            <span v-if="adminTrusted" class="access-note">可信自用</span>
+            <span v-else-if="adminAccess && !adminAccess.available" class="access-note">管理权限未配置</span>
+            <n-button secondary :loading="syncing" :disabled="!source?.enabled || !adminReady" @click="syncDocuments">同步外部手册索引</n-button>
           </n-space>
         </n-collapse-item>
       </n-collapse>

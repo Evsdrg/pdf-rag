@@ -1,9 +1,10 @@
 import { computed, ref, shallowRef, watch } from 'vue'
-import { archiveDirectories, getArchive, saveArchive, type ArchiveConfig, type ArchiveDirectories } from '../api.ts'
+import { archiveDirectories, getArchive, saveArchive, type AdminAccess, type ArchiveConfig, type ArchiveDirectories } from '../api.ts'
 import { archiveForm, archiveRules, checkArchiveConfig, relativePath, type ArchiveForm } from '../archive.ts'
 
 export function useArchiveSettings() {
   const token = ref('')
+  const adminAccess = shallowRef<AdminAccess>()
   const config = shallowRef<ArchiveConfig>()
   const draft = ref<ArchiveForm>()
   const busy = ref<'' | 'load' | 'save' | 'preview' | 'create'>('')
@@ -48,8 +49,8 @@ export function useArchiveSettings() {
     notice.value = error.value = ''
     try {
       const result = action === 'load'
-        ? await getArchive(token.value)
-        : await saveArchive(token.value, archiveRules(draft.value!, config.value!.roots))
+        ? await getArchive(token.value, undefined, adminAccess.value)
+        : await saveArchive(token.value, archiveRules(draft.value!, config.value!.roots), adminAccess.value)
       config.value = checkArchiveConfig(result)
       revert()
       if (action === 'save') notice.value = '已保存归档规则'
@@ -68,7 +69,7 @@ export function useArchiveSettings() {
     error.value = notice.value = ''
     directories.value = undefined
     try {
-      const result = await archiveDirectories(token.value, target.location, target.ids, preview, target.catalogs, target.provider)
+      const result = await archiveDirectories(token.value, target.location, target.ids, preview, target.catalogs, target.provider, adminAccess.value)
       if (selection.value !== target) return
       if (result.directories.some(path => !relativePath(path))) throw new Error('未收到有效的相对目录，请检查服务端配置')
       if (preview) directories.value = result
@@ -80,6 +81,6 @@ export function useArchiveSettings() {
     }
   }
 
-  return { token, config, draft, busy, dirty, error, notice, apply, revert, close,
+  return { token, adminAccess, config, draft, busy, dirty, error, notice, apply, revert, close,
     location, categoryIds, catalogIds, catalogProvider, selection, directories, prepare }
 }

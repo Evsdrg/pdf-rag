@@ -5,17 +5,23 @@ import { NAlert, NButton, NCheckbox, NCheckboxGroup, NCollapse, NCollapseItem, N
 import { categoryOptions, locationOptions, newArchiveId } from '../../archive'
 import { useArchiveSettings } from '../../composables/useArchiveSettings'
 import { useProviderCatalogs } from '../../composables/useProviderFilters'
-import { getProviders, type ProviderInfo } from '../../api'
+import { getAdminAccess, getProviders, type ProviderInfo } from '../../api'
 
 const emit = defineEmits<{ dirty: [value: boolean] }>()
-const { token, config, draft, busy, dirty, error, notice, apply, close, revert,
+const { token, adminAccess, config, draft, busy, dirty, error, notice, apply, close, revert,
   location, categoryIds, catalogIds, catalogProvider, selection, directories, prepare } = useArchiveSettings()
 const providers = ref<ProviderInfo[]>([])
+const trusted = computed(() => adminAccess.value?.mode === 'trusted_local' && adminAccess.value.available)
+const adminReady = computed(() => !!adminAccess.value?.available && (trusted.value || !!token.value.trim()))
 const sources = computed(() => providers.value.map(({ name }) => ({ label: name, value: name })))
 const catalogSources = computed(() => providers.value.filter(row => row.enabled && row.capabilities?.includes('catalogs'))
   .map(({name}) => ({label: name, value: name})))
 const { match, options, cursor, loading, error: catalogError, load } = useProviderCatalogs(() => catalogProvider.value)
 onMounted(async () => {
+  try {
+    adminAccess.value = await getAdminAccess()
+    if (trusted.value) await apply('load')
+  } catch (e) { error.value = '未能加载管理权限：' + (e as Error).message }
   try { providers.value = (await getProviders()).providers; catalogProvider.value = catalogSources.value[0]?.value ?? '' }
   catch (e) { error.value = '未能加载数据源列表：' + (e as Error).message }
 })
@@ -44,14 +50,16 @@ function addCategory() {
     <div class="access">
       <div>
         <h3>手册归档</h3>
-        <p>目录规则只影响新导入，厂家别名和归属修正也可用于查找旧手册。管理令牌不写入本地存储。</p>
+        <p>目录规则只影响新导入，厂家别名和归属修正也可用于查找旧手册。</p>
       </div>
       <n-space align="center" size="small">
-        <n-input v-if="!config" v-model:value="token" type="password" show-password-on="click" :disabled="!!busy"
+        <n-input v-if="!config && adminAccess?.mode === 'token' && adminAccess.available" v-model:value="token" type="password" show-password-on="click" :disabled="!!busy"
           placeholder="ADMIN_TOKEN" :input-props="{ autocomplete: 'off', 'aria-label': '归档管理令牌' }" @keyup.enter="apply('load')" />
-        <n-button :type="config ? 'default' : 'primary'" :loading="busy === 'load'" :disabled="dirty || !!busy || !token.trim()"
+        <n-button :type="config ? 'default' : 'primary'" :loading="busy === 'load'" :disabled="dirty || !!busy || !adminReady"
           @click="apply('load')">{{ config ? '重新加载' : '加载归档规则' }}</n-button>
-        <n-button v-if="config" :disabled="dirty || !!busy" @click="close">清除令牌</n-button>
+        <n-button v-if="config && !trusted" :disabled="dirty || !!busy" @click="close">清除令牌</n-button>
+        <span v-if="trusted" class="rag-muted">可信自用</span>
+        <span v-else-if="adminAccess && !adminAccess.available" class="rag-muted">管理权限未配置</span>
       </n-space>
     </div>
     <template v-if="draft && config">

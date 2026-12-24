@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { NAlert, NButton, NCollapse, NCollapseItem, NEmpty, NInput, NPopconfirm, NSpin, NSwitch, NTabPane, NTabs, NTag, useMessage } from 'naive-ui'
+import AdminLifecycle from '../components/settings/AdminLifecycle.vue'
 import ArchiveSettings from '../components/settings/ArchiveSettings.vue'
 import SettingField from '../components/settings/SettingField.vue'
 import { commonNames, matchesSetting, sectionOf, sections } from '../components/settings/catalog'
@@ -161,8 +162,8 @@ onBeforeRouteLeave(() => !hasDraft.value || window.confirm('有未保存的配�
     <NTabPane name="archive" :tab="archiveDirty ? '手册归档（未保存）' : '手册归档'" display-directive="show:lazy">
       <ArchiveSettings @dirty="archiveDirty = $event" />
     </NTabPane>
-    <NTabPane name="deployment" tab="部署状态（只读）">
-      <NAlert type="info">这些设置由部署环境决定，Web 不提供写入入口。只展示逻辑根名和凭据是否已配置，不显示物理路径、密钥或令牌。</NAlert>
+    <NTabPane name="deployment" tab="部署与管理">
+      <NAlert type="info">部署状态由运行环境决定，不提供写入入口。只展示逻辑根名和凭据是否已配置，不显示物理路径、密钥或令牌。</NAlert>
       <dl v-if="payload?.deployment" class="deployment-status">
         <dt>索引模式</dt><dd>{{ payload.deployment.index_profile }}</dd>
         <dt>外部存储根</dt><dd>{{ payload.deployment.external_roots?.join('、') || '未知（请检查部署配置）' }}</dd>
@@ -171,10 +172,11 @@ onBeforeRouteLeave(() => !hasDraft.value || window.confirm('有未保存的配�
         <dt>MCP 进程</dt><dd>{{ payload.deployment.mcp_inproc ? '内嵌' : '独立部署' }}</dd>
         <dt>嵌入／重排凭据</dt><dd>{{ payload.deployment.credentials.embed ? '已配置' : '未配置' }}</dd>
         <dt>OCR 凭据</dt><dd>{{ payload.deployment.credentials.ocr ? '已配置' : '未配置' }}</dd>
-        <dt>管理员令牌</dt><dd>{{ payload.deployment.credentials.admin ? '已配置' : '未配置' }}</dd>
+        <dt>管理模式</dt><dd>{{ payload.deployment.admin_access?.mode === 'trusted_local' ? '可信自用（免令牌）' : payload.deployment.admin_access?.mode === 'unavailable' ? '配置无效' : payload.deployment.credentials.admin ? '令牌模式' : '未配置令牌' }}</dd>
         <dt>独立手册令牌</dt><dd>{{ payload.deployment.credentials.manual ? '已配置' : '未配置' }}</dd>
       </dl>
       <NEmpty v-else description="当前后端未提供部署状态" />
+      <AdminLifecycle :disabled="hasDraft || saving" />
       <NCollapse v-if="payload?.deployment?.providers?.length" class="advanced">
         <NCollapseItem name="provider-budgets" title="数据源部署预算（修改环境后重启）">
           <section v-for="provider in payload.deployment.providers" :key="provider.name">

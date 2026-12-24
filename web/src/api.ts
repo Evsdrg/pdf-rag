@@ -337,6 +337,35 @@ export interface ConfigSpec {
   automatic_workers?: number
 }
 
+export type AdminAccess = { mode: 'token' | 'trusted_local' | 'unavailable'; available: boolean }
+export function normalizeAdminAccess(value: unknown): AdminAccess {
+  if (value && typeof value === 'object' && 'mode' in value && 'available' in value
+      && typeof value.available === 'boolean' && (value.mode === 'trusted_local' || value.mode === 'token')) {
+    return { mode: value.mode, available: value.available }
+  }
+  return { mode: 'unavailable', available: false }
+}
+export async function getAdminAccess(): Promise<AdminAccess> {
+  // Legacy backends lack this endpoint: preserve their token-only behavior.
+  const response = await fetch(BASE + '/admin/access', { mode: 'same-origin', redirect: 'error', cache: 'no-store' })
+  if (response.status === 404) return { mode: 'token', available: true }
+  if (!response.ok) throw await apiError(response)
+  return normalizeAdminAccess(await response.json())
+}
+function adminHeaders(token: string, access: AdminAccess | undefined, requiredMessage: string): Record<string, string> {
+  if (access && (!access.available || access.mode === 'unavailable')) throw new Error('管理功能不可用，请检查部署配置')
+  if (access?.mode === 'trusted_local') return {}
+  if (!token.trim()) throw new Error(requiredMessage)
+  return { 'X-Admin-Token': token }
+}
+export async function adminLifecycle(action: 'restart' | 'shutdown', token: string, access?: AdminAccess) {
+  if (action !== 'restart' && action !== 'shutdown') throw new Error('不支持的管理操作')
+  const response = await protectedRequest('/admin/' + action, {
+    method: 'POST', headers: adminHeaders(token, access, '请填写 ADMIN_TOKEN'),
+  })
+  return response.json() as Promise<{ ok: boolean; action: string }>
+}
+
 export interface ConfigPayload {
   specs: Record<string, ConfigSpec>
   groups: string[]
@@ -347,6 +376,7 @@ export interface ConfigPayload {
     model_max_concurrency: number
     model_queue_timeout: number
     mcp_inproc: boolean
+    admin_access?: AdminAccess
     credentials: { embed: boolean; ocr: boolean; admin: boolean; manual: boolean }
     providers?: { name: string; enabled: boolean; enabled_setting: string
       budgets: { key: string; value: number; default: number; lo: number; hi: number }[] }[]
@@ -732,27 +762,26 @@ export interface ArchivePreview { schema_version?: 2; file: string; warnings: st
 export interface ArchiveDirectories { directories: string[]; created: number }
 export const archiveId = /^[a-zA-Z0-9_-]{1,48}$/
 
-async function archiveRequest<T>(adminToken: string, method: 'GET' | 'PUT' | 'POST', body?: unknown, signal?: AbortSignal) {
-  if (!adminToken.trim()) throw new Error('归档操作需要填写 ADMIN_TOKEN')
-  const headers: Record<string, string> = { 'X-Admin-Token': adminToken }
+async function archiveRequest<T>(adminToken: string, method: 'GET' | 'PUT' | 'POST', body?: unknown, signal?: AbortSignal, access?: AdminAccess) {
+  const headers = adminHeaders(adminToken, access, '归档操作需要填写 ADMIN_TOKEN')
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   const path = method === 'POST' ? '/admin/archive/directories' : '/admin/archive'
   const response = await protectedRequest(path, { method, headers, body: JSON.stringify(body), signal })
   return response.json() as Promise<T>
 }
 
-export const getArchive = (adminToken: string, signal?: AbortSignal) =>
-  archiveRequest<ArchiveConfig>(adminToken, 'GET', undefined, signal)
-export const saveArchive = (adminToken: string, rules: ArchiveRules) =>
-  archiveRequest<ArchiveConfig>(adminToken, 'PUT', rules)
+export const getArchive = (adminToken: string, signal?: AbortSignal, access?: AdminAccess) =>
+  archiveRequest<ArchiveConfig>(adminToken, 'GET', undefined, signal, access)
+export const saveArchive = (adminToken: string, rules: ArchiveRules, access?: AdminAccess) =>
+  archiveRequest<ArchiveConfig>(adminToken, 'PUT', rules, undefined, access)
 export async function archiveDirectories(adminToken: string, location: string, category_ids: string[], preview: boolean,
-  catalog_ids: number[] = [], provider?: string) {
+  catalog_ids: number[] = [], provider?: string, access?: AdminAccess) {
   if (!archiveId.test(location) || !(category_ids.length || catalog_ids.length) || category_ids.some(id => !archiveId.test(id))
       || catalog_ids.some(id => !Number.isSafeInteger(id) || id < 1)) {
     throw new Error('请选择存储位置和至少一个分类')
   }
   return archiveRequest<ArchiveDirectories>(adminToken, 'POST', { location, category_ids, preview,
-    ...(catalog_ids.length ? { catalog_ids, ...(provider ? { provider } : {}) } : {}) })
+    ...(catalog_ids.length ? { catalog_ids, ...(provider ? { provider } : {}) } : {}) }, undefined, access)
 }
 
 // ---------- 导出 / 导入 ----------
@@ -1191,11 +1220,11 @@ export function providerExternalUrl(item: ProviderAttachment): string | undefine
     // 无效链接仅显示附件名。
   }
 }
-export async function syncProviderDocuments(provider: string, adminToken: string) {
-  if (!adminToken.trim()) throw new Error('同步索引需要填写 ADMIN_TOKEN')
+export async function syncProviderDocuments(provider: string, adminToken: string, access?: AdminAccess) {
+  const headers = adminHeaders(adminToken, access, '同步索引需要填写 ADMIN_TOKEN')
   if (!provider.trim() || provider === '.' || provider === '..') throw new Error('数据源标识无效')
   const response = await protectedRequest(`/providers/${encodeURIComponent(provider)}/sync`, {
-    method: 'POST', headers: { 'X-Admin-Token': adminToken },
+    method: 'POST', headers,
   })
   return response.json() as Promise<{ ok: boolean; started: boolean }>
 }

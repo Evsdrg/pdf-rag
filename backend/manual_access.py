@@ -51,7 +51,7 @@ def policy() -> Policy:
         name = name or _DEFAULT
         if mode == "trusted" or not _valid_header(name) or token == config.ADMIN_TOKEN:
             return invalid
-    elif not mode and config.ADMIN_TOKEN:
+    elif not mode and config.ADMIN_TOKEN and config.ADMIN_AUTH_MODE != "trusted_local":
         # 旧部署保持原来的凭据和头名；配置独立令牌后不再尝试管理员凭据。
         name, token = _ADMIN, config.ADMIN_TOKEN
     else:

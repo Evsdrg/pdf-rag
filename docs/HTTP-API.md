@@ -145,15 +145,16 @@ GET /api/v2/grep?pattern=AT%2BMODE&match_mode=literal&files=A.md&files=B.pdf
 
 ## 6. 管理接口
 
-以下接口及 Provider 外部全量同步要求请求头 `X-Admin-Token` 匹配服务端 `ADMIN_TOKEN`。服务端未配置、请求缺少令牌或令牌错误均返回 403。手册令牌不能用于这些操作。这不是配置、通用索引或数据包等其他写接口的统一鉴权，仍应限制站点访问。
+默认 `ADMIN_AUTH_MODE=token`，以下操作及 Provider 外部全量同步要求请求头 `X-Admin-Token` 匹配服务端 `ADMIN_TOKEN`。服务端未配置、请求缺少令牌、错误或重复令牌均返回 403。明确部署为 `trusted_local` 后，管理员操作免令牌（不是本机 IP 白名单），跨站浏览器写请求与管理请求仍被拒绝。未知模式拒绝管理操作。手册令牌不能替代管理令牌；这不是全站鉴权，仍必须限制站点访问。
 
 | 方法与路径 | 用途 |
 |---|---|
+| `GET /api/admin/access` | 无需鉴权，只返回管理模式 `token` / `trusted_local` / `unavailable` 与布尔 `available`，不泄露令牌 |
 | `GET /api/admin/archive` | 返回 `{"roots":["default","nas"],"rules":{…}}`；`roots` 只列已登记的根名，不公开磁盘路径 |
 | `PUT /api/admin/archive` | 请求体为完整 `rules` 对象本身，不包 `roots/rules`，不是局部更新。保存后返回与 GET 同形的结果 |
 | `POST /api/admin/archive/directories` | 例：`{"location":"default","category_ids":["sensor"],"preview":true}`。返回逻辑目录 `directories` 和新建数 `created` |
-| `POST /api/admin/restart` | 重启后端 |
-| `POST /api/admin/shutdown` | 关闭后端 |
+| `POST /api/admin/restart` | 重启后端；索引任务占用时返回 409 |
+| `POST /api/admin/shutdown` | 关闭后端；索引任务占用时返回 409，容器自动重启策略可能拉起服务 |
 
 - 先 GET 再修改并 PUT [归档规则](CONFIGURATION.md#立创手册归档)。位置和预设分类 ID 各自唯一，限 1–48 位英文字母、数字、`_`、`-`；存储位置只引用已登记根名和相对前缀。规则校验失败返回 422，配置不可读或保存失败返回 503。
 - 预建使用已保存的规则。`location` 省略用默认位置；`category_ids` 为本地预设 ID 字符串数组，`catalog_ids` 为立创分类编号整数数组，合计选 1–2000 项。仅显式传非空 `catalog_ids` 才读取商城分类树，按首、末级生成目录；找不到唯一匹配时整批拒绝。`preview` 默认 `true`（只预览，`created=0`），确认后传 `false` 才创建去重后的所选分类目录，跳过已有目录，不建厂家目录或下载附件。
