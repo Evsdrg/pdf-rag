@@ -43,8 +43,8 @@ def check_int(value: int, name: str, low: int, high: int) -> int:
 
 
 def _read_budget(max_chars: int) -> int:
-    value = max_chars or min(int(config.get("page_max_chars")), 12000)
-    return check_int(value, "max_chars", 256, 12000)
+    value = max_chars or int(config.get("page_max_chars"))
+    return check_int(value, "max_chars", 256, config.PAGE_READ_CAP)
 
 
 def read_page(file: str, page: int, max_chars: int = 0, cursor: str = "",
