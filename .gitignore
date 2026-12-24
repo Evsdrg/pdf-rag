@@ -31,6 +31,7 @@ data/provider_import.lock
 
 # 运行时配置覆盖值(每台机器各不同,默认值在 backend/config.py 里)
 data/settings.json
+data/runtime_metrics.sqlite3*
 data/archive_rules.json
 data/.archive-*
 

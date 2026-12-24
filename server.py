@@ -14,12 +14,14 @@ from pydantic import Field
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from backend import agent_api, agent_images, agent_tasks, config, manual_access, manual_delegate, manual_service
+from backend.mcp_metrics import MCPMetricsMiddleware
 
 mcp = FastMCP("pdf-rag", instructions="""元器件手册库，不查工作区。工具均以 pdf_rag_ 开头，仅 provider_import 写库：
 已知原文或符号用 grep；型号/商品号先 resolve_part，核对 manual_resolution，歧义时确认版本再用 files 限定一份手册。找证据用 find_evidence，探索问题用 search。
 片段和分数只供定位。用 file/page 回读 read_page，图表用 render_page；把 snippet_ref.index_md5 或 grep 的 index_md5 传给 expected_md5。SOURCE_CHANGED 时停止引用，重索引后再查。引用注明文件、页码、条件和单位。
 只读不等于离线：本地检索用 mode=fts、rerank=false、不回读上下文。mixed/vector/auto 可能请求查询向量，重排和 OCR 也可能联网。auto 看 strategy 的 intent、mode、rerank。商城先查 list_providers，按需联网。仅在明确要求入库时用 provider_documents 的附件 ID 导入；不要索取令牌。
 结果为 schema_version=2 JSON；检查 warnings/degraded。仅有 next_cursor 时保持条件用 cursor 续读；refine_query 要缩小范围重查。""")
+mcp.add_middleware(MCPMetricsMiddleware())
 
 
 def _tool(title: str, *, online: bool, write: bool = False):

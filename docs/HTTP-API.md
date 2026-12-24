@@ -89,6 +89,7 @@ GET /api/v2/grep?pattern=AT%2BMODE&match_mode=literal&files=A.md&files=B.pdf
 | `GET /api/health` | 轻量存活探针，不扫描索引或访问上游，供容器健康检查；附 `index_profile` |
 | `GET /api/stats` | 索引文档/块数、类别、历史与向量分区覆盖率；附 `index_profile` |
 | `GET /api/overview` | 有界、60 秒缓存的本地综合概况，源/索引/容量/任务与注册来源列表；无上游探测，详见 [总览接口](OVERVIEW-API.md) |
+| `GET /api/runtime/metrics` | 本地 MCP 小时聚合及有界历史检索日志样本，`window=24h/7d/30d`；无上游调用，详见 [运行统计](RUNTIME-METRICS-API.md) |
 | `GET /api/state` | 当前或最近一次索引任务进度及实际任务锁状态、当前索引模式 |
 | `GET /api/history` | 索引历史 |
 | `GET /api/extract/report?limit=` | 逐文档提取质量与低文本告警 |

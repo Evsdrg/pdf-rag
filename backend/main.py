@@ -22,6 +22,7 @@ from . import (agent_api, agent_routes, api_models, archive_layout, archive_rule
 from . import admin_access
 from .file_guard import data_guard
 from .overview import active_ingest, router as overview_router
+from .runtime_routes import router as runtime_router
 from .providers.legacy import LEGACY_C_ID_PROVIDER
 
 ROOT = Path(__file__).resolve().parent
@@ -65,6 +66,7 @@ log_filters.install_health_access_filter()
 app.include_router(agent_routes.router)
 app.include_router(provider_routes.router)
 app.include_router(overview_router)
+app.include_router(runtime_router)
 app.include_router(collection_routes.router)
 
 

@@ -12,9 +12,12 @@
 重定向后,测试里任何 set_many / reset 都只写临时文件,进程退出即丢。
 """
 import atexit
+import os
 import shutil
 import tempfile
 from pathlib import Path
+
+os.environ["MCP_METRICS_ENABLED"] = "0"  # never write test calls to the deployed metrics DB
 
 from backend import config
 
