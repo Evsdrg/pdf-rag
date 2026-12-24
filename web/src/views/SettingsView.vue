@@ -55,8 +55,8 @@ function selectCategory(id: string) {
 }
 async function saveDraft() {
   const guarded = ['embed_base_url', 'embed_model', 'embed_dimensions', 'embed_input_type_doc', 'embed_input_type_query', 'vector_models_priority']
-  if (dirtyNames.value.some((name) => guarded.includes(name))
-      && !window.confirm('将修改嵌入服务、模型契约或分区选择。请先确认目标分区已建好且覆盖完整，服务地址和模型与建库时一致。保存不会自动重建索引，确认保存吗？')) return
+  if (dirtyNames.value.some((name) => (specs.value[name]?.risk && specs.value[name]?.risk !== 'normal') || guarded.includes(name))
+      && !window.confirm('将修改服务地址、模型或索引契约。请核对目标服务可信，文档与配置的凭据可能在后续请求中发送；已有分区须匹配模型契约。保存不会自动重建索引，确认保存吗？')) return
   await save()
 }
 function resetField(name: string) {
@@ -73,6 +73,12 @@ function toggleChanged() {
 }
 function modifiedCount(names: string[]) { return names.filter((name) => dirtyNames.value.includes(name)).length }
 function disabledReason(name: string): string {
+  const spec = specs.value[name]
+  if (spec?.deprecated) return '仅保留旧配置兼容，当前已不参与运行。'
+  if (spec?.requires) {
+    const missing = Object.entries(spec.requires).filter(([key, value]) => draft.value[key] !== value)
+    return missing.length ? `仅在 ${missing.map(([key, value]) => `${specs.value[key]?.label ?? key} = ${value}`).join('、')} 时生效。` : ''
+  }
   const backend = String(draft.value.ocr_backend ?? '').toLowerCase()
   if (name === 'ocr_url' && backend !== 'local') return '当前选择远程后端，本机 OCR 地址不参与请求。'
   if (['ocr_api_base', 'ocr_model', 'ocr_prompt'].includes(name) && backend !== 'remote') return '当前选择本地后端，切换为远程后可编辑。'

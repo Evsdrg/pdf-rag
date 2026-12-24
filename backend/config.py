@@ -199,10 +199,8 @@ _SPECS = [
          "重排候选数取 top_k × 倍数与重排池下限中的较大值，精确文件过滤另有上限", "RERANK_POOL_MULT", 1, 50),
     Spec("rerank_pool_floor", "重排池下限", "int", 24, "检索融合",
          "进入重排的候选数下限", "RERANK_POOL_FLOOR", 5, 300),
-    Spec("rerank_rank_weight", "重排名次权重", "float", 0.0, "检索融合",
-         "最终排序 = 召回名次与重排名次的倒数排名融合,该值是重排项的权重。"
-         "0 = 纯重排分排序。实测(55 条评测)任何 >0 的取值都会让参数值类查询"
-         "的 top1 被概述/目录页抢占(58%→38%),仅当更换重排模型后可重测",
+    Spec("rerank_rank_weight", "旧重排名次权重（已停用）", "float", 0.0, "检索融合",
+         "兼容保留；当前排序不使用此权重。仅为读取旧配置，调整不会改变排序。",
          "RERANK_RANK_WEIGHT", 0.0, 10.0),
     Spec("rerank_tie_tolerance", "重排平局阈值", "float", 0.0, "检索融合",
          "相邻两页重排分差小于该值视为平局,平局时查询型号与文件身份匹配者在前。"
@@ -325,6 +323,25 @@ _SPECS = [
 SPECS: dict[str, Spec] = {s.name: s for s in _SPECS}
 GROUPS: list[str] = list(dict.fromkeys(s.group for s in _SPECS))
 
+# This metadata describes the actual behavior, not just the control's type.
+# Remains additive to the legacy 59-item configuration contract.
+_DEPRECATED = frozenset({"block_sim_threshold", "rerank_rank_weight"})
+_CHOICES = {"ocr_backend": (("local", "本地 OCR 服务"), ("remote", "远程视觉模型"))}
+_REQUIRES = {
+    "ocr_url": {"ocr_backend": "local"},
+    **{name: {"ocr_backend": "remote"} for name in ("ocr_api_base", "ocr_model", "ocr_prompt")},
+}
+_EXTERNAL_ADDRESS = frozenset({"embed_base_url", "ocr_url", "ocr_api_base"})
+_MODEL_CONTRACT = frozenset({"embed_model", "embed_dimensions", "embed_input_type_doc",
+                             "embed_input_type_query", "vector_models_priority", "vector_models_exclude"})
+_INDEX_CONTRACT = frozenset({"chunk_max_chars", "chunk_overlap_chars"})
+_NEXT_INGEST = frozenset(
+    {s.name for s in _SPECS if s.group in ("索引吞吐", "文档提取", "OCR 后端")}
+    - {"page_max_chars"} | {"embed_attempts"})
+_QUERY_AND_INGEST = frozenset({"embed_base_url", "embed_model", "embed_dimensions",
+                               "embed_input_type_doc", "embed_input_type_query"})
+PAGE_READ_CAP = 12000
+
 _lock = threading.Lock()
 _overrides: dict = {}
 _loaded = False
@@ -366,12 +383,31 @@ def get(name: str):
 
 
 def _effective(spec: Spec, overrides: dict, default=_UNSET):
+    value, _ = _effective_with_source(spec, overrides, default)
+    return value
+
+
+def _effective_with_source(spec: Spec, overrides: dict, default=_UNSET):
+    """Return the effective value and its origin without exposing raw env values."""
+    value = _UNSET
     if spec.name in overrides:
         try:
-            return spec.coerce(overrides[spec.name])
+            value = spec.coerce(overrides[spec.name])
         except (TypeError, ValueError):
             pass                      # 覆盖值损坏时回退,不让坏配置拖垮检索
-    return spec.initial(default)
+    if value is _UNSET:
+        value = spec.initial(default)
+        raw = os.getenv(spec.env_key) if spec.env_key else None
+        source = "environment" if raw is not None else "default"
+        if spec.name == "extract_workers" and (raw or "").strip().lower() in ("", "auto"):
+            source = "environment" if raw is not None else "default"
+    else:
+        source = "override"
+    # Legacy files/exports may contain values above the real response limit.
+    # Preserve readability while always reporting/using the actual budget.
+    if spec.name == "page_max_chars":
+        value = min(value, PAGE_READ_CAP)
+    return value, source
 
 
 def current_overrides() -> dict:
@@ -400,8 +436,24 @@ def validate_overrides(values: dict) -> dict:
         value = spec.coerce(raw)
         if spec.kind == "float" and not math.isfinite(value):
             raise ValueError(f"「{spec.label}」需要有限数值")
+        if name in _CHOICES:
+            value = value.strip().lower()
+            if value not in {choice for choice, _ in _CHOICES[name]}:
+                raise ValueError(f"「{spec.label}」不支持该选项")
+        if name == "page_max_chars":
+            # Accept historical values (old upper bound 200000) but normalize
+            # to the effective budget. New UI advertises only the real cap.
+            value = min(value, PAGE_READ_CAP)
         result[name] = value
     return result
+
+
+def _validate_combination(values: dict, changed) -> None:
+    if {"chunk_max_chars", "chunk_overlap_chars"}.intersection(changed):
+        maximum = _effective(SPECS["chunk_max_chars"], values)
+        overlap = _effective(SPECS["chunk_overlap_chars"], values)
+        if overlap >= maximum:
+            raise ValueError("分块重叠字数必须小于分块最大字数")
 
 
 def _commit(values: dict) -> None:
@@ -423,7 +475,9 @@ def _commit(values: dict) -> None:
 def replace_overrides(values: dict) -> dict:
     _load()
     with _lock:
-        _commit(validate_overrides(values))
+        normalized = validate_overrides(values)
+        _validate_combination(normalized, normalized)
+        _commit(normalized)
     return snapshot()
 
 
@@ -431,7 +485,9 @@ def set_many(values: dict) -> dict:
     """批量写入覆盖值并持久化,返回生效后的完整快照。"""
     _load()
     with _lock:
-        _commit({**_overrides, **validate_overrides(values)})
+        merged = {**_overrides, **validate_overrides(values)}
+        _validate_combination(merged, values)
+        _commit(merged)
     return snapshot()
 
 
@@ -471,7 +527,10 @@ def reset(names: list[str] | None = None) -> dict:
         raise ValueError("names 需为非空的有效配置项名称数组")
     _load()
     with _lock:
-        _commit({k: v for k, v in _overrides.items() if names is not None and k not in names})
+        remaining = {k: v for k, v in _overrides.items() if names is not None and k not in names}
+        if names is not None:
+            _validate_combination(remaining, names)
+        _commit(remaining)
     return snapshot()
 
 
@@ -482,10 +541,26 @@ def snapshot() -> dict:
     result = {}
     for name, spec in SPECS.items():
         default = spec.default
+        value, source = _effective_with_source(spec, overrides, default)
+        effect = ("inactive" if name in _DEPRECATED else "query_and_ingest" if name in _QUERY_AND_INGEST
+                  else "next_ingest" if name in _NEXT_INGEST else "immediate")
+        risk = ("external_address" if name in _EXTERNAL_ADDRESS else "model_contract" if name in _MODEL_CONTRACT
+                else "index_contract" if name in _INDEX_CONTRACT else "normal")
         result[name] = {
             "label": spec.label,
-            "value": _effective(spec, overrides, default), "default": default, "kind": spec.kind,
+            "value": value, "default": default, "kind": spec.kind,
             "group": spec.group, "desc": spec.desc, "env_key": spec.env_key or "",
-            "lo": spec.lo, "hi": spec.hi, "overridden": name in overrides,
+            "lo": spec.lo, "hi": PAGE_READ_CAP if name == "page_max_chars" else spec.hi,
+            "overridden": name in overrides,
+            "source": source, "effect": effect, "risk": risk, "deprecated": name in _DEPRECATED,
         }
+        if name in _CHOICES:
+            result[name]["choices"] = [{"value": v, "label": label} for v, label in _CHOICES[name]]
+        if name in _REQUIRES:
+            result[name]["requires"] = dict(_REQUIRES[name])
+        if name == "extract_workers":
+            env = os.getenv(spec.env_key, "").strip().lower()
+            result[name]["automatic_on_reset"] = env in ("", "auto")
+            result[name]["automatic"] = source != "override" and result[name]["automatic_on_reset"]
+            result[name]["automatic_workers"] = default
     return result

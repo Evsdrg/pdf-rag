@@ -296,6 +296,16 @@ export interface ConfigSpec {
   hi: number | null
   /** 是否已被运行时覆盖(不同于 .env/默认值) */
   overridden: boolean
+  /** 新版后端提供的有效值来源与生效契约；旧后端可缺省 */
+  source?: 'override' | 'environment' | 'default'
+  effect?: 'inactive' | 'query_and_ingest' | 'next_ingest' | 'immediate'
+  risk?: 'normal' | 'external_address' | 'model_contract' | 'index_contract'
+  deprecated?: boolean
+  choices?: { value: string; label: string }[]
+  requires?: Record<string, string | number | boolean>
+  automatic?: boolean
+  automatic_on_reset?: boolean
+  automatic_workers?: number
 }
 
 export interface ConfigPayload {

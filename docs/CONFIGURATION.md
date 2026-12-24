@@ -208,3 +208,9 @@ Web 配置覆盖优先于 .env，重置 Web 覆盖后回到 .env（若 .env 是�
 - 要验证上游能力，应执行一次真实业务查询，并同时检查响应中的 `degraded/notice/warnings`。
 - 环境常量改变通常需要重启；检索参数即时生效；索引并发在下一轮任务生效；运行中的池不动态扩缩容。
 - 保存配置不等于重建索引。模型、提取策略或语料变化后，按[运维手册](OPERATIONS.md)选择最小必要操作。
+
+### 配置元数据与实际生效
+
+`GET /api/config` 的 `specs` 在原有字段上增加 `source`（override/environment/default）、`effect`（immediate/next_ingest/query_and_ingest/inactive）、`risk`、`deprecated`；枚举的 `choices` 与条件依赖的 `requires` 由服务端给出。解析并发额外返回 `automatic`、`automatic_workers`、`automatic_on_reset`，区分自动推荐、当前有效值和清除运行时覆盖后是否自动。环境指定固定并发时，清除覆盖仍会回到环境指定值；更改部署环境后需重启。已停用的 `block_sim_threshold`、`rerank_rank_weight` 仍接受旧配置，但不影响实际排序，Web 以只读兼容项显示。读页预算有效上限 12000，历史较大值读取/导入时按实际上限归一；OCR backend 新写入仅接受 local/remote；分块重叠必须小于分块最大长度。保存或导入时后端最终校验，不信任前端约束。
+
+注意：配置的内部接口仍遵循原有可信网络部署口径，新增元数据不改变鉴权。服务地址/模型契约变更应确认真实请求目标、已有分区和凭据用途，重建、索引维护另行确认。
