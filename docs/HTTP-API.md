@@ -87,7 +87,8 @@ GET /api/v2/grep?pattern=AT%2BMODE&match_mode=literal&files=A.md&files=B.pdf
 | `GET /api/pdf?file=` | 原文件内联/下载；PDF 可用 `#page=N`，Markdown 按下载处理 |
 | `GET /api/health` | 轻量存活探针，不扫描索引或访问上游，供容器健康检查；附 `index_profile` |
 | `GET /api/stats` | 索引文档/块数、类别、历史与向量分区覆盖率；附 `index_profile` |
-| `GET /api/state` | 当前或最近一次索引任务进度 |
+| `GET /api/overview` | 有界、60 秒缓存的本地综合概况，源/索引/容量/任务与注册来源列表；无上游探测，详见 [总览接口](OVERVIEW-API.md) |
+| `GET /api/state` | 当前或最近一次索引任务进度及实际任务锁状态、当前索引模式 |
 | `GET /api/history` | 索引历史 |
 | `GET /api/extract/report?limit=` | 逐文档提取质量与低文本告警 |
 | `GET /api/ocr/health` | OCR 配置与最近一次真实调用，不主动探测 |
