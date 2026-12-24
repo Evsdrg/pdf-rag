@@ -10,6 +10,10 @@ from fastmcp.client.transports import StdioTransport
 from backend import books, books_exact, books_quantity
 
 
+from tests.support import requires_books_source
+
+
+@requires_books_source
 class LexicalMCPTests(unittest.IsolatedAsyncioTestCase):
     async def test_optional_tools_scope_quantity_unknown_and_stale(self):
         with TemporaryDirectory() as directory:

@@ -12,6 +12,7 @@ from unittest.mock import patch
 import lancedb
 import zstandard as zstd
 
+from tests.support import symlink_or_skip
 from backend import bundle, config, library, provider_bindings
 
 
@@ -479,7 +480,7 @@ class BundleDocumentsTest(BundleFixture):
 
     def test_bad_later_path_or_hash_fails_before_any_write(self):
         (self.internal / "blocked").write_bytes(b"not a directory")
-        (self.internal / "outside").symlink_to(self.root, target_is_directory=True)
+        symlink_or_skip(self, self.internal / "outside", self.root, target_is_directory=True)
         for last in (document("outside/z.pdf", b"z"), document("blocked/z.pdf", b"z"),
                      document("../z.pdf", b"z"), {**document("z.pdf", b"z"), "md5": "?" * 32},
                      {**document("z.pdf", b"z"), "origin": "external"}):

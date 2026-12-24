@@ -68,6 +68,10 @@ class ParserTests(unittest.TestCase):
                 q.validate_request(req)
 
 
+from tests.support import requires_books_source
+
+
+@requires_books_source
 class SidecarTests(unittest.TestCase):
     def setUp(self):
         td=tempfile.TemporaryDirectory()

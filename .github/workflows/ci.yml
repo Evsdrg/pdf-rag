@@ -1,5 +1,5 @@
-# 持续集成:后端单测 / 前端测试与构建 / 文档体检,三路并行。
-# 触发:任意分支推送、PR、手动。三份检查都零网络依赖(单测不访问模型服务)。
+# 持续集成:跨平台后端 / 前端 / 文档 / Compose 与迁移验证。
+# 测试只用本地夹具或替身，不访问模型服务；安装依赖与镜像需要网络。
 name: CI
 
 on:
@@ -16,13 +16,17 @@ concurrency:
 
 jobs:
   backend:
-    name: 后端单测 (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    name: 后端单测 (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         python-version: ["3.13", "3.14"]
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
@@ -31,9 +35,9 @@ jobs:
           version: "0.13.8"
           python-version: ${{ matrix.python-version }}
       - name: 同步依赖
-        run: uv sync --frozen --group test
+        run: uv sync --frozen --group test --python ${{ matrix.python-version }}
       - name: 运行单测
-        run: uv run --frozen --group test python -X dev -W error::ResourceWarning -W error::FutureWarning -m unittest discover -s tests -t .
+        run: uv run --frozen --group test --python ${{ matrix.python-version }} python -X dev -W error::ResourceWarning -W error::FutureWarning -m unittest discover -s tests -t .
 
   frontend:
     name: 前端测试与构建
@@ -73,3 +77,94 @@ jobs:
           python-version: "3.14"
       - name: 检查 Markdown 链接与敏感信息
         run: python tools/check_docs.py
+
+  docker-smoke:
+    name: Docker Compose 镜像与端到端冒烟
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: 创建独立只读原件及可写运行目录
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p synthetic-manuals index.lance parsed logs data
+          python -m tools.deployment_smoke prepare synthetic-manuals
+          cat > .env <<EOF
+          MANUALS_HOST_DIR=./synthetic-manuals
+          PDF_ROOT=/manuals
+          PDF_RAG_USER=$(id -u):$(id -g)
+          PDF_RAG_PORT=18142
+          INDEX_PROFILE=fts_only
+          EXTRACT_WORKERS=1
+          LCSC_ENABLED=0
+          EMBED_BASE_URL=http://127.0.0.1:9
+          OCR_URL=http://127.0.0.1:9/ocr
+          EOF
+          docker compose config --quiet
+      - name: 构建并启动非 root 容器
+        run: docker compose up -d --build --wait --wait-timeout 90
+      - name: 在同一运行用户、挂载及环境下入库
+        shell: bash
+        run: |
+          docker compose exec -T pdf-rag python -c "import os; assert os.getuid() != 0"
+          docker compose exec -T pdf-rag python -m backend.ingest
+      - name: 验证健康、前端、REST 和 MCP
+        run: python -m tools.deployment_smoke probe http://127.0.0.1:18142
+      - name: 失败时容器与服务日志
+        if: failure()
+        shell: bash
+        run: |
+          docker compose ps || true
+          docker compose logs --no-color || true
+          test ! -f logs/backend.log || tail -n 200 logs/backend.log
+      - name: 清理测试容器
+        if: always()
+        run: docker compose down --remove-orphans
+
+  migration-producer:
+    name: Linux 生成合成数据包
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.8"
+          python-version: "3.14"
+      - run: uv sync --frozen --group test --python 3.14
+      - run: uv run --frozen --group test --python 3.14 python -m tools.deployment_smoke export-fixture migration-fixture
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-migration-fixture
+          path: migration-fixture/
+          if-no-files-found: error
+          retention-days: 1
+
+  migration-windows:
+    name: Linux 数据包 → Windows (Python ${{ matrix.python-version }})
+    needs: migration-producer
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.13", "3.14"]
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.8"
+          python-version: ${{ matrix.python-version }}
+      - run: uv sync --frozen --group test --python ${{ matrix.python-version }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: portable-migration-fixture
+          path: migration-fixture/
+      - run: uv run --frozen --group test --python ${{ matrix.python-version }} python -m tools.deployment_smoke import-fixture migration-fixture

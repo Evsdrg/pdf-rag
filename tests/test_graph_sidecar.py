@@ -14,6 +14,10 @@ from unittest.mock import patch
 from backend import books, graph_sidecar as graph
 
 
+from tests.support import requires_books_source
+
+
+@requires_books_source
 class GraphTests(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()

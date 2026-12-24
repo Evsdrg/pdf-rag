@@ -18,6 +18,8 @@ from backend import books, books_exact as exact
 from backend.books_sidecar import SidecarError, build_sidecar
 
 
+from tests.support import requires_books_source
+
 class ExactTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -88,6 +90,7 @@ class ExactTests(unittest.TestCase):
                 exact.query_atom(q)
         self.assertEqual(exact.query_atom(" ＴＰＳ５５２８９－Ｑ１ "),"TPS55289-Q1")
 
+    @requires_books_source
     def test_exact_evidence_original_scope_and_no_baseline_change(self):
         self.seed()
         base=books.search(self.c,"TPS55289-Q1")
@@ -124,6 +127,7 @@ class ExactTests(unittest.TestCase):
             self.assertEqual(cols,{"token","frequency","block_id","doc_id"})
             self.assertNotIn("text",{r[1] for r in con.execute("PRAGMA table_info(documents)")})
 
+    @requires_books_source
     def test_scope_before_candidate_limit_and_truncation(self):
         self.index("a","analog/a.txt","USB-C USB-C USB-C\n\nUSB-C USB-C\n\nUSB-C USB-C")
         self.index("b","digital/b.txt","USB-C")
@@ -143,6 +147,7 @@ class ExactTests(unittest.TestCase):
         with self.assertRaises(SidecarError): self.query("USB-C",top_k=3,scan_limit=2)
         with self.assertRaises(books.BooksError): self.query("USB-C",scan_limit=0)
 
+    @requires_books_source
     def test_source_stale_generation_replace_and_rebuild(self):
         self.seed()
         old=self.query("TPS55289-Q1")["results"][0]
@@ -164,6 +169,7 @@ class ExactTests(unittest.TestCase):
         exact.build(self.c,self.side)
         self.assertEqual(len(self.query("TPS55289-Q2")["results"]),1)
 
+    @requires_books_source
     def test_budget_abort_previous_and_path_kind_contract(self):
         self.seed()
         before=hashlib.sha256(self.side.read_bytes()).hexdigest()
@@ -190,6 +196,7 @@ class ExactTests(unittest.TestCase):
         symbolic=self.root/"symlink.sqlite3"; symbolic.symlink_to(self.side)
         with self.assertRaises(SidecarError): exact.search(self.c,symbolic,"C++")
 
+    @requires_books_source
     def test_corrupt_posting_fails_closed(self):
         self.seed()
         with closing(sqlite3.connect(self.side)) as con:
@@ -204,6 +211,7 @@ class ExactTests(unittest.TestCase):
             con.execute("UPDATE exact_profile SET normalizer='invalid'");con.commit()
         with self.assertRaises(SidecarError): self.query("C++")
 
+    @requires_books_source
     def test_real_cli_build_search_and_rejections(self):
         self.index("a","analog/a.txt","C++ C# USB-C TPS55289-Q1")
         cmd=[sys.executable,"-m","backend.books_exact","--registry",str(self.registry),
@@ -221,6 +229,7 @@ class ExactTests(unittest.TestCase):
         self.assertEqual(proc.returncode,2,proc.stderr)
         self.assertIn("one supported technical atom",json.loads(proc.stderr)["error"])
 
+    @requires_books_source
     def test_no_network_model_call_path(self):
         self.index("a","analog/a.txt","TPS55289-Q1")
         with patch("socket.socket.connect",side_effect=AssertionError("network denied")), \

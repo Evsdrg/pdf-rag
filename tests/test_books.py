@@ -16,6 +16,8 @@ import unittest
 from backend import books, document_contract
 
 
+from tests.support import requires_books_source
+
 class BooksTests(unittest.TestCase):
     def setUp(self):
         self.temp=TemporaryDirectory()
@@ -53,6 +55,7 @@ class BooksTests(unittest.TestCase):
         self.write(self.b,"Other/same.txt","Elizabeth Bennet history")
         return books.index_file(self.c,"a","Fiction/same.txt"),books.index_file(self.c,"b","Other/same.txt")
 
+    @requires_books_source
     def test_isolation_scope_exact_categories_and_verify(self):
         a,b=self.seed()
         self.assertNotEqual(a["doc_id"],b["doc_id"])
@@ -81,6 +84,7 @@ class BooksTests(unittest.TestCase):
         with self.assertRaises(books.BooksError):
             books.read_block(another,r[0]["doc_id"],r[0]["block_id"])
 
+    @requires_books_source
     def test_chinese_search_and_no_automatic_scope_widen(self):
         self.seed()
         self.assertEqual(len(books.search(self.c,"賈寶玉 林黛玉")["results"]),1)
@@ -89,6 +93,7 @@ class BooksTests(unittest.TestCase):
         self.assertTrue(books.search(self.c,"Elizabeth absent",match="any")["results"])
         self.assertEqual(books.search(self.c,"absent")["results"],[])
 
+    @requires_books_source
     def test_scope_is_applied_before_candidate_limit(self):
         self.seed()
         self.registry["collections"][0]["query_profile"].update(candidate_pool=1,top_k=1)
@@ -99,6 +104,7 @@ class BooksTests(unittest.TestCase):
             self.assertEqual(len(found),1)
             self.assertEqual(found[0]["root_id"],root)
 
+    @requires_books_source
     def test_incremental_changed_and_transaction_rollback(self):
         self.seed()
         old=books.search(self.c,"Elizabeth",root_id="a")["results"][0]
@@ -138,6 +144,7 @@ class BooksTests(unittest.TestCase):
             books.read_block(self.c,old["doc_id"],old["block_id"])
         self.assertEqual(file.read_text(),"New text replacement.")
 
+    @requires_books_source
     def test_path_escape_symlinks_and_hard_scope(self):
         private=self.path/"private.txt"; private.write_text("private",encoding="utf-8")
         (self.a/"Fiction/link.txt").symlink_to(private)
@@ -152,6 +159,7 @@ class BooksTests(unittest.TestCase):
             books.read_block(self.c,old["doc_id"],old["block_id"])
         self.assertEqual(books.search(self.c,"Elizabeth",root_id="a")["results"],[])
 
+    @requires_books_source
     def test_equal_stat_still_requires_strict_hash_read(self):
         self.seed()
         old=books.search(self.c,"Elizabeth",root_id="b")["results"][0]
@@ -180,6 +188,7 @@ class BooksTests(unittest.TestCase):
         with self.assertRaises(books.BooksError):
             books.load_collection(self.cfg,"books")
 
+    @requires_books_source
     def test_changed_ingest_contract_fails_closed_but_query_limit_can_change(self):
         self.seed()
         row=self.registry["collections"][0]
@@ -194,6 +203,7 @@ class BooksTests(unittest.TestCase):
         with self.assertRaises(books.BooksError):
             books.index_file(fresh,"a","Fiction/same.txt")
 
+    @requires_books_source
     def test_parser_upgrade_reindexes_same_source_and_retires_old_block(self):
         self.seed()
         old=books.search(self.c,"Elizabeth",root_id="a")["results"][0]
@@ -249,6 +259,7 @@ class BooksTests(unittest.TestCase):
         self.assertEqual(root.classify("A/other/file.txt")[1], ("parent",))
         self.assertEqual(root.classify("file.txt")[1], ("fallback",))
 
+    @requires_books_source
     def test_list_generation_resume_and_scan_pagination(self):
         self.seed()
         page=books.list_documents(self.c,limit=1)
@@ -269,6 +280,7 @@ class BooksTests(unittest.TestCase):
         with self.assertRaises(books.BooksError):
             books.index_root(self.c,"a",after="missing.txt")
 
+    @requires_books_source
     def test_no_docs_and_existing_unrelated_index_are_not_overwritten(self):
         self.c.index_dir.mkdir()
         body=self.c.index_dir/"legacy.lance"
@@ -279,6 +291,7 @@ class BooksTests(unittest.TestCase):
         self.assertEqual(body.read_bytes(),b"keep")
         self.assertFalse(self.c.database.exists())
 
+    @requires_books_source
     def test_actual_cli_and_no_network_modules(self):
         self.write(self.a,"Fiction/book.txt","Asteria test phrase.")
         base=[sys.executable,"-m","backend.books","--registry",str(self.cfg),"--collection","books"]

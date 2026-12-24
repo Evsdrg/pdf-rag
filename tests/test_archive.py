@@ -19,6 +19,7 @@ from fastmcp import Client
 from pydantic import ValidationError
 
 import server
+from tests.support import symlink_or_skip
 from backend import (agent_api, agent_documents, agent_grep, archive_layout, archive_rules, config,
                      doc_utils, document_import, ingest, ingest_lock, library, main, provider_bindings, provider_service, retrieval)
 from backend.providers import LCSCProvider, ProductDetail, ProviderRegistry
@@ -308,7 +309,7 @@ class ArchiveIntegrationTest(unittest.TestCase):
             response = self.client.put(self.settings, json={'locations': locations}, headers=self.auth)
             self.assertEqual(response.status_code, 422, response.text)
         self.assertEqual(archive_rules.load().model_dump(), original)
-        (self.lab / 'link').symlink_to(self.root / 'ordinary', target_is_directory=True)
+        symlink_or_skip(self, self.lab / 'link', self.root / 'ordinary', target_is_directory=True)
         self.save(locations=[dict(id='default'), dict(id='unsafe', root='lab', path='link')])
         bad = self.client.post(self.route('C1', 'import'), headers={**self.auth, 'X-Archive-Location': 'unsafe'})
         self.assertEqual(bad.status_code, 422)

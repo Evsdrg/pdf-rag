@@ -59,6 +59,10 @@ class Fixture:
         return json.loads(result.stdout) if ok else result
 
 
+from tests.support import requires_books_source
+
+
+@requires_books_source
 class NaturalProfileTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
@@ -196,6 +200,7 @@ class NaturalProfileTests(unittest.TestCase):
         self.assertEqual(self.f.cli("search","自然语言 不存在","--category","literature",cid="words")["results"],[])
 
 
+@requires_books_source
 class NaturalMCPTests(unittest.IsolatedAsyncioTestCase):
     async def test_actual_stdio_natural_word_profile_scope_and_read(self):
         from fastmcp import Client

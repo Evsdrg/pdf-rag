@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import pymupdf
 
+from tests.support import symlink_or_skip
 from backend import (agent_api, archive_layout, archive_rules, bundle, config, doc_utils,
                      document_import, ingest, ingest_recovery, library, provider_bindings,
                      scope, vecstore)
@@ -88,7 +89,7 @@ class StorageRootsTest(unittest.TestCase):
 
     def test_configuration_rejects_malformed_duplicate_and_nested_roots(self):
         alias = self.root / "alias"
-        alias.symlink_to(self.lab, target_is_directory=True)
+        symlink_or_skip(self, alias, self.lab, target_is_directory=True)
         bad = ["[", "[]", "null", '{"a":"/a","a":"/b"}', '{"lab":false}', '{"lab":"relative"}']
         bad += [json.dumps({key: str(self.lab)}) for key in ("", "default", "..", "a/b", "@roots", "a\\b")]
         bad += [json.dumps({"lab": str(self.lab), "other": str(path)}) for path in
@@ -112,7 +113,7 @@ class StorageRootsTest(unittest.TestCase):
             path.parent.rmdir()
         (self.default / "@roots").rmdir()
         source = self.put(self.internal, "x.md", "ordinary")
-        (self.lab / "link.md").symlink_to(source)
+        symlink_or_skip(self, self.lab / "link.md", source)
         with self.assertRaises(FileNotFoundError):
             doc_utils.resolve_source("external/@roots/lab/link.md")
         with self.assertRaises(FileNotFoundError):

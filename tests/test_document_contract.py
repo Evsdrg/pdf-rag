@@ -9,6 +9,7 @@ from unittest.mock import patch
 import warnings
 import zipfile
 
+from tests.support import symlink_or_skip
 from backend import document_contract as dc
 
 NS = "http://www.w3.org/1999/xhtml"
@@ -291,7 +292,7 @@ class DocumentContractTest(unittest.TestCase):
             list(dc.iter_document(other))
         self.assertEqual(caught.exception.code, "UNSUPPORTED_FORMAT")
         link = self.root / "link.txt"
-        link.symlink_to(p)
+        symlink_or_skip(self, link, p)
         with self.assertRaises(dc.DocumentError):
             list(dc.iter_document(link))
 
