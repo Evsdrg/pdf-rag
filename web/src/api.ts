@@ -33,6 +33,7 @@ export interface Stats {
   last_index: string | null
   history: HistoryEntry[]
   skipped: string[]
+  warnings?: ApiWarning[]
   vectors?: VectorStatus
   /** 索引契约：FTS-only 库上不能请求向量、模型重排或实体桥。 */
   index_profile?: IndexProfile
@@ -378,7 +379,9 @@ export const getState = () => get<IngestState>('/state')
 export const getStats = () => get<Stats>('/stats')
 export const getLibraryStatus = (signal?: AbortSignal) =>
   get<LibraryStatus>('/v2/status', signal)
-export const getHealth = () => get<{ ok: boolean; index_profile?: IndexProfile }>('/health')
+export const getHealth = (signal?: AbortSignal) =>
+  get<{ ok: boolean; index_profile?: IndexProfile }>('/health', signal)
+
 export const getCategories = async () =>
   (await get<{ categories: string[] }>('/v2/categories')).categories
 export async function getFiles(category?: string): Promise<FileEntry[]> {

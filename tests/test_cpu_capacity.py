@@ -18,6 +18,20 @@ class CapacityTest(unittest.TestCase):
              patch.object(cpu_capacity.sys,"platform","linux"):
             return cpu_capacity.default_extract_workers()
 
+    def test_snapshot_default_once_with_and_without_environment(self):
+        spec = config.SPECS["extract_workers"]
+        for raw, expected in (("auto", 4), ("7", 7), (None, 4)):
+            with self.subTest(raw=raw), patch.dict(os.environ), \
+                 patch.object(config, "_overrides", {}), patch.object(config, "_loaded", True), \
+                 patch.object(spec, "_default", side_effect=[4, 8]) as default:
+                if raw is None:
+                    os.environ.pop(spec.env_key, None)
+                else:
+                    os.environ[spec.env_key] = raw
+                item = config.snapshot()[spec.name]
+                self.assertEqual((item["value"], item["default"], item["overridden"]), (expected, 4, False))
+                default.assert_called_once_with()
+
     def test_counts_and_cap(self):
         for n in (1,2,4,8,16,32,64,128):
             with self.subTest(n=n):

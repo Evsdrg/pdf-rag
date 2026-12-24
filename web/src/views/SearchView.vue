@@ -6,8 +6,9 @@ import {
 import type { SelectOption } from 'naive-ui'
 import { useMessage } from 'naive-ui'
 import { useRoute, useRouter } from 'vue-router'
-import { docLabel, getCategories, getHealth, parseExactFiles, searchDocs, searchMessages, searchOptions, pdfUrl } from '../api'
+import { docLabel, getCategories, parseExactFiles, searchDocs, searchMessages, searchOptions, pdfUrl } from '../api'
 import type { SearchHit, SearchResponse } from '../api'
+import { useSearchProfile } from '../composables/useSearchProfile'
 import PageDrawer from '../components/PageDrawer.vue'
 import StructuredEvidence from '../components/StructuredEvidence.vue'
 
@@ -30,8 +31,7 @@ const localOnly = computed(() => {
   const flag = route.query.local_only
   return Array.isArray(flag) ? flag.includes('true') : flag === 'true'
 })
-/** FTS-only 库没有向量/重排/结构化通道；不探测就不发送这些选项。 */
-const ftsOnly = ref(false)
+const { profile, ftsOnly, canSubmit } = useSearchProfile()
 const options = computed(() => searchOptions(mode.value, rerank.value, autoRerank.value, localOnly.value, ftsOnly.value))
 const structured = shallowRef(false)
 const topK = ref(8)
@@ -59,12 +59,6 @@ onMounted(async () => {
     categories.value = cats.map((c) => ({ label: c, value: c }))
   } catch {
     message.warning('无法获取类别列表')
-  }
-  try {
-    const health = await getHealth()
-    if (health.index_profile === 'fts_only') ftsOnly.value = true
-  } catch {
-    // 旧服务或探针失败时保持默认选项；显式请求模型通道时由服务端给出 MODEL_DISABLED。
   }
 })
 
@@ -140,6 +134,7 @@ async function run(query?: string) {
   const ctrl = new AbortController()
   inFlight = ctrl
   try {
+    if (!(await canSubmit(ctrl.signal))) return
     const response = await searchDocs(
       queryText, category.value || undefined, topK.value, options.value.mode, options.value.rerank,
       fileFilter.value.trim() || undefined, 0, ctrl.signal, structured.value && !ftsOnly.value, exactFiles.value, manufacturer.value,
@@ -245,7 +240,8 @@ function fileBase(file: string) {
         </n-space>
       </div>
       <n-tag v-if="localOnly" type="info" size="small">仅查本地：固定全文检索，关闭重排</n-tag>
-      <n-tag v-if="ftsOnly" type="info" size="small">FTS-only 索引：固定全文检索，关闭重排与结构化扩展</n-tag>
+      <n-tag v-if="profile === 'unknown'" type="warning" size="small">无法确认索引模式，暂时仅使用全文检索，请检查服务后刷新</n-tag>
+      <n-tag v-if="profile === 'fts_only'" type="info" size="small">FTS-only 索引：固定全文检索，关闭重排与结构化扩展</n-tag>
       <n-space v-if="exactFiles !== undefined" align="center" size="small" wrap>
         <span class="opt-lbl">精确限定手册:</span>
         <n-tag v-for="item in exactFiles" :key="item" size="small" closable

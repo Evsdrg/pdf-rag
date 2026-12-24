@@ -906,7 +906,7 @@ def _diagnostics_snapshot(diag: dict) -> dict:
             if key not in ("cached", "timings_ms", "upstream")}
 
 
-def _finish_diagnostics(diag: dict, candidates: int, returned: int):
+def _finish_diagnostics(diag: dict, candidates: int, returned: int, lexical: bool):
     messages = {
         "fts": "全文检索失败,请检查本地全文索引",
         "substring": "型号子串检索失败,请检查本地文本索引",
@@ -927,7 +927,7 @@ def _finish_diagnostics(diag: dict, candidates: int, returned: int):
     diag["warnings"] = [{"code": code.upper().replace(":", "_"),
                          "message": messages.get(code, "检索通道降级")}
                         for code in degraded]
-    if index_profile.is_fts_only():
+    if lexical:
         diag["warnings"].append({"code": "FTS_ONLY_PROFILE",
                                  "message": "FTS-only: 仅全文召回，不使用型号子串、向量、模型重排或 OCR"})
     diag["notice"] = "; ".join(item["message"] for item in diag["warnings"])
@@ -935,7 +935,7 @@ def _finish_diagnostics(diag: dict, candidates: int, returned: int):
 
 def _recall_channels(table, query: str, limit: int, category, file, mode: str,
                      structured: bool, cands: _Candidates, degraded: list[str],
-                     diag: dict, timings: dict[str, float], files=None) -> None:
+                     diag: dict, timings: dict[str, float], *, lexical: bool, files=None) -> None:
     """执行多路召回;mixed 模式下把向量通道与本地 FTS/子串并发执行并按固定顺序回放。"""
     vec_future = None
     vec_buf: _HitBuffer | None = None
@@ -963,7 +963,7 @@ def _recall_channels(table, query: str, limit: int, category, file, mode: str,
             else:
                 _channel_fts(table, query, limit, category, file, cands, degraded, files=files)
             timings["fts"] = _ms(t0)
-            if not index_profile.is_fts_only():
+            if not lexical:
                 t0 = time.perf_counter()
                 if files is None:
                     _channel_substring(table, query, limit, category, file, cands, degraded)
@@ -999,7 +999,7 @@ def _recall_channels(table, query: str, limit: int, category, file, mode: str,
 
 def _search_uncached(table, query: str, category: str | None, top_k: int,
                     strategy: query_intent.Strategy, file: str | None, max_per_doc: int,
-                    diag: dict, structured: bool, files: tuple[str, ...] | None):
+                    diag: dict, structured: bool, lexical: bool, files: tuple[str, ...] | None):
     """执行一次完整召回与排序;返回是否符合原有结果缓存条件。"""
     mode, rerank = strategy.mode, strategy.rerank
     degraded = diag["degraded"]
@@ -1020,9 +1020,9 @@ def _search_uncached(table, query: str, category: str | None, top_k: int,
                           "rerank_pool": pool if rerank else 0, "display_top_width": width,
                           "candidate_limit": limit}
     _recall_channels(table, query, limit, category, file, mode, structured,
-                     cands, degraded, diag, timings, files=files)
+                     cands, degraded, diag, timings, lexical=lexical, files=files)
     if not cands:
-        _finish_diagnostics(diag, 0, 0)
+        _finish_diagnostics(diag, 0, 0, lexical)
         return [], False
 
     t0 = time.perf_counter()
@@ -1057,7 +1057,7 @@ def _search_uncached(table, query: str, category: str | None, top_k: int,
     out = _build_results(picked, cands, rerank_scores, query, top_k, max_per_doc,
                          evidence_by_key, source_aliases, structured=structured, expanded=expanded)
     timings["result_render"] = _ms(t0)
-    _finish_diagnostics(diag, len(picked), len(out))
+    _finish_diagnostics(diag, len(picked), len(out), lexical)
     return out, True
 
 
@@ -1089,7 +1089,7 @@ def _search(table, query: str, category: str | None = None, top_k: int = 5,
     if normalized_files == ():
         if structured:
             diag["structured"] = {"enabled": True, "status": "empty"}
-        _finish_diagnostics(diag, 0, 0)
+        _finish_diagnostics(diag, 0, 0, lexical)
         return []
 
     epoch = search_snapshot().epoch
@@ -1118,7 +1118,7 @@ def _search(table, query: str, category: str | None = None, top_k: int = 5,
     try:
         out, cacheable = _search_uncached(
             table, query, category, top_k, strategy, file, max_per_doc, diag,
-            structured, normalized_files)
+            structured, lexical, normalized_files)
         capacity = config.get("query_cache_size") if ttl > 0 and cacheable and not diag["degraded"] else 0
         cache.publish(ckey, future, (out, _diagnostics_snapshot(diag)), capacity=capacity)
         return out

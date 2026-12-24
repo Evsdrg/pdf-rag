@@ -98,6 +98,28 @@ class SidecarTests(unittest.TestCase):
         p.write_text(content,encoding="utf8")
         return p
 
+    def test_only_finalists_rehydrated_and_modified_source_rejected(self):
+        source = self.write(self.a, "single.txt", "\n\n".join(
+            f"Voltage: 5 V. Direct test {i}." for i in range(100)))
+        books.index_root(self.c, "a")
+        q.build(self.c, self.side)
+        def search():
+            return q.search(self.c, self.side, "voltage", request(), pool=50, top_k=3,
+                            max_per_doc=3, root_id="a", file="single.txt")
+        with patch.object(q, "hydrate", wraps=q.hydrate) as hydrate, \
+             patch.object(books, "_source_status", wraps=books._source_status) as status:
+            self.assertEqual(search()["match_count"], 3)
+            self.assertEqual(hydrate.call_count, 3)
+            self.assertEqual(status.call_count, 53)
+        rank = q._rank_results
+        def change_before_rank(*args):
+            source.write_text("changed", encoding="utf-8")
+            return rank(*args)
+        with patch.object(q, "_rank_results", side_effect=change_before_rank):
+            result = search()
+            self.assertEqual(result["matches"], [])
+            self.assertEqual(result["diagnostics"]["stale_skipped"], 50)
+
     def test_actual_baseline_scope_unknown_and_original(self):
         before=hashlib.sha256(self.c.database.read_bytes()).hexdigest()
         stats=q.build(self.c,self.side)

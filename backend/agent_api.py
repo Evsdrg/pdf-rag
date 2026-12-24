@@ -235,7 +235,8 @@ def _search_payload(query, hits, omitted, diagnostics, *, detail, structured, mo
                        cached=diagnostics.get("cached", False))
     if detail == "debug":
         strategy = diagnostics.get("strategy", {})
-        payload["debug"] = {"mode": strategy.get("mode", mode), "rerank": strategy.get("rerank", rerank),
+        payload["debug"] = {"mode": strategy.get("mode", mode),
+                            "rerank": strategy.get("rerank", True if rerank is None else rerank),
                             "structured": structured, "file_count": len(files) if files is not None else None,
                             "vector_stale_hits": diagnostics.get("vector_stale_hits", 0)}
         if strategy:
@@ -260,8 +261,6 @@ def search(query: str, category: str = "", top_k: int = 5, file: str = "",
            structured: bool = False, files: list[str] | None = None,
            detail: str = "standard", manufacturer: str = "", *, _context: SearchContext | None = None) -> dict:
     _check_search(query, top_k, max_per_doc, mode, rerank, structured, detail)
-    if rerank is None and mode != "auto" and not index_profile.is_fts_only():
-        rerank = True
     files = query_scope.validate_files(files)
     context = _context or SearchContext.open(category)
     manufacturer = manufacturer.strip()

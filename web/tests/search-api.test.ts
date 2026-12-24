@@ -2,7 +2,38 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { effectScope, nextTick, reactive } from 'vue'
 import { ApiError, parseExactFiles, readPage, searchDocs, searchMessages, searchOptions } from '../src/api.ts'
+import { useSearchProfile } from '../src/composables/useSearchProfile.ts'
 import { usePageReader } from '../src/composables/usePageReader.ts'
+
+test('automatic and manual searches share a delayed profile probe', async (t) => {
+  const pending = Promise.withResolvers<Response>()
+  const fetch = t.mock.method(globalThis, 'fetch', () => pending.promise)
+  const { canSubmit, ftsOnly } = useSearchProfile()
+  const sent: unknown[] = []
+  async function submit(signal: AbortSignal) {
+    if (await canSubmit(signal)) sent.push(searchOptions('mixed', true, 'policy', false, ftsOnly.value))
+  }
+  const old = new AbortController()
+  const requests = [submit(old.signal), submit(new AbortController().signal), submit(new AbortController().signal)]
+  old.abort()
+  await flush()
+  assert.deepEqual(sent, [])
+  pending.resolve(Response.json({ ok: true, index_profile: 'fts_only' }))
+  await Promise.all(requests)
+  assert.deepEqual(sent, Array(2).fill({ mode: 'fts', rerank: false }))
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
+test('failed probe defaults to unknown while legacy servers keep full mode', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true }))
+  const legacy = useSearchProfile()
+  await legacy.canSubmit(new AbortController().signal)
+  assert.equal(legacy.profile.value, 'full')
+  fetch.mock.mockImplementation(async () => { throw new Error('offline') })
+  const failed = useSearchProfile()
+  await failed.canSubmit(new AbortController().signal)
+  assert.equal(failed.ftsOnly.value, true)
+})
 
 test('combined degradation notice is not displayed twice with individual warnings', () => {
   const warnings = [{ code: 'A', message: '嵌入失败' }, { code: 'B', message: '重排失败' },

@@ -353,7 +353,7 @@ class ExactFileSetFilterTest(unittest.TestCase):
         ]
 
         def fake_recall(table, query, limit, category, file, mode, structured, cands,
-                        degraded, diag, timings, files=None):
+                        degraded, diag, timings, *, lexical, files=None):
             for rank, row in enumerate(rows):
                 if retrieval._accepts(row, category, file, files):
                     cands.add(row, rank)
@@ -745,7 +745,7 @@ class SingleFlightTest(unittest.TestCase):
                "text": "QMC6309 supply voltage 3.3V"}
 
         def fake_recall(table, query, limit, category, file, mode, structured, cands,
-                        degraded, diag, timings, files=None):
+                        degraded, diag, timings, *, lexical, files=None):
             calls.append(query)
             if len(calls) == 1:
                 self.assertTrue(waiters.wait(timeout=3), "search waiters did not join")

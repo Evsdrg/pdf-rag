@@ -42,7 +42,7 @@ GET /api/v2/grep?pattern=AT%2BMODE&match_mode=literal&files=A.md&files=B.pdf
 - `search`、`resolve-part`、`evidence` 截断时按 `continuation.type=refine_query` 缩小范围重查，不传 `cursor`。其余支持分页的接口在 `type=cursor` 时把 `next_cursor` 原样传回。
 - 单页、多页、章节和页图可传 `expected_md5`（搜索或证据的 `snippet_ref.index_md5`，grep 的 `index_md5`）。核验通过返回 `source_md5`。`render.clip` 是 JSON 字符串，如 `[0,0,0.5,0.5]`；成功返回 `image/jpeg`，引用 JSON 在 `X-PDF-RAG-Metadata` 响应头。
 - 手册与 Provider 只读路由在 OpenAPI 中声明成功响应及 400/404/409/500 错误。JSON 带 `schema_version=2`；领域错误为 `{error:{code,message,details}}`。409 `SOURCE_CHANGED` 需核对原件与索引，409 `SEARCH_INVALIDATED` 需重新检索。FastAPI 参数类型、枚举校验保留标准 422。
-- FTS-only 索引（`INDEX_PROFILE=fts_only` 或库内 `.index-profile.json` 标记）上，`search` 显式请求 `mode=vector`、`rerank=true` 或 `structured=true` 返回 400 `MODEL_DISABLED`，应改用 `mode=fts, rerank=false, structured=false`；默认 `mixed`/`auto` 会被限制为纯 FTS 并在 `warnings` 给出 `FTS_ONLY_PROFILE`。`GET /api/health`、`GET /api/stats` 与 `GET /api/v2/status` 返回 `index_profile`（`full` / `fts_only` / `unknown`，旧服务可能省略）；FTS-only 库的健康度不报 `VECTOR_MISSING` 等向量告警。
+- FTS-only 索引（`INDEX_PROFILE=fts_only` 或库内 `.index-profile.json` 标记）上，`search` 显式请求 `mode=vector`、`rerank=true` 或 `structured=true` 返回 400 `MODEL_DISABLED`，应改用 `mode=fts, rerank=false, structured=false`；默认 `mixed`/`auto` 会被限制为纯 FTS 并在 `warnings` 给出 `FTS_ONLY_PROFILE`。`GET /api/health`、`GET /api/stats` 与 `GET /api/v2/status` 返回 `index_profile`（`full` / `fts_only` / `unknown`，旧服务可能省略）。模式为 `unknown` 时，`stats.warnings` 与 `status.health.warnings` 提供 `INDEX_PROFILE_UNKNOWN` 告警，跳过向量诊断。此时 stats 的空分区列表不表示分区不存在。FTS-only 库的健康度不报 `VECTOR_MISSING` 等向量告警。
 
 ### Provider 数据源
 

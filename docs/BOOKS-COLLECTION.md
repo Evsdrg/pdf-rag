@@ -40,6 +40,7 @@ uv run --frozen python -m backend.books --registry "$REG" --collection books \
   index --root gutenberg --scan --limit 100
 
 # 若返回 truncated=true，从 next_after 继续（必须是上次实际返回的路径）。
+# 续扫跳过已完成的子树，仍列举游标所在目录及祖先目录。游标消失或变为符号链接时需重新扫描。
 uv run --frozen python -m backend.books --registry "$REG" --collection books \
   index --root gutenberg --scan --limit 100 --after "Fiction/Book.epub"
 

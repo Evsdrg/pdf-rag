@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
+from functools import cached_property
 import hashlib
 import json
 import os
@@ -130,10 +131,17 @@ class SourceRoot:
     source: str
     rules: tuple[Rule, ...]
 
+    @cached_property
+    def _categories(self):
+        return {rule.source_prefix: rule.category for rule in self.rules}
+
     def classify(self, rel):
         raw = tuple(_relative(rel)[:-1])
-        matches = [r for r in self.rules if raw[:len(r.source_prefix)] == r.source_prefix]
-        return raw, max(matches, key=lambda r: len(r.source_prefix)).category if matches else ()
+        for depth in range(min(len(raw), MAX_CATEGORY_DEPTH), -1, -1):
+            category = self._categories.get(raw[:depth])
+            if category is not None:
+                return raw, category
+        return raw, ()
 
     def file_path(self, rel):
         parts = _relative(rel)
@@ -668,20 +676,33 @@ def index_root(c, root_id, *, limit=1000, force=False, after=None):
         raise BooksError("source root missing or changed")
     results = []
     scanned = 0
-    if after is not None:
-        _relative(after)
-    started = after is None
-    # Deterministic DFS, no symlink dirs or sources. No deletion inference.
+    cursor = _relative(after) if after is not None else None
+    # DFS visits files before subdirectories. Keep later siblings on the
+    # walk stack, but never descend into already completed subtrees.
     for walk_root, dirs, files in os.walk(root.path, followlinks=False):
-        dirs[:] = sorted(x for x in dirs if not (Path(walk_root)/x).is_symlink())
+        folder = Path(walk_root)
+        if cursor:
+            parts = folder.relative_to(root.path).parts
+            depth = len(parts)
+            if list(parts) != cursor[:depth]:
+                break  # unreadable cursor ancestor skipped by os.walk
+            target = cursor[depth]
+            if depth < len(cursor) - 1:
+                dirs[:] = sorted(d for d in dirs if d >= target and not (folder/d).is_symlink())
+                if target not in dirs:
+                    break
+                continue
+            if (target not in files or Path(target).suffix.lower() not in SUPPORTED_SUFFIXES
+                    or (folder/target).is_symlink()):
+                break
+            files = [name for name in files if name > target]
+            cursor = None
+        dirs[:] = sorted(d for d in dirs if not (folder/d).is_symlink())
         for name in sorted(files):
-            path = Path(walk_root)/name
-            if path.is_symlink() or path.suffix.lower() not in SUPPORTED_SUFFIXES:
+            path = folder/name
+            if path.suffix.lower() not in SUPPORTED_SUFFIXES or path.is_symlink():
                 continue
             rel = path.relative_to(root.path).as_posix()
-            if not started:
-                started = rel == after
-                continue
             if scanned >= limit:
                 return {"results": results, "scanned": scanned, "truncated": True, "next_after": results[-1]["file"]}
             scanned += 1
@@ -690,7 +711,7 @@ def index_root(c, root_id, *, limit=1000, force=False, after=None):
                 results.append({"file": rel, **out})
             except BooksError as exc:
                 results.append({"file": rel, "status": "failed", "error": str(exc)})
-    if not started:
+    if cursor:
         raise BooksError("scan cursor no longer exists; choose a fresh explicit scan")
     return {"results": results, "scanned": scanned, "truncated": False, "next_after": None}
 
@@ -802,12 +823,8 @@ def search(c, query, *, top_k=None, max_per_doc=None, match="all", **scope):
             doc_id = row["doc_id"]
             if counts.get(doc_id, 0) >= max_per_doc:
                 continue
-            if doc_id not in statuses:
-                statuses[doc_id] = _source_status(c, row)
-                if statuses[doc_id] != "stat_match_unverified":
-                    skipped.append({"doc_id": doc_id, "status": statuses[doc_id]})
-            if statuses[doc_id] != "stat_match_unverified":
-                continue  # don't emit stale cached text as evidence.
+            if doc_id in statuses:
+                continue  # already rejected this source during this search
             doc = _display_doc(c, row)
             if doc["source_status"] != "stat_match_unverified":
                 statuses[doc_id] = doc["source_status"]

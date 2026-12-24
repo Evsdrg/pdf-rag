@@ -134,11 +134,15 @@ def get_state() -> dict:
 
 @app.get("/api/stats")
 def get_stats() -> dict:
+    profile = index_profile.profile()
+    status = {"index_profile": profile}
+    if profile == "unknown":
+        status["warnings"] = [index_profile.profile_warning()]
     table = _table()
     if table is None:
         return {"indexed": False, "files": 0, "chunks": 0, "categories": [],
                 "last_index": None, "history": [], "skipped": [],
-                "index_profile": index_profile.profile()}
+                **status}
     records = library.scan_columns(table, ["file", "category"])
     files = sorted({r["file"] for r in records})
     cat_counts: dict[str, int] = {}
@@ -156,23 +160,20 @@ def get_stats() -> dict:
         "last_index": state.get("finished_at"),
         "history": hist,
         "skipped": state.get("skipped", []),
-        "vectors": _vector_status(table),
-        "index_profile": index_profile.profile(),
+        "vectors": _vector_status(table, profile),
+        **status,
     }
 
 
-def _vector_status(table) -> dict:
+def _vector_status(table, profile: str) -> dict:
     """各向量分区的覆盖率与当前选用情况。
 
     覆盖率**按块**(向量化的输入单位就是块);同时报文件数与"部分覆盖的文件数"
     —— 后者是"某份文档只有一部分块有向量"的信号,最容易被人忽略。
     计算含全表扫描,按 (主表版本, 分区版本) 缓存,避免每次刷 stats 都算。
     """
-    db = library.get_db()
+    db = library.get_db() if profile == "full" else None
     if db is None:
-        return {"partitions": [], "selected": [], "current": None}
-    if index_profile.is_fts_only():
-        # FTS-only 没有向量分区，也不报一个当前配置对应的分区名。
         return {"partitions": [], "selected": [], "current": None}
     metas = vecstore.list_partitions(db)
 

@@ -123,6 +123,30 @@ socket.socket.connect_ex=guarded_connect_ex
         doc.save(path)
         doc.close()
 
+    def test_corrupt_marker_status(self):
+        self.md("book.md", "cerulean chronometer")
+        self.cli("--fts-only", "--only", "book.md")
+        (self.db_path/index_profile.MARKER).write_text("{", encoding="utf-8")
+        self.evaluate("""
+from fastapi.testclient import TestClient
+from backend import main, index_profile
+client = TestClient(main.app)
+for path in ("/api/health", "/api/stats", "/api/v2/status"):
+    response = client.get(path)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["index_profile"] == "unknown", data
+    if path != "/api/health":
+        codes = [w["code"] for w in data.get("health", data)["warnings"]]
+        assert "INDEX_PROFILE_UNKNOWN" in codes and "VECTOR_MISSING" not in codes, data
+try:
+    index_profile.require_models("test")
+except ValueError:
+    pass
+else:
+    raise AssertionError("corrupt marker allowed models")
+""")
+
     def test_cli_native_and_md_marker_query_update_and_rebuild(self):
         self.md("book.md", "cerulean chronometer\n\n# Old section\n\nretired crimson evidence")
         self.native_pdf("native.pdf", "rare orchid native text and provenance")
@@ -139,7 +163,10 @@ socket.socket.connect_ex=guarded_connect_ex
         self.evaluate("""
 from backend import agent_api, library, index_profile
 assert index_profile.is_fts_only()
-r=agent_api.search("cerulean",detail="debug")
+from unittest.mock import patch
+with patch.object(index_profile, "_marked", wraps=index_profile._marked) as marked:
+    r=agent_api.search("cerulean",detail="debug")
+    assert marked.call_count == 1, marked.call_count
 assert r["results"] and r["results"][0]["file"]=="book.md",r
 assert r["strategy"]["mode"]=="fts" and not r["strategy"]["rerank"],r
 assert "FTS_ONLY_PROFILE" in [x["code"] for x in r["warnings"]],r

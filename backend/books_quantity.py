@@ -235,14 +235,13 @@ def search(c,path,query,request=None,*,top_k=None,max_per_doc=None,pool=None,mat
             raise QuantityError("STALE_SIDECAR: Books snapshot changed")
         matching,unknown=[],[]
         diagnostics=Counter()
-        for lexical_hit in base["results"]:
-            hit=hydrate(c,original,lexical_hit["block_id"],scope=scope,expected_version=lexical_hit["version_id"])
-            if hit is None:
-                diagnostics["stale_skipped"]+=1
-                continue
+        # Scoped search already supplies text and version. Rehydrate only
+        # finalists against the sidecar snapshot and recheck their sources.
+        for hit in base["results"]:
             status,evidence=_classify(side,hit,typed)
             diagnostics[status]+=1
-            tagged={**hit,"lexical_rank":lexical_hit["rank"],"bm25":lexical_hit["bm25"]}
+            tagged=hit.copy()
+            tagged["lexical_rank"]=tagged.pop("rank")
             if status=="match":
                 matching.append((tagged,evidence))
             elif status=="unknown":

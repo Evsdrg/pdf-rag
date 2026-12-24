@@ -81,6 +81,9 @@ if not 0 <= MODEL_MAX_CONCURRENCY <= 256 or not 0 < MODEL_QUEUE_TIMEOUT <= 3600:
 
 # ---------- 可调参数注册表 ----------
 
+_UNSET = object()
+
+
 class Spec:
     """一个可调项:类型、默认值、取值范围与说明。kind 决定前端控件类型。
 
@@ -123,14 +126,13 @@ class Spec:
     def default(self):
         return self._default() if callable(self._default) else self._default
 
-    def initial(self):
+    def initial(self, default=_UNSET):
         """初始值:优先 .env,其次内置默认值。"""
         if self.env_key and os.getenv(self.env_key) is not None:
             raw = os.getenv(self.env_key)
-            if self.name == "extract_workers" and raw.strip().lower() in ("", "auto"):
-                return self.default
-            return self.coerce(raw)
-        return self.default
+            if self.name != "extract_workers" or raw.strip().lower() not in ("", "auto"):
+                return self.coerce(raw)
+        return self.default if default is _UNSET else default
 
 
 _SPECS = [
@@ -363,13 +365,13 @@ def get(name: str):
     return _effective(spec, _overrides)
 
 
-def _effective(spec: Spec, overrides: dict):
+def _effective(spec: Spec, overrides: dict, default=_UNSET):
     if spec.name in overrides:
         try:
             return spec.coerce(overrides[spec.name])
         except (TypeError, ValueError):
             pass                      # 覆盖值损坏时回退,不让坏配置拖垮检索
-    return spec.initial()
+    return spec.initial(default)
 
 
 def current_overrides() -> dict:
@@ -477,12 +479,13 @@ def snapshot() -> dict:
     """当前全部可调参数 + 元数据,供前端渲染配置面板。"""
     _load()
     overrides = _overrides  # 写入总是整体换字典；整份快照使用同一代值和标记。
-    return {
-        name: {
+    result = {}
+    for name, spec in SPECS.items():
+        default = spec.default
+        result[name] = {
             "label": spec.label,
-            "value": _effective(spec, overrides), "default": spec.default, "kind": spec.kind,
+            "value": _effective(spec, overrides, default), "default": default, "kind": spec.kind,
             "group": spec.group, "desc": spec.desc, "env_key": spec.env_key or "",
             "lo": spec.lo, "hi": spec.hi, "overridden": name in overrides,
         }
-        for name, spec in SPECS.items()
-    }
+    return result

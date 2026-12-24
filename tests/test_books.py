@@ -211,6 +211,44 @@ class BooksTests(unittest.TestCase):
             hit=books.search(self.c,"Elizabeth",root_id="a")["results"][0]
             self.assertEqual(books.read_block(self.c,hit["doc_id"],hit["block_id"])["source_status"],"locator_verified")
 
+    def test_resume_prunes_completed_subtrees_and_preserves_dfs(self):
+        paths = ["top.txt", "A/one.txt", "A/nested/two.txt", "Z/last.txt"]
+        for path in paths:
+            self.write(self.a, path, "test")
+        with patch.object(books, "index_file", return_value={}), \
+             patch.object(os, "scandir", wraps=os.scandir) as scan:
+            page = books.index_root(self.c, "a", after=paths[2])
+            self.assertEqual([row["file"] for row in page["results"]], paths[3:])
+            scan.reset_mock()
+            books.index_root(self.c, "a", after=paths[-1])
+            self.assertNotIn(self.a/"A", [Path(c.args[0]) for c in scan.call_args_list])
+            (self.a/paths[2]).unlink()
+            with self.assertRaises(books.BooksError):
+                books.index_root(self.c, "a", after=paths[2])
+
+    def test_scan_small_pages_and_many_shared_prefixes(self):
+        for n in range(100):
+            self.write(self.a, f"{n:03}.txt", "test")
+        check = Path.is_symlink
+        with patch.object(books, "index_file", return_value={}), \
+             patch.object(Path, "is_symlink", autospec=True, side_effect=check) as probe:
+            after = None
+            seen = []
+            while True:
+                page = books.index_root(self.c, "a", after=after, limit=5)
+                seen.extend(row["file"] for row in page["results"])
+                after = page["next_after"]
+                if after is None:
+                    break
+            self.assertEqual(seen, [f"{n:03}.txt" for n in range(100)])
+            self.assertLess(probe.call_count, 200)
+        rules = (books.Rule((), ("fallback",)), books.Rule(("A",), ("parent",))) + tuple(
+            books.Rule(("A", str(n)), (str(n),)) for n in range(10000))
+        root = books.SourceRoot("a", self.a, "test", rules)
+        self.assertEqual(root.classify("A/9999/sub/file.txt")[1], ("9999",))
+        self.assertEqual(root.classify("A/other/file.txt")[1], ("parent",))
+        self.assertEqual(root.classify("file.txt")[1], ("fallback",))
+
     def test_list_generation_resume_and_scan_pagination(self):
         self.seed()
         page=books.list_documents(self.c,limit=1)

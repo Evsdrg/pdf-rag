@@ -48,6 +48,11 @@ def profile(path=None) -> str:
         return "unknown"
 
 
+def profile_warning() -> dict[str, str]:
+    return {"code": "INDEX_PROFILE_UNKNOWN",
+            "message": "无法确认索引模式，请检查 INDEX_PROFILE 和 .index-profile.json"}
+
+
 def require_models(operation: str) -> None:
     if is_fts_only():
         from . import library

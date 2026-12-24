@@ -538,6 +538,8 @@ def index_health(table) -> dict:
     index_mode = index_profile.profile(db_path)
     health: dict = {"status": "unknown", "warnings": [], "index_profile": index_mode}
 
+    if index_mode == "unknown":
+        health["warnings"].append(index_profile.profile_warning())
     if table is None:
         health["status"] = "missing"
         health["warnings"].append({"code": "INDEX_MISSING", "message": "索引表不存在"})
@@ -559,7 +561,9 @@ def index_health(table) -> dict:
         health["warnings"].append({"code": "FTS_INDEX_UNAVAILABLE",
                                    "message": f"全文索引状态不可读: {type(error).__name__}"})
 
-    if index_mode == "fts_only":
+    if index_mode == "unknown":
+        health["vector_partitions"] = None
+    elif index_mode == "fts_only":
         # FTS-only 按契约没有向量分区，缺向量不是降级。
         health["vector_partitions"] = []
     else:

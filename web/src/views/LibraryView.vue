@@ -86,6 +86,9 @@ const histCols: DataTableColumns<HistoryEntry> = [
       <n-alert type="warning">{{ err }}</n-alert>
     </div>
     <template v-else-if="stats">
+      <n-alert v-if="stats.index_profile === 'unknown'" type="warning">
+        {{ stats.warnings?.[0]?.message || '无法确认索引模式，请检查索引配置' }}
+      </n-alert>
       <div v-if="!stats.indexed" class="empty">
         <n-empty description="索引库为空,请先在「索引状态」页点击「增量索引」" />
       </div>

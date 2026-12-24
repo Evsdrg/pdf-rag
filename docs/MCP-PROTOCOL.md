@@ -159,6 +159,7 @@ MCP 提供 **21 个工具，20 个只读，只有 `pdf_rag_provider_import` 写�
 但不会为计算体积整表物化 Arrow：
 
 - `status` 为 `ok` / `degraded` / `missing` / `unknown`；`degraded` 时逐条给出 `warnings[].code`。
+- `index_profile=unknown` 时检查 `INDEX_PROFILE` 和 `.index-profile.json`。`health.warnings` 包含 `INDEX_PROFILE_UNKNOWN`，已建库的 `vector_partitions` 为 `null`。
 - `fts_index` 与 `vector_partitions[].indices` 列出实际存在的索引；缺失会报
   `FTS_INDEX_MISSING` / `VECTOR_MISSING` / `VECTOR_INDEX_MISSING`。`health.vector_partitions[].index_state` 取 `empty / exact / indexed / missing`。`exact` 是小分区（少于 4096 行）按设计进行的精确扫描，并非降级；达到阈值但缺少向量索引才报 `VECTOR_INDEX_MISSING`。
   `vector_partitions[].selected` 表示当前配置是否选中了这个物理分区。已有分区却一个也没选中时会报 `VECTOR_NO_PARTITION`，先检查模型名称（含厂商前缀）、维度、输入类型和分区优先级/排除项，不要直接重算全库。已选分区中只有部分物理表存在时会报 `VECTOR_PARTITION_UNAVAILABLE`。
