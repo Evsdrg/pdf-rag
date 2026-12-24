@@ -8,7 +8,7 @@
 import { computed, h, onMounted, ref } from 'vue'
 import {
   NAlert, NButton, NCard, NDataTable, NInputNumber, NPopconfirm, NSpace,
-  NSpin, NSwitch, NTag, useMessage,
+  NSpin, NSwitch, NTable, NTag, useMessage,
 } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
 import {
@@ -53,8 +53,8 @@ const buildNotice = ref<ReturnType<typeof bundleWarning>>(null)
 const inspectedNotice = computed(() => inspected.value && bundleWarning(inspected.value.manifest))
 const buildHint = computed(() =>
   includeDocs.value
-    ? '包含向量索引与可读取的 PDF，缺少原件时会列出警告'
-    : '不打包普通 PDF，目标机需已有相应原件才能读取正文',
+    ? '包含向量索引与可读取的原件，缺少原件时会列出警告'
+    : '不打包普通原件，目标机需已有相应原件才能读取正文',
 )
 
 async function load() {
@@ -74,7 +74,7 @@ async function build() {
   buildNotice.value = null
   try {
     const r = await buildBundle(includeDocs.value, level.value, includeExternal.value)
-    const summary = `已构建 ${(r.bytes / 1048576).toFixed(0)} MB,耗时 ${r.elapsed}s`
+    const summary = `已构建 ${(r.bytes / 1048576).toFixed(0)} MiB,耗时 ${r.elapsed}s`
     buildNotice.value = bundleWarning(r)
     if (buildNotice.value) message.warning(`${summary}，${buildNotice.value.title}`)
     else message.success(summary)
@@ -112,7 +112,7 @@ async function doImport() {
   try {
     const r = await applyBundle(target.name, restoreDocs.value, replaceIndex.value, applyProvider.value)
     message.success(
-      `导入完成:PDF 新增 ${r.documents_written}、跳过 ${r.documents_skipped}` +
+      `导入完成:原件新增 ${r.documents_written}、跳过 ${r.documents_skipped}` +
       (r.index_replaced ? `,索引已替换(备份 ${r.index_backup ?? '无'})` : '') +
       (r.provider_applied && Object.keys(r.provider_applied).length
         ? `,已应用包内服务配置(${Object.keys(r.provider_applied).join('、')})` : ''),
@@ -190,7 +190,7 @@ async function applyConfig() {
 }
 
 function mb(bytes: number) {
-  return `${(bytes / 1048576).toFixed(1)} MB`
+  return `${(bytes / 1048576).toFixed(1)} MiB`
 }
 
 onMounted(() => { void load(); void loadProfile() })
@@ -210,7 +210,7 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
         warning
           ? h(NTag, { size: 'small', type: 'warning', title: warning.detail }, () => warning.title)
           : m.includes_documents || m.includes_external_documents
-            ? h(NTag, { size: 'small', type: 'success' }, () => '含 PDF')
+            ? h(NTag, { size: 'small', type: 'success' }, () => '含原件')
             : h(NTag, { size: 'small', type: 'warning' }, () => '仅索引'),
       ])
     },
@@ -221,7 +221,7 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
       ? h('span', { class: 'muted' }, `${r.manifest.embedding.model} / ${r.manifest.embedding.dim ?? '?'}d`)
       : '—',
   },
-  { title: '构建时间', key: 'mtime', width: 165, render: (r) => r.mtime.replace('T', ' ') },
+  { title: '包文件时间', key: 'mtime', width: 165, render: (r) => r.mtime.replace('T', ' ') },
   {
     title: '操作', key: 'ops', width: 210,
     render: (r) =>
@@ -253,7 +253,7 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
           <div class="ptitle">后端预检 · {{ configCandidate.preview.changes.length }} 项差异（尚未应用）</div>
           <n-alert v-for="warning in configCandidate.preview.warnings" :key="warning" type="warning" class="gap">{{ warning }}</n-alert>
           <div v-if="configCandidate.preview.changes.length" class="preview-table-wrap">
-            <table class="ptable config-table">
+            <n-table class="ptable config-table" size="small">
               <thead><tr><th>配置</th><th>当前</th><th>拟应用</th><th>生效方式 / 风险</th></tr></thead>
               <tbody>
                 <tr v-for="item in configCandidate.preview.changes" :key="item.name">
@@ -261,7 +261,7 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
                   <td>{{ displayConfig(item.current) }}</td><td>{{ displayConfig(item.value) }}</td><td>{{ item.effect }} / {{ item.risk }}</td>
                 </tr>
               </tbody>
-            </table>
+            </n-table>
           </div>
           <p v-else class="hint">没有需要应用的差异。</p>
           <n-space class="gap">
@@ -306,7 +306,7 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
         <n-data-table
           v-if="bundles.length"
           :columns="columns"
-          :data="bundles"
+          :data="bundles" :row-key="(row: BundleEntry) => row.name" :pagination="false"
           size="small"
           :bordered="false"
           :scroll-x="1000"
@@ -336,20 +336,20 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
         <div v-if="!changedProviders.length" class="hint small">
           与当前配置一致:{{ inspected.provider.current.embed_model }}
         </div>
-        <table v-else class="ptable">
+        <n-table v-else class="ptable" size="small">
           <thead><tr><th>项</th><th>包内</th><th>当前</th></tr></thead>
           <tbody>
             <tr v-for="[k, v] in changedProviders" :key="k">
               <td>{{ k }}</td><td class="bundle">{{ v.bundle }}</td><td class="cur">{{ v.current }}</td>
             </tr>
           </tbody>
-        </table>
+        </n-table>
       </div>
 
       <n-space align="center" style="margin-top: 14px" :size="18">
         <n-space align="center" :size="6">
           <n-switch v-model:value="restoreDocs" size="small" />
-          <span class="label">还原 PDF(已存在且 md5 相同则跳过)</span>
+          <span class="label">还原原件(已存在且 md5 相同则跳过)</span>
         </n-space>
         <n-space align="center" :size="6">
           <n-switch v-model:value="replaceIndex" size="small" />

@@ -4,7 +4,9 @@ import { NCard, NAlert, NTag, NSpace, NSpin, NButton, NPopconfirm, useMessage } 
 import { getState, invalidateSWR, runIngest } from '../api'
 import type { IngestState } from '../api'
 import { ingestFinishedSince, ingestSummary } from '../indexHealth'
-import ProgressBar from '../components/ProgressBar.vue'
+import RagProgress from '../components/ui/RagProgress.vue'
+import RagStat from '../components/ui/RagStat.vue'
+import { percentage } from '../overviewApi'
 import IndexHealthCard from '../components/IndexHealthCard.vue'
 
 const message = useMessage()
@@ -77,21 +79,21 @@ async function start(rebuild: boolean) {
   }
 }
 
-const exD = computed(() => state.value?.extract?.done ?? 0)
-const exT = computed(() => state.value?.extract?.total ?? 0)
+const exD = computed(() => state.value?.extract?.done ?? null)
+const exT = computed(() => state.value?.extract?.total ?? null)
 const profile = computed(() => state.value?.current_index_profile ?? state.value?.index_profile)
 const lexical = computed(() => profile.value === 'fts_only')
 const indexProgress = computed(() => lexical.value ? state.value?.native_index : state.value?.embed)
-const emD = computed(() => indexProgress.value?.done ?? 0)
-const emT = computed(() => indexProgress.value?.total ?? 0)
+const emD = computed(() => indexProgress.value?.done ?? null)
+const emT = computed(() => indexProgress.value?.total ?? null)
 const preparing = computed(() => state.value?.task_active === true && !['extracting', 'indexing'].includes(state.value.phase ?? ''))
 const eta = computed(() => {
   const s = state.value
   // elapsed is total job elapsed, not time spent in indexing. Only show a
   // rough estimate during the extraction stage; do not invent a fixed ETA.
   if (!s || !running.value || s.phase !== 'extracting' || preparing.value) return '-'
-  const rate = s.elapsed && s.elapsed > 0 ? exD.value / s.elapsed : 0
-  return rate > 0 ? Math.max(0, Math.round((exT.value - exD.value) / rate)) + 's' : '-'
+  const rate = s.elapsed && s.elapsed > 0 && exD.value != null ? exD.value / s.elapsed : 0
+  return rate > 0 && exT.value != null && exD.value != null ? Math.max(0, Math.round((exT.value - exD.value) / rate)) + 's' : '-'
 })
 </script>
 
@@ -128,11 +130,11 @@ const eta = computed(() => {
         <template v-else>
         <div class="block">
           <div class="row-label"><span>提取文档文本</span></div>
-          <ProgressBar :done="exD" :total="exT" color="#89b4fa" />
+          <RagProgress :percentage="percentage(exD,exT)" label="提取文档文本" :unknown="exT === 0 ? '无待处理文档' : '进度未知'" /><span>{{ exD ?? '—' }} / {{ exT ?? '—' }}</span>
         </div>
         <div class="block">
           <div class="row-label"><span>{{ lexical ? '原生全文索引写入（无模型调用）' : profile === 'full' ? '向量化写入索引库（已处理）' : '索引写入进度（模式待确认）' }}</span></div>
-          <ProgressBar :done="emD" :total="emT" :color="summary?.type === 'error' ? '#f38ba8' : summary?.type === 'warning' ? '#f9e2af' : '#a6e3a1'" />
+          <RagProgress :percentage="percentage(emD,emT)" label="索引已处理块" :tone="summary?.type === 'error' ? 'error' : summary?.type === 'warning' ? 'warning' : 'success'" :unknown="emT === 0 ? '无待处理块' : '进度未知'" /><span>{{ emD ?? '—' }} / {{ emT ?? '—' }}</span>
         </div>
 
         <div v-if="state.concurrency" class="phase">实际提取进程 {{ state.concurrency.extract_workers }} · OCR 并发 {{ state.concurrency.ocr_workers }}</div>
@@ -141,10 +143,10 @@ const eta = computed(() => {
           成功 / 计划 {{ summary.files }} · 移除 {{ state.removed ?? '-' }} · 错误 {{ summary.errors }}
         </div>
         <div class="stats">
-          <div class="stat"><b>{{ state.chunks ?? '—' }}</b><span>分块</span></div>
-          <div class="stat"><b>{{ state.db_size_mb ?? '—' }} MB</b><span>索引库大小</span></div>
-          <div class="stat"><b>{{ state.elapsed ?? '—' }}s</b><span>已耗时</span></div>
-          <div class="stat"><b>{{ eta }}</b><span>提取预计剩余</span></div>
+          <RagStat class="stat" label="分块" :value="state.chunks" compact />
+          <RagStat class="stat" label="索引库大小（任务采样）" :value="state.db_size_mb == null ? null : state.db_size_mb + ' MiB'" compact />
+          <RagStat class="stat" label="已耗时" :value="state.elapsed == null ? null : state.elapsed + ' s'" compact />
+          <RagStat class="stat" label="提取预计剩余" :value="eta" compact />
         </div>
 
         <div class="current" :class="{ dim: !running }">

@@ -19,6 +19,8 @@
 | certifi / tqdm | MPL-2.0（文件级弱 copyleft） | 无（未修改其源码） |
 | **前端**：Vue 3 / Vue Router / naive-ui / Vite / vue-tsc | MIT | 无 |
 | **前端**：TypeScript | Apache-2.0 | 无 |
+| **前端图表**：Apache ECharts 6.1.0 / Vue ECharts 8.4.0 | Apache-2.0 / MIT | 随前端静态产物保留第三方许可及 NOTICE |
+| **图表传递依赖**：zrender 6.1.0 / tslib 2.3.0 | BSD-3-Clause / 0BSD | 保留锁定发行包许可 |
 | **OCR**：PaddleOCR | Apache-2.0 | 无（可选组件，独立进程） |
 | 运行时：Python 3.14（默认；支持 >=3.13）/ Node.js | PSF / MIT 类 | 无 |
 
@@ -31,6 +33,7 @@
 
 - MuPDF / PyMuPDF 版权归 Artifex Software, Inc.，以 AGPL-3.0 使用。
 - PaddleOCR 版权归 PaddlePaddle Authors，Apache-2.0。
+- Apache ECharts、Vue ECharts、zrender、tslib 的第三方许可与 NOTICE 存放在 [web/public/third-party-charts/](web/public/third-party-charts/README.txt)，随 dist 一同分发（2026-12-24 核对）。
 - 其余依赖的版权与许可条款见各包内 `LICENSE` 文件。
 
 本仓库**不包含**任何第三方手册 PDF 的再分发授权——`pdf/` 下的数据手册版权归各自厂商，

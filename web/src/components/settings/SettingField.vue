@@ -66,12 +66,12 @@ const resetLabel = computed(() => props.dirty ? '撤销该项' : props.spec.auto
     <div class="setting-control" :class="{ wide: spec.kind === 'str' }">
       <NSwitch v-if="spec.kind === 'bool'" :value="Boolean(value)" :disabled="disabled || busy"
         :aria-label="spec.label" @update:value="emit('change', $event)" />
-      <NSelect v-else-if="choices" :value="String(value)" :options="choices"
+      <NSelect v-else-if="choices" :value="String(value)" :options="choices" filterable
         :disabled="disabled || busy" :to="'.settings-page'" :aria-label="spec.label" :input-props="{ id: `setting-${name}`, 'aria-label': spec.label }"
         @update:value="emit('change', $event)" />
       <NInputNumber v-else-if="spec.kind === 'int' || spec.kind === 'float'"
         :value="Number(value)" :min="spec.lo ?? undefined" :max="spec.hi ?? undefined"
-        :step="spec.kind === 'int' ? 1 : 0.1" :precision="spec.kind === 'int' ? 0 : 2"
+        :step="spec.kind === 'int' ? 1 : 0.1" :precision="spec.kind === 'int' ? 0 : undefined"
         :disabled="disabled || busy" :input-props="{ id: `setting-${name}`, 'aria-label': spec.label }"
         @update:value="(v: number | null) => v !== null && emit('change', v)" />
       <NInput v-else :value="String(value ?? '')" :disabled="disabled || busy"

@@ -129,7 +129,7 @@ function showRender() {
         <n-button size="small" :disabled="current <= 1" :loading="loading" @click="turn(-1)">上一{{ basis }}</n-button>
         <span>第 {{ current }} {{ basis }}<template v-if="content?.total_pages"> / {{ content.total_pages }}</template></span>
         <n-button size="small" :disabled="loading || (!!content?.total_pages && current >= content.total_pages)" :loading="loading" @click="turn(1)">下一{{ basis }}</n-button>
-        <n-input-number v-model:value="jump" :min="1" :max="content?.total_pages || 1000000" size="small" style="width:100px" aria-label="跳转页/节" />
+        <n-input-number v-model:value="jump" :min="1" :max="content?.total_pages || 1000000" size="small" style="width:100px" :input-props="{ 'aria-label': '跳转页/节' }" />
         <n-button size="small" :disabled="loading || jump == null" @click="jump != null && go(jump)">跳转</n-button>
         <n-tag v-if="content?.ocr" size="small" type="warning">{{ ocrLabel }}</n-tag>
         <n-button size="small" tag="a" :href="pdfUrl(file, current)" target="_blank" rel="noopener">打开当前原件（不核验版本）</n-button>
@@ -148,7 +148,7 @@ function showRender() {
         <p class="note">批量页/节及章节读取可能触发已配置的 OCR；目录、页图单独请求，不会自动调用向量模型。</p>
         <n-space wrap align="center">
           <n-button size="small" :loading="extraLoading" @click="loadOutline()">获取目录</n-button>
-          <n-input v-model:value="pagesSpec" aria-label="批量页码或节号" placeholder="1,3-5" style="width: 160px" />
+          <n-input v-model:value="pagesSpec" :input-props="{ 'aria-label': '批量页码或节号' }" placeholder="1,3-5" style="width: 160px" />
           <n-button size="small" :loading="extraLoading" @click="loadPages()">批量读取</n-button>
         </n-space>
         <p v-if="extraError" class="page-warning" role="alert">{{ extraError }}</p>
@@ -179,7 +179,7 @@ function showRender() {
         <template v-if="pdf">
           <h3>PDF 物理页图</h3>
           <n-space wrap align="center">
-            <n-input v-model:value="clipText" aria-label="归一化裁剪坐标" placeholder="可选 x0,y0,x1,y1（0–1）" style="width: 210px" />
+            <n-input v-model:value="clipText" :input-props="{ 'aria-label': '归一化裁剪坐标' }" placeholder="可选 x0,y0,x1,y1（0–1）" style="width: 210px" />
             <n-button size="small" :loading="extraLoading" @click="showRender">渲染当前页</n-button>
           </n-space>
           <p v-if="metadata">{{ metadata.width }} × {{ metadata.height }} · 区域 {{ metadata.clip.join(', ') }}</p>

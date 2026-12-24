@@ -376,7 +376,7 @@ onScopeDispose(() => { catalogRequest?.abort(); abortRequests() })
           <label>单位（区分大小写） <n-select v-model:value="unit" :options="unitOptions" /></label>
         </div>
         <form class="query-row" @submit.prevent="runSearch">
-          <n-input v-model:value="q" aria-label="检索书籍全文" :maxlength="1024" placeholder="请输入关键词、完整标识符或自然问句" />
+          <n-input v-model:value="q" :input-props="{ 'aria-label': '检索书籍全文' }" :maxlength="1024" placeholder="请输入关键词、完整标识符或自然问句" />
           <n-button type="primary" attr-type="submit" :loading="searchBusy" :disabled="!q.trim()">检索</n-button>
         </form>
         <n-alert v-if="searchError" type="error" class="stack">{{ searchError }}</n-alert>

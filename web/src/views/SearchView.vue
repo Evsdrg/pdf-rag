@@ -252,7 +252,7 @@ function fileBase(file: string) {
             { label: '20', value: 20 },
           ]" />
           <span class="opt-lbl">每份上限</span>
-          <n-input-number v-model:value="maxPerDoc" :min="0" :max="20" style="width: 110px" aria-label="每份文件命中上限（0为服务端默认）" />
+          <n-input-number v-model:value="maxPerDoc" :min="0" :max="20" style="width: 110px" :input-props="{ 'aria-label': '每份文件命中上限（0为服务端默认）' }" />
           <span class="opt-lbl">详情</span>
           <n-select v-model:value="detail" aria-label="诊断详情" style="width:140px"
             :options="[{ label: '精简', value: 'compact' }, { label: '标准', value: 'standard' }, { label: '调试', value: 'debug' }]" />
@@ -332,8 +332,8 @@ function fileBase(file: string) {
               <template #header>
                 <div class="hit-head">
                   <n-space align="center" size="small">
-                    <n-tag v-if="r.score != null" size="small" type="info">相关度 {{ r.score }}</n-tag>
-                    <n-tag v-if="r.rerank_score != null" size="small">重排 {{ r.rerank_score }}</n-tag>
+                    <n-tag v-if="r.score != null" size="small" type="info">融合分 {{ r.score }}</n-tag>
+                    <n-tag v-if="r.rerank_score != null" size="small">重排分 {{ r.rerank_score }}</n-tag>
                     <n-tag v-if="r.category" size="small" type="default">{{ r.category }}</n-tag>
                     <n-tag v-if="r.model_no" size="small" type="success">{{ r.model_no }}</n-tag>
                     <n-tag v-else-if="r.product" size="small" type="success">{{ r.product }}</n-tag>

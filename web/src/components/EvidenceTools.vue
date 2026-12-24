@@ -104,11 +104,11 @@ function select(file: string) {
       <n-space align="center" wrap>
         <n-select v-model:value="tool" style="width: 180px" aria-label="工具"
           :options="[{ label: '索引原文 Grep', value: 'grep' }, { label: '本地型号消歧', value: 'resolve' }, { label: '证据核验', value: 'evidence' }]" />
-        <n-input v-model:value="value" placeholder="输入工具查询" aria-label="工具查询" style="max-width: 300px" @keyup.enter="run()" />
+        <n-input v-model:value="value" placeholder="输入工具查询" :input-props="{ 'aria-label': '工具查询' }" style="max-width: 300px" @keyup.enter="run()" />
         <n-button v-if="query" size="small" @click="value = query">填入上方查询</n-button>
         <n-select v-if="tool === 'grep'" v-model:value="matchMode" style="width: 150px" aria-label="原文匹配模式"
           :options="[{ label: '字面匹配', value: 'literal' }, { label: '符号匹配', value: 'symbol' }, { label: '正则表达式', value: 'regex' }]" />
-        <n-input v-if="tool === 'evidence'" v-model:value="modelNo" placeholder="精确型号（可选）" aria-label="核验型号" style="width: 160px" />
+        <n-input v-if="tool === 'evidence'" v-model:value="modelNo" placeholder="精确型号（可选）" :input-props="{ 'aria-label': '核验型号' }" style="width: 160px" />
         <n-checkbox v-if="tool === 'evidence'" v-model:checked="context">回读邻页（可能调用 OCR）</n-checkbox>
         <n-button type="primary" :loading="busy" :disabled="evidenceDisabled && tool === 'evidence'" @click="run()">执行</n-button>
       </n-space>

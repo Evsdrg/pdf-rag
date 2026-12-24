@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { darkTheme, NConfigProvider, NGlobalStyle, NMessageProvider, NButton } from 'naive-ui'
+import { darkTheme, zhCN, dateZhCN, NConfigProvider, NDialogProvider, NGlobalStyle, NMessageProvider, NButton } from 'naive-ui'
 import type { GlobalThemeOverrides } from 'naive-ui'
 import './theme.css'
 
@@ -35,9 +35,10 @@ const themeOverrides: GlobalThemeOverrides = {
 </script>
 
 <template>
-  <n-config-provider :theme="darkTheme" :theme-overrides="themeOverrides">
+  <n-config-provider :theme="darkTheme" :theme-overrides="themeOverrides" :locale="zhCN" :date-locale="dateZhCN">
     <n-global-style />
     <n-message-provider>
+      <n-dialog-provider>
       <div class="app-shell">
         <aside class="sidebar" aria-label="侧栏">
           <header class="brand-row">
@@ -59,6 +60,7 @@ const themeOverrides: GlobalThemeOverrides = {
           <router-view />
         </main>
       </div>
+    </n-dialog-provider>
     </n-message-provider>
   </n-config-provider>
 </template>

@@ -5,6 +5,9 @@
   --rag-surface: #1e1e2c;
   --rag-border: #38394b;
   --rag-accent: #89b4fa;
+  --rag-success: #83d4ad;
+  --rag-warning: #f3c083;
+  --rag-error: #f09b97;
   --rag-text: #e2e6f1;
   --rag-muted: #acb2c4;
   --rag-gap: 14px;

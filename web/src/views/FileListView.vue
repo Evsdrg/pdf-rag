@@ -185,14 +185,14 @@ const columns = computed<DataTableColumns<Row>>(() => [
   { title: '索引最大页/节', key: 'pages', width: 110 },
   { title: '块数', key: 'chunks', width: 64 },
   {
-    title: '提取密度',
+    title: '索引字符密度',
     key: 'chars_per_page',
     width: 130,
     render: (r) => {
       if (r.chars_per_page == null) return h('span', { class: 'muted' }, '—')
-      const text = `${r.chars_per_page.toFixed(0)} 字符/页`
+      const text = `${r.chars_per_page.toFixed(0)} 字符/索引${r.kind === 'md' ? '节' : '页'}`
       return r.suspect
-        ? h(NTag, { size: 'small', type: 'error' }, () => text)
+        ? h(NTag, { size: 'small', type: 'warning' }, () => text)
         : h('span', { class: 'ok' }, text)
     },
   },
@@ -251,7 +251,7 @@ const columns = computed<DataTableColumns<Row>>(() => [
     </div>
 
     <n-alert v-if="result?.quality_checked" :type="suspectCount ? 'warning' : 'info'" class="gap">
-      筛选范围内提取异常：{{ suspectCount ?? '未知（体检不完整）' }} 份。异常表示每页文本量低于服务端阈值，不保证无法检索。
+      筛选范围内提取异常：{{ suspectCount ?? '未知（体检不完整）' }} 份。低密度表示索引分块字符数（含重叠）/最大索引页或节低于阈值，仅供复核。
     </n-alert>
     <n-alert v-if="categoryWarning" type="warning">{{ categoryWarning }}</n-alert>
     <n-alert v-for="warning in result?.warnings" :key="warning.code" type="warning">{{ warning.message }}</n-alert>

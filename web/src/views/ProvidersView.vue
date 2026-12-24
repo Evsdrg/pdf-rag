@@ -9,6 +9,8 @@ import ProviderFilters from '../components/ProviderFilters.vue'
 import { newProviderFilter, providerConditions } from '../composables/useProviderFilters'
 import { useProviderArchive, useProviderSearch } from '../composables/useProviderSearch'
 
+import { useRiskConfirm } from '../composables/useRiskConfirm'
+const confirmRisk = useRiskConfirm()
 const message = useMessage()
 const router = useRouter()
 const route = useRoute()
@@ -130,7 +132,8 @@ void getAdminAccess().then(access => { adminAccess.value = access }).catch(error
 async function syncDocuments() {
   if (!adminReady.value || syncing.value) return
   const source = provider.value
-  if (!window.confirm(`启动 ${source} 全量外部手册同步？这可能消耗 CPU、存储及模型请求额度。`)) return
+  if (!await confirmRisk('全量同步',`启动 ${source} 全量外部手册同步？这可能消耗 CPU、存储及模型请求额度。`,'启动同步')) return
+  if (source !== provider.value || !adminReady.value || syncing.value) return
   syncing.value = true
   try {
     await syncProviderDocuments(source, adminToken.value, adminAccess.value)
@@ -285,9 +288,7 @@ function searchLocal() {
               <n-empty v-else description="该商品暂无参数" />
             </n-collapse-item>
             <n-collapse-item v-if="!selected.localOnly && selected.price_stock?.price_tiers.length" title="阶梯价格" name="prices">
-              <div v-for="tier in selected.price_stock.price_tiers" :key="tier.minimum_quantity">
-                {{ tier.minimum_quantity }} 件起 · 单价 {{ tier.unit_price }} {{ selected.price_stock.currency }}
-              </div>
+              <n-table size="small"><thead><tr><th>起订数量</th><th>单价</th><th>币种</th></tr></thead><tbody><tr v-for="tier in selected.price_stock.price_tiers" :key="tier.minimum_quantity"><td>{{ tier.minimum_quantity }}</td><td>{{ tier.unit_price }}</td><td>{{ selected.price_stock.currency || '未知' }}</td></tr></tbody></n-table>
             </n-collapse-item>
             <n-collapse-item :title="`${selected.localOnly ? '本地关联' : kindLabel(selected.kind)}（本地 ${selected.documents.local_documents.length} 份）`" name="documents">
               <n-space vertical>

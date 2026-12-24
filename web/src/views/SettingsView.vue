@@ -7,6 +7,8 @@ import ArchiveSettings from '../components/settings/ArchiveSettings.vue'
 import SettingField from '../components/settings/SettingField.vue'
 import { commonNames, matchesSetting, sectionOf, sections } from '../components/settings/catalog'
 import { useSettings } from '../composables/useSettings'
+import { useRiskConfirm } from '../composables/useRiskConfirm'
+const confirmRisk = useRiskConfirm()
 
 const { payload, specs, draft, loading, saving, error, dirtyNames, update, revert, load, save, reset } = useSettings()
 const message = useMessage()
@@ -57,7 +59,7 @@ function selectCategory(id: string) {
 async function saveDraft() {
   const guarded = ['embed_base_url', 'embed_model', 'embed_dimensions', 'embed_input_type_doc', 'embed_input_type_query', 'vector_models_priority']
   if (dirtyNames.value.some((name) => (specs.value[name]?.risk && specs.value[name]?.risk !== 'normal') || guarded.includes(name))
-      && !window.confirm('将修改服务地址、模型或索引契约。请核对目标服务可信，文档与配置的凭据可能在后续请求中发送；已有分区须匹配模型契约。保存不会自动重建索引，确认保存吗？')) return
+      && !await confirmRisk('确认保存风险配置','将修改服务地址、模型或索引契约。请核对目标服务可信，文档与配置的凭据可能在后续请求中发送；已有分区须匹配模型契约。保存不会自动重建索引。','保存')) return
   await save()
 }
 function resetField(name: string) {
@@ -96,7 +98,7 @@ function beforeUnload(event: BeforeUnloadEvent) {
 }
 onMounted(() => window.addEventListener('beforeunload', beforeUnload))
 onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
-onBeforeRouteLeave(() => !hasDraft.value || window.confirm('有未保存的配置改动，确定离开并丢弃草稿吗？'))
+onBeforeRouteLeave(async () => !hasDraft.value || await confirmRisk('未保存配置','有未保存的配置改动，确定离开并丢弃草稿吗？','丢弃并离开'))
 </script>
 
 <template>

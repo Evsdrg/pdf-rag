@@ -1,14 +1,20 @@
 <script setup lang="ts">
-import { h, onMounted, ref } from 'vue'
-import { NCard, NEmpty, NDataTable, NAlert, NSpin, NTag, NProgress } from 'naive-ui'
+import { computed, h, onMounted, ref } from 'vue'
+import { NCard, NEmpty, NDataTable, NAlert, NSpin, NTag } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
 import { getStats, getSWR } from '../api'
 import type { Stats, HistoryEntry, VectorPartition } from '../api'
 import { ingestSummary } from '../indexHealth'
 import CategoryBar from '../components/CategoryBar.vue'
+import RagStat from '../components/ui/RagStat.vue'
+import RagProgress from '../components/ui/RagProgress.vue'
+import { stableHistoryRows } from '../components/ui/presentation'
+import { percentage } from '../overviewApi'
 
 const stats = ref<Stats | null>(null)
 const err = ref('')
+const historyRows = computed(()=>stableHistoryRows(stats.value?.history??[]))
+type HistoryRow = HistoryEntry & {rowKey:string}
 
 onMounted(async () => {
   try {
@@ -19,7 +25,7 @@ onMounted(async () => {
   }
 })
 
-function pct(v: number) { return Math.round(v * 100) }
+
 
 /** 覆盖率颜色:100% 绿、<100% 黄、0 红 */
 function covStatus(v: number): 'success' | 'warning' | 'error' {
@@ -36,17 +42,15 @@ const partCols: DataTableColumns<VectorPartition> = [
   { title: '维度', key: 'dim', width: 64, render: (r) => (r.dim ?? '-') },
   {
     title: '块覆盖', key: 'ratio', width: 100,
-    render: (r) => h(NProgress, {
-      type: 'line', percentage: pct(r.ratio), status: covStatus(r.ratio),
-      height: 8, showIndicator: false,
-    }),
+    render: (r) => h(RagProgress, {percentage: percentage(r.blocks_covered,r.blocks_total),
+      label: `分区 ${r.slug} 块覆盖率`,tone: covStatus(r.ratio),height:8,unknown:'无块/未知'}),
   },
   {
     title: '块数', key: 'blocks_covered', width: 120,
     render: (r) => `${r.blocks_covered} / ${r.blocks_total}`,
   },
   {
-    title: '文件', key: 'files_covered', width: 92,
+    title: '至少一块的文件', key: 'files_covered', width: 92,
     render: (r) => `${r.files_covered} / ${r.files_total}`,
   },
   {
@@ -63,7 +67,7 @@ function isSelected(slug: string) {
   return !!stats.value?.vectors?.selected.includes(slug)
 }
 
-const histCols: DataTableColumns<HistoryEntry> = [
+const histCols: DataTableColumns<HistoryRow> = [
   { title: '时间', key: 'time', width: 176 },
   {
     title: '状态', key: 'status', width: 94,
@@ -94,16 +98,16 @@ const histCols: DataTableColumns<HistoryEntry> = [
       </div>
       <template v-else>
         <div class="cards">
-          <div class="card"><b>{{ stats.files }}</b><span>文档</span></div>
-          <div class="card"><b>{{ stats.chunks }}</b><span>总块数</span></div>
-          <div class="card"><b>{{ stats.skipped.length }}</b><span>无文本跳过</span></div>
-          <div class="card"><b>{{ stats.last_index || '-' }}</b><span>最后索引</span></div>
+          <n-card size="small"><RagStat label="文档" :value="stats.files" /></n-card>
+          <n-card size="small"><RagStat label="总块数" :value="stats.chunks" /></n-card>
+          <n-card size="small"><RagStat label="最近任务无文本跳过" :value="stats.skipped.length" /></n-card>
+          <n-card size="small"><RagStat label="最近任务结束" :value="stats.last_index || '—'" compact /></n-card>
         </div>
         <n-tag v-if="stats.index_profile === 'fts_only'" type="info" size="small">FTS-only 索引：仅全文召回，无向量分区</n-tag>
 
         <div class="library-layout">
           <div class="grid" :class="{ 'with-vectors': !!stats.vectors?.partitions.length }">
-            <n-card title="类别分布" class="col category-card">
+            <n-card title="类别分布 · 分块数" class="col category-card">
               <CategoryBar :items="stats.categories" />
             </n-card>
             <n-card v-if="stats.vectors?.partitions.length" title="向量分区" class="col vector-card">
@@ -112,7 +116,7 @@ const histCols: DataTableColumns<HistoryEntry> = [
                   ? stats.vectors.selected.join(' → ')
                   : '无(检查优先级/排除配置)' }}
               </div>
-              <n-data-table :columns="partCols" :data="stats.vectors.partitions"
+              <n-data-table :columns="partCols" :data="stats.vectors.partitions" :row-key="(r: VectorPartition) => r.slug" :pagination="false"
                 size="small" :bordered="false" :scroll-x="730" :scrollbar-props="{ trigger: 'none' }" :row-props="(r: VectorPartition) => ({
                   class: isSelected(r.slug) ? 'row-on' : '' })" />
               <div class="hint sub">
@@ -121,9 +125,9 @@ const histCols: DataTableColumns<HistoryEntry> = [
             </n-card>
             <n-card title="索引历史" class="col history-card">
               <template #header-extra>
-                <span class="hint">{{ stats.history.length }} 条</span>
+                <span class="hint">最近 {{ stats.history.length }} 条 · 最新优先</span>
               </template>
-              <n-data-table v-if="stats.history.length" :columns="histCols" :data="stats.history"
+              <n-data-table v-if="stats.history.length" :columns="histCols" :data="historyRows" :row-key="(r: HistoryRow) => r.rowKey" :pagination="false"
                 size="small" :bordered="false" :scroll-x="645" :max-height="340" :scrollbar-props="{ trigger: 'none' }" />
               <n-empty v-else description="暂无历史记录" />
             </n-card>
@@ -144,21 +148,6 @@ const histCols: DataTableColumns<HistoryEntry> = [
   grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr));
   gap: 12px;
   margin-bottom: 18px;
-}
-.card {
-  background: var(--rag-surface);
-  border: 1px solid var(--rag-border);
-  border-radius: 4px;
-  padding: 14px 16px;
-}
-.card b {
-  display: block;
-  font-size: 22px;
-  color: #f9e2af;
-}
-.card span {
-  font-size: 12px;
-  color: var(--rag-muted);
 }
 .library-layout {
   container-type: inline-size;

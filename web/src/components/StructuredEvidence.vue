@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { SearchHit } from '../api'
 import { pdfUrl } from '../api'
+import { NTable } from 'naive-ui'
 
 defineProps<{ hit: SearchHit }>()
 </script>
@@ -21,7 +22,7 @@ defineProps<{ hit: SearchHit }>()
     </div>
     <div v-if="hit.structured_facts?.length" class="facts">
       <p class="note">明确表头的保守行列投影；数值、单位和条件均保留原文，空条件不是“无条件适用”。</p>
-      <table>
+      <NTable size="small">
         <thead><tr><th>参数</th><th>原值</th><th>单位</th><th>条件</th></tr></thead>
         <tbody>
           <tr v-for="fact in hit.structured_facts" :key="`${fact.source.chunk_id}:${fact.source.start_offset}`">
@@ -31,7 +32,7 @@ defineProps<{ hit: SearchHit }>()
             <td>{{ fact.conditions || '原行未注明' }}</td>
           </tr>
         </tbody>
-      </table>
+      </NTable>
     </div>
   </details>
 </template>

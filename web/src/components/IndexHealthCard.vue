@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, onUnmounted, shallowRef, watch } from 'vue'
-import { NAlert, NButton, NCard, NEmpty, NProgress, NSpace, NSpin, NTag } from 'naive-ui'
+import { NAlert, NButton, NCard, NEmpty, NSpace, NSpin, NTag } from 'naive-ui'
 import { getLibraryStatus } from '../api'
 import type { ApiWarning, LibraryStatus } from '../api'
+import RagProgress from './ui/RagProgress.vue'
+import RagStat from './ui/RagStat.vue'
 import { coveragePercentage, ingestSummary, sourceIndexedCount, vectorSummary } from '../indexHealth'
 
 const props = defineProps<{ refreshToken?: number }>()
@@ -25,16 +27,6 @@ const coverageStatus = computed(() => {
   return status.value?.unindexed_files || status.value?.missing_source_files
     ? 'warning' as const
     : 'success' as const
-})
-const storageParts = computed(() => {
-  const disk = health.value?.disk_bytes
-  const data = health.value?.data_bytes
-  if (!disk || !data || data > disk) return []
-  // 后端没有逐项拆出索引结构/历史版本,因此只显示能被证实的两类开销。
-  return [
-    { key: 'data', label: '文档与向量数据', value: data, color: '#89b4fa' },
-    { key: 'overhead', label: '索引与版本开销', value: disk - data, color: '#b4a1e3' },
-  ]
 })
 const tone = computed(() => {
   const value = health.value?.status
@@ -60,7 +52,7 @@ const caption = computed(() => {
     return '索引可用，存在需要处理的维护项'
   }
   if (status.value?.source_files === 0) return '没有源文档，覆盖率不适用'
-  return coverage.value === 100 ? '源文档覆盖完整' : '索引状态待核对'
+  return coverage.value === 100 ? '源文档路径覆盖完整' : '索引状态待核对'
 })
 const healthWarnings = computed(() => health.value?.warnings ?? [])
 const coverageWarnings = computed<ApiWarning[]>(() => {
@@ -82,14 +74,14 @@ const coverageWarnings = computed<ApiWarning[]>(() => {
 })
 
 const vectorLabel = computed(() => vectorSummary(health.value?.vector_partitions, health.value?.index_profile))
-const snapshotLabel = computed(() => health.value?.entity_snapshot ? '已生成 · 可按版本复用' : '尚未生成')
-const fragmentLabel = computed(() => health.value?.fragmentation_ratio === undefined
+const snapshotLabel = computed(() => health.value?.entity_snapshot ? '存在 · 版本待核验' : '尚未生成')
+const fragmentLabel = computed(() => health.value?.fragmentation_ratio == null
   ? '-'
   : `${health.value.fragmentation_ratio.toFixed(2)} ×`)
 
 function bytes(value?: number | null) {
   if (value === undefined || value === null) return '-'
-  return value >= 1048576 ? `${(value / 1048576).toFixed(1)} MB` : `${Math.round(value / 1024)} KB`
+  return value >= 1048576 ? `${(value / 1048576).toFixed(1)} MiB` : `${Math.round(value / 1024)} KiB`
 }
 function timestamp(value?: number) {
   return value ? new Date(value * 1000).toLocaleString() : '-'
@@ -136,11 +128,10 @@ onUnmounted(() => controller?.abort())
           </div>
           <div class="coverage" aria-label="源文件索引覆盖率">
             <div class="coverage-head">
-              <small>文件覆盖率</small>
+              <small>路径覆盖率</small>
               <strong>{{ coverageLabel }}<span v-if="coverage !== null">%</span></strong>
             </div>
-            <n-progress type="line" :percentage="coverage ?? 0" :status="coverageStatus"
-              :height="8" border-radius="0" :show-indicator="false" />
+            <RagProgress :percentage="coverage" label="源文件路径索引覆盖率" :tone="coverageStatus" :height="8" unknown="覆盖率未知" />
             <div class="coverage-count">
               {{ coverage === null ? '覆盖率未知' : `${indexedSourceCount} / ${status.source_files} 源文件已索引` }}
             </div>
@@ -149,21 +140,18 @@ onUnmounted(() => controller?.abort())
 
         <div class="metrics">
           <div class="metric">
-            <span class="label">源文件 / 已索引</span>
-            <strong>{{ status.source_files ?? '—' }} <span class="unit">/ {{ status.indexed_files }}</span></strong>
+            <RagStat label="源文件 / 已索引" :value="`${status.source_files ?? '—'} / ${status.indexed_files}`" compact />
             <span class="note">
-              {{ status.source_status === 'unavailable' ? '待入库数量未知' : `${status.unindexed_files || 0} 份待入库` }}
+              {{ status.source_status === 'unavailable' ? '待入库数量未知' : `${status.unindexed_files ?? '未知'} 份待入库` }}
             </span>
           </div>
           <div class="metric">
-            <span class="label">索引占用</span>
-            <strong>{{ bytes(health.disk_bytes) }}</strong>
-            <span class="note">数据 {{ bytes(health.data_bytes) }}</span>
+            <RagStat label="索引目录逻辑大小" :value="bytes(health.disk_bytes)" compact />
+            <span class="note">活跃 Arrow 数据 {{ bytes(health.data_bytes) }}</span>
           </div>
           <div class="metric">
-            <span class="label">存储开销</span>
-            <strong :class="{ attention: (health.fragmentation_ratio ?? 0) > 4 }">{{ fragmentLabel }}</strong>
-            <span class="note">目录体积 / 真实数据体积</span>
+            <RagStat label="碎片代理比值" :value="fragmentLabel" :tone="healthWarnings.some(w => w.code === 'INDEX_FRAGMENTED') ? 'warning' : 'normal'" compact />
+            <span class="note">目录逻辑字节 / Arrow 数据字节</span>
           </div>
           <div class="metric">
             <span class="label">实体快照</span>
@@ -174,30 +162,11 @@ onUnmounted(() => controller?.abort())
           </div>
         </div>
 
-        <section v-if="storageParts.length" class="storage" aria-label="索引存储构成">
-          <div class="storage-head">
-            <span>存储构成</span>
-            <small>共 {{ bytes(health.disk_bytes) }}</small>
-          </div>
-          <div class="storage-bar" role="img"
-            :aria-label="storageParts.map((part) => `${part.label} ${bytes(part.value)}`).join('；')">
-            <div v-for="part in storageParts" :key="part.key" class="storage-part"
-              :style="{ width: `${part.value / (health.disk_bytes || 1) * 100}%`, backgroundColor: part.color }" />
-          </div>
-          <div class="storage-legend">
-            <div v-for="part in storageParts" :key="part.key" class="legend-item">
-              <i :style="{ backgroundColor: part.color }" aria-hidden="true" />
-              <span>{{ part.label }}</span>
-              <strong>{{ bytes(part.value) }}</strong>
-            </div>
-          </div>
-        </section>
-
         <div class="services">
           <div class="service">
             <span class="service-name">全文检索</span>
-            <span class="service-value" :class="{ bad: !health.fts_index?.length }">
-              {{ health.fts_index?.length ? `${health.fts_index.length} 个索引 · 就绪` : '未检测到索引' }}
+            <span class="service-value" :class="{ bad: health.fts_index?.length === 0 }">
+              {{ health.fts_index == null ? '状态未知' : health.fts_index.length ? `${health.fts_index.length} 个索引 · 就绪` : '未检测到索引' }}
             </span>
           </div>
           <div class="service">
@@ -255,15 +224,6 @@ onUnmounted(() => controller?.abort())
 .coverage strong span { margin-left: 2px; font-size: 13px; }
 .coverage small { color: var(--rag-muted); font-size: 11px; }
 .coverage-count { margin-top: 6px; color: var(--rag-muted); font-size: 11px; text-align: right; }
-.storage { padding: 15px 0 0; }
-.storage-head { display: flex; justify-content: space-between; margin-bottom: 8px; color: var(--rag-muted); font-size: 11px; }
-.storage-head small { color: var(--rag-muted); }
-.storage-bar { display: flex; gap: 2px; height: 8px; overflow: hidden; background: #2c3144; }
-.storage-part { min-width: 1px; }
-.storage-legend { display: flex; flex-wrap: wrap; gap: 8px 22px; margin-top: 8px; }
-.legend-item { display: flex; align-items: center; gap: 6px; color: var(--rag-muted); font-size: 11px; }
-.legend-item i { width: 7px; height: 7px; }
-.legend-item strong { margin-left: 2px; color: #aab5cb; font-weight: 400; font-variant-numeric: tabular-nums; }
 .metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

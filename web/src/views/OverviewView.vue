@@ -3,6 +3,8 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { NAlert, NButton, NCard, NEmpty, NSpin, NTag } from 'naive-ui'
 import { formatBytes, formatCount, formatSampledAt, formatPercent, percentage, documentMix, coveragePercent, storageComparison, getOverview, profileLabels, taskLabels } from '../overviewApi'
 import type { Overview } from '../overviewApi'
+import RagStat from '../components/ui/RagStat.vue'
+import RagProgress from '../components/ui/RagProgress.vue'
 
 const snapshot = ref<Overview | null>(null)
 const error = ref('')
@@ -103,8 +105,7 @@ function percentWidth(percent: number | null) {
         </n-alert>
         <div class="metrics">
           <n-card class="metric" size="small">
-            <span class="label">主手册库 · 源文件</span>
-            <strong class="number">{{ formatCount(snapshot.source.files, snapshot.source.status) }}</strong>
+            <RagStat label="主手册库 · 源文件" :value="formatCount(snapshot.source.files, snapshot.source.status)" />
             <div v-if="pdfShare !== null" class="track mix" role="img"
               :aria-label="`文档类型：PDF ${formatPercent(pdfShare)}，Markdown ${formatPercent(100-pdfShare)}`">
               <span class="fill pdf" :style="{ width: percentWidth(pdfShare) }"></span>
@@ -116,27 +117,23 @@ function percentWidth(percent: number | null) {
             </div>
           </n-card>
           <n-card class="metric" size="small">
-            <span class="label">已索引文档</span>
-            <strong class="number">{{ formatCount(snapshot.indexed.files, snapshot.indexed.status) }}</strong>
+            <RagStat label="已索引文档" :value="formatCount(snapshot.indexed.files, snapshot.indexed.status)" />
             <template v-if="coverage !== null">
-              <div class="track" role="progressbar" aria-label="源文件索引覆盖率" :aria-valuenow="coverage" aria-valuemin="0" aria-valuemax="100">
-                <span class="fill good" :style="{ width: percentWidth(coverage) }"></span>
-              </div>
-              <div class="legend"><span>源文件覆盖</span><b class="good-text">{{ formatPercent(coverage) }}</b></div>
+              <RagProgress :percentage="coverage" label="源文件路径索引覆盖率" tone="success" />
+              <div class="legend"><span>源文件路径覆盖</span><b class="good-text">{{ formatPercent(coverage) }}</b></div>
             </template>
             <div v-else class="muted-detail">覆盖率 {{ snapshot.source.status === 'complete' && snapshot.source.files === 0 ? '无源文件' : '未知' }}</div>
           </n-card>
           <n-card class="metric" size="small">
-            <span class="label">索引分块</span>
-            <strong class="number">{{ formatCount(snapshot.indexed.chunks) }}</strong>
+            <RagStat label="索引分块" :value="formatCount(snapshot.indexed.chunks, snapshot.indexed.status)" />
             <n-tag size="small" :type="snapshot.index_profile === 'unknown' ? 'warning' : 'info'" :bordered="false">{{ profileLabels[snapshot.index_profile] }}</n-tag>
           </n-card>
           <n-card class="metric" size="small">
             <div class="split-metric">
-              <div><span class="label">待入库</span><strong class="number" :class="{ 'warning-text': snapshot.unindexed_files !== null && snapshot.unindexed_files > 0 }">{{ formatCount(snapshot.unindexed_files) }}</strong></div>
-              <div><span class="label">缺源</span><strong class="number" :class="{ 'warning-text': snapshot.missing_source_files !== null && snapshot.missing_source_files > 0 }">{{ formatCount(snapshot.missing_source_files) }}</strong></div>
+              <RagStat label="待入库" :value="formatCount(snapshot.unindexed_files)" :tone="snapshot.unindexed_files ? 'warning' : 'normal'" />
+              <RagStat label="缺源" :value="formatCount(snapshot.missing_source_files)" :tone="snapshot.missing_source_files ? 'warning' : 'normal'" />
             </div>
-            <n-tag v-if="snapshot.unindexed_files === 0 && snapshot.missing_source_files === 0" type="success" size="small" :bordered="false">已同步</n-tag>
+            <n-tag v-if="snapshot.unindexed_files === 0 && snapshot.missing_source_files === 0" type="success" size="small" :bordered="false">路径覆盖完整</n-tag>
             <n-tag v-else-if="snapshot.unindexed_files !== null && snapshot.missing_source_files !== null" type="warning" size="small" :bordered="false">待检查</n-tag>
           </n-card>
         </div>
@@ -159,9 +156,7 @@ function percentWidth(percent: number | null) {
               <div v-if="snapshot.storage.volumes.length">
                 <div v-for="(volume, i) in snapshot.storage.volumes" :key="i" class="volume">
                   <div class="measure-label"><span class="volume-label" :title="volume.labels.join(' / ')">{{ volume.labels.join(' / ') }}</span><strong>{{ formatPercent(volumeUsage(volume.free_bytes, volume.total_bytes)) }}</strong></div>
-                  <div v-if="volumeUsage(volume.free_bytes, volume.total_bytes) !== null" class="track size-track" role="img" :aria-label="`磁盘已用 ${formatPercent(volumeUsage(volume.free_bytes, volume.total_bytes))}`">
-                    <span class="fill" :class="(volumeUsage(volume.free_bytes, volume.total_bytes) ?? 0) >= 90 ? 'warn' : 'good'" :style="{ width: percentWidth(volumeUsage(volume.free_bytes, volume.total_bytes)) }"></span>
-                  </div>
+                  <RagProgress :percentage="volumeUsage(volume.free_bytes, volume.total_bytes)" :label="`磁盘使用率：${volume.labels.join(' / ')}`" :tone="(volumeUsage(volume.free_bytes, volume.total_bytes) ?? 0) >= 90 ? 'warning' : 'success'" :height="12" />
                   <div class="legend"><span>可用 {{ formatBytes(volume.free_bytes) }}</span><span>共 {{ formatBytes(volume.total_bytes) }}</span></div>
                 </div>
               </div>
@@ -177,9 +172,7 @@ function percentWidth(percent: number | null) {
             </div>
             <div v-if="snapshot.task.total !== null" class="task-progress">
               <div class="measure-label"><span>最近任务 · 成功 / 计划</span><strong>{{ formatCount(snapshot.task.done) }} / {{ formatCount(snapshot.task.total) }}</strong></div>
-              <div v-if="taskProgress !== null" class="track size-track" role="progressbar" aria-label="成功文档占计划比例" :aria-valuenow="taskProgress" aria-valuemin="0" aria-valuemax="100">
-                <span class="fill" :class="snapshot.task.phase === 'failed' || snapshot.task.phase === 'partial' ? 'warn' : 'good'" :style="{ width: percentWidth(taskProgress) }"></span>
-              </div>
+              <RagProgress :percentage="taskProgress" label="成功文档占计划比例" :tone="snapshot.task.phase === 'failed' || snapshot.task.phase === 'partial' ? 'warning' : 'success'" :height="12" :unknown="snapshot.task.total === 0 ? '无计划文档' : '进度未知'" />
             </div>
             <div v-if="snapshot.task.errors !== null" class="status-row"><span>错误</span><strong :class="{ 'warning-text': snapshot.task.errors > 0 }">{{ formatCount(snapshot.task.errors) }}</strong></div>
             <div class="status-row"><span>最近入库</span><span>{{ formatSampledAt(snapshot.last_ingest) }}</span></div>
@@ -208,7 +201,7 @@ function percentWidth(percent: number | null) {
         </div>
         <details class="sampling-note">
           <summary>统计口径</summary>
-          <p>主手册库与独立知识库分开统计。待入库、缺源为路径差集；仅完整采样展示覆盖率与图表。文件逻辑大小不含运行数据、备份或临时工作区，不等同磁盘物理占用；同文件系统容量仅列一次。数据源只列配置状态，不主动探测。采样缓存 {{ snapshot.refresh_after_seconds }} 秒。</p>
+          <p>主手册库与独立知识库分开统计。待入库、缺源为路径差集，不代表源文件内容版本一致；仅完整采样展示覆盖率与图表。文件逻辑大小不含运行数据、备份或临时工作区，不等同磁盘物理占用；同文件系统容量仅列一次。数据源只列配置状态，不主动探测。采样缓存 {{ snapshot.refresh_after_seconds }} 秒。</p>
         </details>
       </template>
       <n-empty v-else-if="!loading" description="暂无采样，点击刷新重试" />

@@ -1,71 +1,26 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-
-const props = defineProps<{
-  items: { name: string; chunks: number }[]
-}>()
-
-const max = computed(() => Math.max(1, ...props.items.map((i) => i.chunks)))
-const total = computed(() => props.items.reduce((s, i) => s + i.chunks, 0))
+import { computed, defineAsyncComponent } from 'vue'
+import { NEmpty, NTable } from 'naive-ui'
+import { categoryTop } from './ui/chartModel'
+const RagChart=defineAsyncComponent(()=>import('./ui/RagChart.vue'))
+const props=defineProps<{items:{name:string;chunks:number}[]}>()
+const data=computed(()=>categoryTop(props.items))
+const categories=computed(()=>data.value.rows.map(r=>r.name))
+const series=computed(()=>[{label:'分块数',color:'var(--rag-accent)',values:data.value.rows.map(r=>r.chunks)}])
+function pct(n:number){return data.value.total? (100*n/data.value.total).toLocaleString('zh-CN',{maximumFractionDigits:1})+'%':'—'}
 </script>
-
 <template>
-  <div class="cat-list">
-    <div v-for="c in items" :key="c.name" class="cat">
-      <span class="name" :title="c.name">{{ c.name }}</span>
-      <div class="track">
-        <div class="fill" :style="{ width: (c.chunks / max) * 100 + '%' }" />
-      </div>
-      <span class="n">{{ c.chunks }}</span>
-      <span class="pct">{{ total ? Math.round((c.chunks / total) * 100) : 0 }}%</span>
-    </div>
+  <div class="category-chart">
+    <template v-if="data.rows.length && data.total > 0">
+      <RagChart :categories="categories" :series="series" kind="horizontal-bar" :show-legend="false" :height="Math.max(180,data.rows.length*26+36)" description="按分块数量降序的类别分布，最多12类和其余类别" />
+      <details><summary>分块数与占比 · {{ data.valid }} 类</summary><NTable size="small"><thead><tr><th>类别</th><th>块数</th><th>占比</th></tr></thead><tbody><tr v-for="row in data.rows" :key="row.key"><td>{{ row.name }}</td><td>{{ row.chunks.toLocaleString('zh-CN') }}</td><td>{{ pct(row.chunks) }}</td></tr></tbody></NTable></details>
+    </template>
+    <NEmpty v-else description="暂无类别分块数据" />
   </div>
 </template>
-
 <style scoped>
-.cat-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.cat {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-}
-.name {
-  flex: 0 1 150px;
-  min-width: 0;
-  color: #a6adc8;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.track {
-  flex: 1 1 90px;
-  min-width: 16px;
-  height: 12px;
-  background: #313244;
-  border-radius: 6px;
-  overflow: hidden;
-}
-.fill {
-  height: 100%;
-  background: linear-gradient(90deg, #89b4fa, #a6e3a1);
-  border-radius: 6px;
-  transition: width 0.4s;
-}
-.n {
-  flex: 0 0 52px;
-  text-align: right;
-  color: #f9e2af;
-  font-variant-numeric: tabular-nums;
-}
-.pct {
-  flex: 0 0 38px;
-  text-align: right;
-  color: #6c7086;
-  font-variant-numeric: tabular-nums;
-}
+.category-chart { min-width:0; }
+details { color:var(--rag-muted); font-size:13px; }
+summary { cursor:pointer; }
+td { overflow-wrap:anywhere; }
 </style>

@@ -1,20 +1,24 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { chartCeiling, milliseconds, numberLabel, seriesGeometry } from '../src/runtimeApi.ts'
+import { milliseconds, numberLabel } from '../src/runtimeApi.ts'
+import { buildChartOption } from '../src/components/ui/chartModel.ts'
 
 test('null buckets break lines and never invent a zero', () => {
-  const series = seriesGeometry([1, 3, null, 2, null], 4, 100, 40)
-  assert.equal(series.paths.length, 2)
-  assert.equal(series.points.length, 3)
-  assert.deepEqual(series.points.map(p => p.i), [0, 1, 3])
-  assert.equal(series.paths[1], 'M75.00 20.00')
-  assert.deepEqual(seriesGeometry([null, null], 1, 100, 40).points, [])
+  const option = buildChartOption({categories:['1','2','3','4','5'],series:[{label:'测试',color:'#123456',values:[1,3,null,2,null]}],description:'测试'})
+  assert.deepEqual(option.series[0]?.data,[1,3,null,2,null])
+  assert.equal(option.series[0]?.type,'line')
+  assert.equal(option.series[0]?.connectNulls,false)
+  const allNull=buildChartOption({categories:['1','2'],series:[{label:'测试',color:'#123456',values:[null,null]}],description:'测试'})
+  assert.deepEqual(allNull.series[0]?.data,[null,null])
 })
 test('zero is a real observation; unknown numbers remain visibly missing', () => {
-  assert.equal(seriesGeometry([0], 1, 100, 40).points[0]?.y, 40)
-  assert.equal(chartCeiling([[null, 0], [null]]), 1)
-  assert.equal(chartCeiling([[null, 3.2], [9.9]]), 10)
+  const option = buildChartOption({categories:['1'],series:[{label:'测试',color:'#123456',values:[0]}],description:'测试',incompleteLast:true})
+  assert.deepEqual(option.series[0]?.data,[0])
+  assert.deepEqual(option.xAxis.data,['1（进行中）'])
+  assert.equal(option.yAxis.min,0)
   assert.equal(numberLabel(null), '—')
   assert.equal(milliseconds(null), '—')
   assert.equal(milliseconds(0), '0 ms')
+  assert.equal(option.tooltip.valueFormatter(null),'未知')
+  assert.equal(option.tooltip.valueFormatter(0),'0')
 })

@@ -1,0 +1,1 @@
+import{G as e,u as t}from"./_plugin-vue_export-helper-gihqKkHL.js";function n(n,r){return e(n,e=>{e!==void 0&&(r.value=e)}),t(()=>n.value===void 0?r.value:n.value)}function r(e,t=`default`,n=[]){let r=e.$slots[t];return r===void 0?n:r()}export{n,r as t};

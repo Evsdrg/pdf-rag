@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { NAlert, NButton, NCard, NSpin, NTag } from 'naive-ui'
-import RuntimeLineChart from '../components/RuntimeLineChart.vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref } from 'vue'
+import { NAlert, NButton, NCard, NSpin, NTable, NTag } from 'naive-ui'
+import RagStat from '../components/ui/RagStat.vue'
+import { metricBucketsText } from '../components/ui/chartModel'
+const RagChart = defineAsyncComponent(() => import('../components/ui/RagChart.vue'))
 import { getRuntimeMetrics, milliseconds, numberLabel } from '../runtimeApi'
 import type { MetricsWindow, RuntimeMetrics } from '../runtimeApi'
 
@@ -43,13 +45,20 @@ onUnmounted(() => {
   if (timer) clearInterval(timer)
 })
 
-const starts = computed(() => metrics.value?.buckets.map(b => b.start) ?? [])
+const categories = computed(() => metrics.value?.buckets.map(b => metricBucketsText(b.start, metrics.value!.bucket_seconds)) ?? [])
+const bucketLabel = computed(() => metrics.value ? (metrics.value.bucket_seconds/3600)+' 小时 / 桶' : '')
+const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone
+const rangeCaption = computed(() => {
+  const m=metrics.value
+  if(!m?.buckets.length) return ''
+  return metricBucketsText(m.buckets[0]!.start,m.bucket_seconds,true) + ' – ' + metricBucketsText(m.buckets.at(-1)!.start+m.bucket_seconds,m.bucket_seconds,true)
+})
 const callSeries = computed(() => [
-  { label: '调用', color: 'var(--rag-accent)', values: metrics.value?.buckets.map(b => b.calls) ?? [] },
-  { label: '错误', color: '#f09b97', values: metrics.value?.buckets.map(b => b.errors) ?? [] },
+  { label: '成功', color: 'var(--rag-accent)', values: metrics.value?.buckets.map(b => b.calls == null || b.errors == null || b.errors > b.calls ? null : b.calls-b.errors) ?? [] },
+  { label: '错误', color: 'var(--rag-error)', values: metrics.value?.buckets.map(b => b.errors) ?? [] },
 ])
 const latencySeries = computed(() => [
-  { label: '平均耗时', color: '#83d4ad', values: metrics.value?.buckets.map(b => b.avg_ms) ?? [] },
+  { label: '平均耗时', color: 'var(--rag-success)', values: metrics.value?.buckets.map(b => b.avg_ms) ?? [] },
 ])
 const callCount = computed(() => metrics.value?.status === 'observed' ? metrics.value.total.calls : null)
 const errorCount = computed(() => metrics.value?.status === 'observed' ? metrics.value.total.errors : null)
@@ -79,27 +88,28 @@ const successRate = computed(() => {
           <span class="rag-muted">{{ new Date(metrics.sampled_at * 1000).toLocaleString('zh-CN') }}</span>
         </div>
         <div class="summary">
-          <n-card size="small" :bordered="true"><span>已采集 MCP 调用</span><strong>{{ numberLabel(callCount) }}</strong></n-card>
-          <n-card size="small"><span>错误</span><strong>{{ numberLabel(errorCount) }}</strong></n-card>
-          <n-card size="small"><span>成功率</span><strong>{{ successRate }}</strong></n-card>
-          <n-card size="small"><span>平均耗时</span><strong>{{ milliseconds(metrics.total.avg_ms) }}</strong></n-card>
+          <n-card size="small"><RagStat label="已采集 MCP 调用" :value="numberLabel(callCount)" /></n-card>
+          <n-card size="small"><RagStat label="错误" :value="numberLabel(errorCount)" :tone="errorCount ? 'error' : 'normal'" /></n-card>
+          <n-card size="small"><RagStat label="成功率" :value="successRate" /></n-card>
+          <n-card size="small"><RagStat label="平均耗时" :value="milliseconds(metrics.total.avg_ms)" /></n-card>
         </div>
+        <div class="range-caption"><span>{{ rangeCaption }} · {{ timezone }}</span><n-tag size="small">{{ bucketLabel }} · 末桶进行中</n-tag></div>
         <div class="chart-grid">
           <n-card title="MCP 调用趋势" size="small">
-            <RuntimeLineChart :starts="starts" :bucket-seconds="metrics.bucket_seconds" :series="callSeries" />
+            <RagChart :categories="categories" :series="callSeries" kind="bar" stacked incomplete-last description="MCP 各时间桶成功和错误次数，未观测区间留空，末桶未完成" />
           </n-card>
           <n-card title="MCP 耗时趋势" size="small">
-            <RuntimeLineChart :starts="starts" :bucket-seconds="metrics.bucket_seconds" :series="latencySeries" unit=" ms" />
+            <RagChart :categories="categories" :series="latencySeries" unit=" ms" incomplete-last description="MCP 各时间桶平均耗时，未观测区间断线，末桶未完成" />
           </n-card>
         </div>
         <div class="chart-grid">
           <n-card title="工具调用分布" size="small">
             <div v-if="metrics.tools.length" class="tool-table-scroll">
-              <table class="tools"><thead><tr><th>工具</th><th>调用</th><th>错误</th><th>平均耗时</th></tr></thead>
+              <n-table class="tools" size="small" :single-line="false"><thead><tr><th>工具</th><th>调用</th><th>错误</th><th>平均耗时</th></tr></thead>
                 <tbody><tr v-for="tool in metrics.tools" :key="tool.tool">
                   <td>{{ tool.tool === 'other' ? '其他工具' : tool.tool }}</td><td>{{ numberLabel(tool.calls) }}</td><td>{{ numberLabel(tool.errors) }}</td><td>{{ milliseconds(tool.avg_ms) }}</td>
                 </tr></tbody>
-              </table>
+              </n-table>
             </div>
             <div v-else class="empty">暂无记录</div>
           </n-card>
@@ -110,18 +120,24 @@ const successRate = computed(() => {
                 <div><span>检索记录</span><strong>{{ numberLabel(metrics.retrieval_sample.observations) }}</strong></div>
                 <div><span>缓存命中</span><strong>{{ numberLabel(metrics.retrieval_sample.cache_hits) }}</strong></div>
                 <div><span>降级</span><strong>{{ numberLabel(metrics.retrieval_sample.degraded) }}</strong></div>
-                <div><span>未缓存 P50 / P95</span><strong>{{ milliseconds(metrics.retrieval_sample.uncached_p50_ms) }} / {{ milliseconds(metrics.retrieval_sample.uncached_p95_ms) }}</strong></div>
+                <div><span>未缓存 P50 / P95（n={{ metrics.retrieval_sample.uncached_latency_samples }}）</span><strong>{{ milliseconds(metrics.retrieval_sample.uncached_p50_ms) }} / {{ milliseconds(metrics.retrieval_sample.uncached_p95_ms) }}</strong></div>
               </div>
-              <table class="tools upstream"><thead><tr><th>模型接口</th><th>调用</th><th>尝试</th><th>重试</th></tr></thead>
+              <n-table class="tools upstream" size="small" :single-line="false"><thead><tr><th>模型接口</th><th>调用</th><th>尝试</th><th>重试</th></tr></thead>
                 <tbody>
                   <tr v-for="(item, op) in metrics.retrieval_sample.upstream" :key="op"><td>{{ op === 'embeddings' ? '向量化' : '重排' }}</td><td>{{ numberLabel(item.calls) }}</td><td>{{ numberLabel(item.attempts) }}</td><td>{{ numberLabel(item.retries) }}</td></tr>
                 </tbody>
-              </table>
+              </n-table>
             </template>
             <div v-else class="empty">{{ metrics.retrieval_sample.status === 'unavailable' ? '日志暂不可读' : '暂无检索计时记录' }}</div>
-            <div class="sample-note rag-muted">当前日志尾部最多 1 MiB · 非指定时间范围</div>
+            <div class="sample-note rag-muted">当前日志尾部最多 1 MiB{{ metrics.retrieval_sample.tail_truncated ? "（已截断）" : "" }} · 非指定时间范围</div>
           </n-card>
         </div>
+        <details class="rag-muted">
+          <summary>各时间桶明细</summary>
+          <div class="tool-table-scroll"><n-table size="small"><thead><tr><th>开始时间（{{ timezone }}）</th><th>调用</th><th>错误</th><th>平均耗时</th></tr></thead><tbody>
+            <tr v-for="(bucket,i) in metrics.buckets" :key="bucket.start"><td>{{ metricBucketsText(bucket.start,metrics.bucket_seconds,true) }}{{ i === metrics.buckets.length-1 ? '（进行中）' : '' }}</td><td>{{ numberLabel(bucket.calls) }}</td><td>{{ numberLabel(bucket.errors) }}</td><td>{{ milliseconds(bucket.avg_ms) }}</td></tr>
+          </tbody></n-table></div>
+        </details>
         <details class="rag-muted">
           <summary>统计口径</summary>
           <p>MCP 图表统计新版开始采集的工具调用完成次数；工具错误、异常和取消均计为错误。仅按 UTC 聚合，标签为浏览器本地时间；没有观测的时段留空，不代表服务无调用。最后一个时间桶尚未结束；按批写入，崩溃或存储故障可能丢失尚未保存的统计。保留 30 天，不记录请求文本或结果。</p>
@@ -134,8 +150,8 @@ const successRate = computed(() => {
 </template>
 <style scoped>
 .runtime-page { min-width: 0; width: 100%; }
-.toolbar, .status-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.status-row { margin-bottom: 12px; }
+.toolbar, .status-row, .range-caption { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.status-row, .range-caption { margin-bottom: 12px; }.range-caption { color:var(--rag-muted);font-size:13px;justify-content:space-between; }
 .status-row .rag-muted { margin-left: auto; font-size: 12px; }
 .summary { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: var(--rag-gap); margin-bottom: var(--rag-gap); }
 .summary span, .sample-grid span { display: block; color: var(--rag-muted); font-size: 13px; }
