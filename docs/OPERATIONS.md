@@ -162,6 +162,8 @@ curl -X POST -H "Content-Type: application/json" \
 
 导入先校验，再在目标文件系统暂存，依次发布手册、配置、索引和商品绑定。**本次进程能捕获的异常**会触发逆序回滚；撤销失败时保留并报告恢复路径。它不是跨目录原子事务，也没有断电后自动回滚保证。硬中断或提示回滚未完成时，先暂停写入，保留现场，按路径核对原件、设置、绑定和旧索引，再决定恢复哪一份。
 
+Windows 原生运行时，重建或还原前尽量停掉独立 Web/MCP 和索引读写进程；从 Web 导入时应暂停并发查询及独立客户端。原子替换遇到暂时的文件共享冲突会有界重试，仍失败时保留恢复现场、查明句柄占用后再处理。不要以复制-删除替代提交，也不要强删锁文件、待补清单或备份来消除报错。外部文件发布依赖目标文件系统的硬链接语义，遇到不支持的文件系统应更换存储根，不降低不覆盖约束。
+
 完整交付包的生成使用 `tools/build_release.py`，见[部署指南](../DEPLOY.md#3-交付包部署)。
 
 ## 4. 配置与发布检查
@@ -198,7 +200,7 @@ curl -X POST -H "Content-Type: application/json" \
 
 - 空白页：确认 `web/dist/index.html` 存在且完整；前端改动需重新 `pnpm build`。
 - 首屏显示 0：检查是否在读任务进度而非索引统计，文档数以 `/api/stats` 和文件库为准。
-- 端口占用：调整 `BACKEND_PORT`，或确认并停止真正占用者，不要盲目杀相关进程。
+- 端口占用：uv 裸机调整 `BACKEND_PORT` 并重启；Compose 调整宿主 `PDF_RAG_PORT` 并重新创建容器。确认并停止真正的占用者，不要盲目杀相关进程。见 [uv 部署](DEPLOY-UV.md) 和 [Compose 部署](DEPLOY-DOCKER.md)。
 - 客户端调用旧 `/api/search`、`/api/page` 等：查询与读取已统一到 `/api/v2/*`，按[HTTP API](HTTP-API.md)迁移，旧别名不保留。
 - MCP 连接失败：确认地址保留尾斜杠 `/mcp/`。Streamable HTTP 已无状态，服务更新后无需因旧
   `Mcp-Session-Id` 重新 initialize；再用工具清单和 `schema_version=2` 核对版本。

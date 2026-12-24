@@ -46,7 +46,8 @@
 | `MCP_MANUAL_BACKEND` | 只用于独立 MCP 的手册委托。跨容器指定唯一后端服务源地址，如 `http://pdf-rag:8100`，不含路径、凭据、查询或片段 |
 | `MCP_INPROC` / `MCP_PATH` | 默认 `1`，与后端同进程挂载 `/mcp`；设 `0` 只取消挂载，不自动拉起独立服务 |
 | `MCP_TRANSPORT` / `MCP_HOST` / `MCP_PORT` | 独立 `server.py` 默认 `stdio`；选择 `http` 时默认监听 `0.0.0.0:8101` |
-| `BACKEND_HOST` / `BACKEND_PORT` | 监听地址和端口，默认 `127.0.0.1:8100` |
+| `BACKEND_HOST` / `BACKEND_PORT` | 裸机监听地址和端口，默认 `127.0.0.1:8100`；进程环境优先于项目 `.env`，改动需重启守护 |
+| `PDF_RAG_PORT` | Compose 宿主发布端口（默认 8100），容器内固定监听 `0.0.0.0:8100`，更改宿主端口不需改容器端口；见 [Compose 部署](DEPLOY-DOCKER.md#2-首次部署) |
 
 `.env.example` 是示例，不是所有部署都应照抄的服务契约。完整可调项及范围以 Web 配置中心和 `backend/config.py` 注册表为准。
 

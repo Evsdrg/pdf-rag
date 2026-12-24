@@ -116,7 +116,7 @@ DB_PATH="$new" .venv/bin/python tools/eval_relations.py --dataset "$work/relocat
 ```bash
 # 1) 生成方案（只输出 TSV，不改文件）；先看清单再决定
 uv run python tools/rename_manuals.py --root /path/to/芯片手册
-# 2) 演练：校验源齐全/目标不冲突，产出 manifest 与 rollback.sh
+# 2) 演练：校验源齐全/目标不冲突，产出改名清单与回滚脚本
 uv run python tools/apply_rename.py --root /path/to/芯片手册 \
     --plan /path/to/rename_plan.tsv --backup /path/to/_backup/rename-YYYYMMDD
 # 3) 确认后真正改名
@@ -124,6 +124,8 @@ uv run python tools/apply_rename.py ... --execute
 # 4) 按清单定向重提取（不要用 shell 展开路径，含空格会退化成全量重建）
 uv run python tools/reingest_files.py --list affected_files.txt
 ```
+
+回滚使用备份目录内生成的跨平台 Python 回滚脚本 `rollback.py`，例如在项目根目录运行 `uv run --frozen python <备份目录>/rollback.py`；Windows PowerShell 给含空格的脚本路径加引号。原有 Bash `rollback.sh` 保留给 Linux 既有工作流。回滚前暂停索引写入、先核对清单与原件版本，不直接覆盖其他文件。
 
 命名约定：`<厂商>_<型号>_<类别>_<描述>_<版本>`，参考立创的
 `C126672_姿态传感器-陀螺仪_LSM6DSLTR_规格书.pdf`。版本号原样保留（`RevM`、`V1.0`、

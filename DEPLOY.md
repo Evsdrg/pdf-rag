@@ -6,11 +6,11 @@
 
 | 方式 | 适用场景 | 启动入口 |
 |---|---|---|
-| 仓库 + uv | 本机开发或裸机运行 | `uv run run_backend.py` |
-| 仓库 + Docker Compose | 单容器部署 Web、REST 和 MCP | `docker compose up -d --build` |
+| [仓库 + uv](docs/DEPLOY-UV.md) | Linux/NAS 本机开发、Windows x64 原生试行 | `uv run --frozen run_backend.py` |
+| [仓库 + Docker Compose](docs/DEPLOY-DOCKER.md) | Linux/NAS、Windows Docker Desktop（WSL2/Linux 容器） | `docker compose up -d --build` |
 | 交付包 | 将源码、索引和可选手册一起迁移到另一台机器 | 解压后按包内布局启动 |
 
-三种方式共用 `.env` 和 `data/settings.json` 的配置语义。裸机默认监听 `127.0.0.1:8100`，Compose 已设容器内监听 `0.0.0.0:8100`。
+三种方式共用 `.env` 和 `data/settings.json` 的配置语义。裸机默认监听 `127.0.0.1:8100`，Compose 已设容器内监听 `0.0.0.0:8100`，默认将宿主端口发布在所有网卡上。Windows x64 原生为试行路径，Windows ARM64 暂不支持；独立 Books Collection 需要 POSIX 安全原件读取，不支持 Windows 原生进程。完整平台、配置、升级与验证边界见上述各自指南。
 
 **升级注意：未配置任何令牌时，单份手册由默认拒绝变为默认允许。** 这适合只有可信用户能访问的实例。立创在线访问仍需 `LCSC_ENABLED=1`。如需限制取件，请在升级前设置 `MANUAL_ACCESS=token` 并通过部署环境注入 `MANUAL_TOKEN`；只配置了 `ADMIN_TOKEN` 的旧部署仍需原管理头。重启、关闭、归档规则、目录预建和外部全量同步仍要求 `ADMIN_TOKEN`，未配置则禁用。两种令牌都不是全站鉴权，配置、索引维护和数据包等路由仍需从网络或反向代理限制访问。
 
@@ -18,72 +18,17 @@
 
 ### 2.1 准备配置
 
-默认使用 Python 3.14；项目支持 Python 3.13 及以上版本，并使用 [uv](https://docs.astral.sh/uv/)。前端 `web/dist` 已随仓库提供，不修改前端时不需要 Node.js。
+从 [uv 裸机部署](docs/DEPLOY-UV.md) 或 [Docker Compose 部署](docs/DEPLOY-DOCKER.md) 选择具体安装步骤；Windows PowerShell、WSL2、Linux/NAS、端口、目录权限及版本回退命令均在对应指南中。下面只保留两条路径共同的配置约定。
 
-```bash
-cp .env.example .env
-```
-
-至少核对手册路径、索引路径和嵌入服务。`EMBED_API_KEY` 由部署者自行提供，不随仓库或数据包分发。不要用文档中的示例地址、模型或维度覆盖自己索引的实际契约；完整规则见[配置说明](docs/CONFIGURATION.md)。
-
-```bash
-uv sync
-uv run run_backend.py
-```
-
-Docker Compose 部署时，先在项目根目录的 `.env` 中设置以下路径和参数。已有实例保留原来的宿主机目录、端口和运行用户。
-
-```dotenv
-MANUALS_HOST_DIR=../manuals
-PDF_ROOT=/manuals
-PDF_RAG_PORT=8100
-PDF_RAG_USER=1000:1000
-PDF_RAG_IMAGE=pdf-rag:latest
-```
-
-Compose 默认读取 `.env`，容器也将它挂载到 `/app/.env`。若另用 `.env.compose` 做插值，每次命令都要显式加 `docker compose --env-file .env.compose`，容器内配置仍来自 `.env`。先确认手册目录存在，创建可写的运行目录，再启动。
-
-```bash
-mkdir -p index.lance parsed logs data
-docker compose config --quiet
-docker compose up -d --build
-docker compose ps
-```
-
-Compose 默认把宿主 `MANUALS_HOST_DIR`（未设时为 `../manuals`）只读挂到 `/manuals`，需在 `.env` 中设置 `PDF_ROOT=/manuals`。确认手册已挂载，容器用户能写 `data/` 和 `index.lance/`。外部手册默认写 `data/external/`。恢复到只读手册根时应先在宿主备妥原件，导入时关闭「还原手册」；挂载点内的索引备份见[数据包迁移](docs/OPERATIONS.md#3-数据包迁移)。
-
-**可选：命名存储根。** 默认外部根 `default` 由 `EXTERNAL_ROOT` 指定。要另用一块盘，先在服务端挂载，再在部署环境中登记，例如：
-
-```dotenv
-EXTERNAL_ROOTS_JSON='{"nas":"/mnt/manuals-ext"}'
-```
-
-裸机填本机绝对路径；Compose 需另外给 `pdf-rag` 服务挂载可写卷（如 `/srv/manuals-ext:/mnt/manuals-ext:rw`），JSON 填**容器内**路径。普通根、默认外部根、各命名根的真实路径不得相同或互相嵌套；保留 `PDF_ROOT/external/` 和 `EXTERNAL_ROOT/@roots/`，不要创建同名目录。所有读写进程都要能按同一根名访问对应原件，变更后重启。
-
-管理员在「配置中心 → 手册归档 → 存储位置」选择 `nas`，填相对前缀 `研发/手册`，得到逻辑路径 `external/@roots/nas/研发/手册/…`。不在 Web 登记磁盘路径；根缺失不回退到 `default`。迁移时[另备份映射和归档规则](docs/OPERATIONS.md#3-数据包迁移)。
-
-升级前确认没有正在执行的入库或维护任务。修改前端时用 Node.js 24 在 `web/` 中运行 `pnpm install --frozen-lockfile` 和 `pnpm build`，将 `web/dist` 与源码一起提交。Docker 构建直接复制该目录。以下命令适用于已有的单容器 Git 部署，在原 Compose 项目目录执行。
-
-```bash
-rev=$(git rev-parse --short HEAD)
-docker compose config --quiet &&
-docker image tag "$(docker inspect -f '{{.Image}}' pdf-rag)" "pdf-rag:before-$rev" &&
-docker compose build --build-arg VCS_REF="$(git rev-parse HEAD)" pdf-rag &&
-docker compose up -d --no-build --pull never pdf-rag
-docker compose ps
-```
-
-若新容器启动失败，检查 `docker compose logs --tail 100 pdf-rag`。本次升级未变更数据格式时，可在同一终端运行 `PDF_RAG_IMAGE="pdf-rag:before-$rev" docker compose up -d --no-build --pull never pdf-rag` 回退镜像。不要用代码同步命令覆盖 `.env`、`data/`、`index.lance/`、日志或手册目录。
+- `PDF_ROOT` 为普通手册根，`DB_PATH` 为索引目录，`EXTERNAL_ROOT` 为默认外部可写手册根。只在初次安装复制 `.env.example`；已有实例应保留 `.env`、`data/settings.json` 与索引契约。裸机使用宿主路径，Docker 使用容器内路径，并在 Compose 登记宿主挂载。仅凭路径存在不能认定挂载正确。
+- `EMBED_API_KEY` 等密钥由部署者自行提供，不随仓库、镜像或数据包分发。不要用示例模型、地址或维度覆盖已有索引的实际契约。完整配置与优先级见[配置说明](docs/CONFIGURATION.md)；纯本地验证可用 [FTS-only 独立空库](docs/FTS-ONLY.md)。
+- **可选命名存储根：** 默认外部根 `default` 由 `EXTERNAL_ROOT` 指定。另盘先做好挂载，再在服务端 `EXTERNAL_ROOTS_JSON` 登记根名到绝对路径，例如 `EXTERNAL_ROOTS_JSON='{"nas":"/mnt/manuals-ext"}'`。裸机填写真实宿主路径（Windows 示例见 uv 指南）；Compose 的 JSON 填容器内路径并增加可写挂载。
+- 普通根、默认外部根、各命名根的真实路径不得相同或互相嵌套；保留 `PDF_ROOT/external/` 和 `EXTERNAL_ROOT/@roots/`，不要创建同名目录。所有读写进程都要按相同根名访问对应原件，变更后重启。
+- 管理员在「配置中心 → 手册归档 → 存储位置」选择 `nas`，填写相对前缀 `研发/手册` 得到逻辑路径 `external/@roots/nas/研发/手册/…`；不在 Web 登记磁盘路径，根缺失不回退 `default`。迁移时另备份映射、归档规则和原件，见[数据包迁移](docs/OPERATIONS.md#3-数据包迁移)。
 
 ### 2.2 验证
 
-打开 `http://127.0.0.1:8100`，再检查统计接口：
-
-```bash
-python -c "import json,urllib.request; print(json.load(urllib.request.urlopen('http://127.0.0.1:8100/api/stats'))['files'])"
-```
-
-首次没有索引时，先通过 Web「索引状态」手动运行增量索引。文档数以 `/api/stats` 和文件库为准；`run_state.json` 只表示最近一次任务进度，不是索引内容清单。
+按 [uv 启动与验证](docs/DEPLOY-UV.md#3-启动与验证) 或 [Docker 启动与验证](docs/DEPLOY-DOCKER.md#4-启动健康检查和-mcp) 检查 Web、`/api/health`、`/api/stats` 和实际源目录，端口以实际部署为准。首次没有索引时先通过 Web「索引状态」手动运行增量索引；文档数以 `/api/stats` 和文件库为准，`run_state.json` 只表示最近一次任务进度，不是索引内容清单。
 
 ## 3. 交付包部署
 
@@ -93,7 +38,7 @@ python -c "import json,urllib.request; print(json.load(urllib.request.urlopen('h
 pdf-rag-<日期>/
 ├── backend/、server.py、run_backend.py
 ├── web/                    前端源码与已构建 dist
-├── .env.example、DEPLOY.md、MANIFEST.txt
+├── .env.example、DEPLOY.md、MANIFEST.txt、docs/
 ├── pdf/                    索引引用的原始 PDF/Markdown（可选）
 ├── parsed/                 块级 JSONL 与按页重建文本，供审阅
 └── index.lance/            主表、全文索引和向量分区
@@ -112,13 +57,13 @@ zstd -d pdf-rag-<日期>.tar.zst
 tar -xf pdf-rag-<日期>.tar
 ```
 
-也可在 Python 3.13 或更高版本中解包**可信的自有交付包**：
+也可使用已安装 `zstandard` 的 Python 3.13 或更高版本解包**可信的自有交付包**：
 
 ```bash
 python -c "import tarfile,zstandard as z; f=open('pdf-rag-<日期>.tar.zst','rb'); tarfile.open(fileobj=z.ZstdDecompressor().stream_reader(f),mode='r|').extractall('.',filter='data')"
 ```
 
-`.zip` 用常见解压工具即可。随后进入解压目录，复制 `.env.example` 为 `.env`，按 `MANIFEST.txt` 与 `vec_meta` 核对服务配置，执行 `uv sync` 和 `uv run run_backend.py`。`PDF_ROOT`、`DB_PATH` 留空时分别使用包内 `pdf/` 和 `index.lance/`。
+`.zip` 用常见解压工具即可。随后进入解压目录，复制 `.env.example` 为 `.env`，按 `MANIFEST.txt` 与 `vec_meta` 核对服务配置，按 [uv 安装与启动](docs/DEPLOY-UV.md) 执行 `uv sync --frozen` 和 `uv run --frozen run_backend.py`。`PDF_ROOT`、`DB_PATH` 留空时分别使用包内 `pdf/` 和 `index.lance/`。
 
 包内已有索引时通常不需要重新提取或嵌入。若未随包携带手册，可先查索引；读页、页图和证据核验仍需对应版本的原件。先核对来源目录和 `/api/v2/status`，不要对未挂载好或空的手册目录运行增量同步。
 
@@ -163,7 +108,7 @@ Streamable HTTP 按无状态运行，服务更新后不要求因旧 `Mcp-Session
 }
 ```
 
-Windows 将 Python 路径改为 `.venv\\Scripts\\python.exe`。`cwd` 必须是项目根目录，以便读取 `.env`、语料和索引。stdio 无 HTTP 请求头；令牌模式由**启动客户端的进程环境**提供 `PDF_RAG_MANUAL_TOKEN`，不从项目 `.env` 自动授权。pi 使用同名客户端变量，另可设置 `PDF_RAG_MANUAL_TOKEN_HEADER`。可信模式均无需这些客户端变量。
+Windows 将 Python 路径改为 `<项目>/.venv/Scripts/python.exe`；Python/脚本与 cwd 必须使用实际绝对路径，JSON 里反斜杠需要成对转义，也可以使用正斜杠。`cwd` 必须是项目根目录，以便读取 `.env`、语料和索引。stdio 无 HTTP 请求头；令牌模式由**启动客户端的进程环境**提供 `PDF_RAG_MANUAL_TOKEN`，不从项目 `.env` 自动授权。pi 使用同名客户端变量，另可设置 `PDF_RAG_MANUAL_TOKEN_HEADER`。可信模式均无需这些客户端变量。
 
 ### 4.3 独立 HTTP / 跨容器
 
@@ -173,24 +118,7 @@ Windows 将 Python 路径改为 `.venv\\Scripts\\python.exe`。`cwd` 必须是�
 
 ## 5. 可选：本地 OCR 环境
 
-需要本机 PaddleOCR 时，单独建立约 4.9 GB 的 `ocr-env`，不要让它的依赖替换后端环境。远程 OCR 不需要此环境，配置方式见[配置说明](docs/CONFIGURATION.md)。
-
-```bash
-uv venv ocr-env --python 3.12
-```
-
-安装 Paddle 和 OCR 组件（Windows 示例）：
-
-```bash
-ocr-env\Scripts\python.exe -m pip install paddlepaddle-gpu==3.2.1 -i https://www.paddlepaddle.org.cn/packages/stable/cu126/
-# CPU 可改装 paddlepaddle==3.2.1 的 CPU 包
-ocr-env\Scripts\python.exe -m pip install "paddleocr==3.7.0" "paddlex==3.7.2"
-ocr-env\Scripts\python.exe ocr_service.py
-```
-
-Linux/macOS 将可执行文件路径换成 `ocr-env/bin/python`。GPU 包要求匹配的 CUDA 环境；CPU 不需要 GPU。
-
-本地服务默认监听 `127.0.0.1:8900`，首次运行可能下载模型。空闲模型卸载、串行推理和日志行为见[运维手册](docs/OPERATIONS.md)。OCR 只按低文本页策略处理候选页，不能保证恢复所有扫描、曲线化正文或图表内容。
+独立 PaddleOCR 安装步骤与 Windows/Linux 示例见 [uv 本地 OCR](docs/DEPLOY-UV.md#5-可选本地-ocr)；容器与宿主 OCR 的路由/监听限制见 [Docker OCR](docs/DEPLOY-DOCKER.md#5-可选-ocr)。不要将 PaddleOCR 依赖装入后端环境。普通 `uv venv` 默认没有 pip，如使用 `python -m pip` 须加 `--seed` 或使用 `uv pip install --python …`。远程 OCR 不需要本地 OCR 环境，细节见[配置说明](docs/CONFIGURATION.md)及[运维手册](docs/OPERATIONS.md)。
 
 ## 6. 启动后的下一步
 

@@ -22,7 +22,9 @@
 | 文档 | 只负责什么 |
 |---|---|
 | [项目 README](../README.md) | 项目定位、快速上手、代码导航、开发入口和许可证摘要 |
-| [部署指南](../DEPLOY.md) | 仓库/Docker/交付包的安装启动、MCP 接入和可选 OCR 环境 |
+| [部署总览](../DEPLOY.md) | 平台选择、共同配置/权限、交付包及 MCP 接入 |
+| [uv 裸机部署](DEPLOY-UV.md) | Linux/NAS、Windows x64（试行）安装启动、回退与本地 OCR 环境 |
+| [Docker Compose 部署](DEPLOY-DOCKER.md) | Linux/NAS、Windows WSL2、挂载/权限/命名卷、升级和回滚 |
 | [配置说明](CONFIGURATION.md) | 配置来源与优先级、密钥边界、模型切换、OCR 与并发生效时机 |
 | [pi 接入](../clients/pi/pdf-rag-pi/README.md) | pi 扩展安装、能力范围和离线适配测试 |
 

@@ -34,12 +34,13 @@ Web / pi     → /api/v2/*（查询、读页、目录与页图） /api/providers
 
 ## 快速开始
 
-项目默认使用 Python 3.14（兼容 Python 3.13+）和 [uv](https://docs.astral.sh/uv/)；前端构建产物已包含在仓库中，仅运行服务时不需要 Node.js。
+项目默认使用 Python 3.14（兼容 Python 3.13+）和 [uv](https://docs.astral.sh/uv/)；前端构建产物已包含在仓库中，仅运行服务时不需要 Node.js。下面是 Linux/NAS 裸机示例；Windows x64 PowerShell（试行）及 WSL2/Linux 容器可分别参考 [uv 裸机部署](docs/DEPLOY-UV.md) 和 [Docker Compose 部署](docs/DEPLOY-DOCKER.md)。Windows ARM64 原生暂不支持，独立 Books Collection 仍需 POSIX/Linux。
 
 ```bash
 cp .env.example .env        # 填写嵌入服务地址与 EMBED_API_KEY
-uv sync
-uv run run_backend.py       # 默认监听 http://127.0.0.1:8100
+mkdir -p pdf
+uv sync --frozen
+uv run --frozen run_backend.py       # 默认监听 http://127.0.0.1:8100
 ```
 
 启动后按以下流程使用：
@@ -94,7 +95,9 @@ docs/                                            架构、协议、配置、运�
 
 | 主题 | 文档 |
 |---|---|
-| 安装、Docker 部署与接入 MCP | [部署指南](DEPLOY.md) |
+| 安装方式选择、交付包与接入 MCP | [部署总览](DEPLOY.md) |
+| Linux/NAS 裸机、Windows x64 PowerShell | [uv 部署指南](docs/DEPLOY-UV.md) |
+| Linux/NAS、Windows WSL2 容器 | [Docker Compose 部署指南](docs/DEPLOY-DOCKER.md) |
 | 模型、路径、OCR、鉴权与并发参数 | [配置说明](docs/CONFIGURATION.md) |
 | 增量维护、碎片整理与故障排查 | [运维手册](docs/OPERATIONS.md) |
 | MCP / REST 协议、游标与错误码 | [MCP/Agent 协议](docs/MCP-PROTOCOL.md) · [HTTP API 参考](docs/HTTP-API.md) |
