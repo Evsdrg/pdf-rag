@@ -41,7 +41,7 @@
 ### #3（暂缓）：`INGEST_BUSY` 前置拒绝与批量导入
 
 - **现象**：并发调用 11 个 `pdf_rag_provider_import` 时，仅第 1 个请求进入下载并拉起索引，其余 10 个立即返回 `INGEST_BUSY`（HTTP 409）。
-- **源码现状**：`backend/document_import.py` 已在下载落盘后预留了抢锁失败返回 `pending_indexing=true` 的兜底，但 `backend/manual_service.py` 在下载前主动检查了 `ingest_lock.busy()` 并抛 `409 INGEST_BUSY`（该契约已被 `tests/test_archive.py` 锁定）。
+- **源码现状**：`backend/document_import.py` 已在下载落盘后预留了抢锁失败返回 `pending_indexing=true` 的兜底，但 `backend/manual_service.py` 在下载前主动检查了 `ingest_lock.busy()` 并抛 `409 INGEST_BUSY`（该契约已被 `tests/providers/test_archive.py` 锁定）。
 - **暂缓理由**：
   1. 写 LanceDB 阶段仍必须保持串行，以避免 MVCC 冲突和重复 `optimize()`；
   2. 在高频的“单文件查缺补漏 → 立即检索”场景下，修复单文件 `--only` 跳过全表 `optimize()` 后，串行等待已明显缩短；

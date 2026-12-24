@@ -111,7 +111,7 @@ def isolated_full(root: Path):
     """No real deployment data/config/credentials/upstream are touched."""
     from unittest.mock import patch
     from backend import config, ingest, library, search_cache
-    from tests.support import override_config
+    from tests.fixtures import override_config
 
     internal, external, index = root / "manuals", root / "external", root / "index.lance"
     for folder in (internal, external):

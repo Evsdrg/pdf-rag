@@ -54,6 +54,6 @@ PDF 按页、EPUB 按 spine、TXT 按段迭代，避免整个书正文驻留；M
 
 ## 测试
 
-    python -m unittest -v tests.test_document_contract
+    python -m unittest -v tests.documents.test_document_contract
 
 测试无网络、无模型、使用临时合成夹具；包括旧 Markdown 节偏移、PDF 物理页/无文字页、EPUB2/3 目录与 spine/脚注、HTML/TXT、章节推断、长度、版本和定位篡改、原件改动、ZIP 资源/路径/加密/实体及格式/编码/元数据限制。

@@ -214,4 +214,4 @@ Web 与 pi 使用统一协议，不猜测旧数组响应。pi 安装与工具说
 
 ## 7. 离线验收
 
-`tests/test_manual_access.py` 覆盖手册权限、HTTP 并发、独立 MCP 委托和真实 stdio 子进程；`tests/test_archive.py` 对合成 PDF 执行预览、入库、重试与原文查证。`tests/test_mcp_stateless.py` 核对无状态传输、工具数量和读写声明；`tests/test_query_experience.py` 对照 REST 与 MCP 的本地查询，`tests/test_source_versions.py` 验证原件变更与越界，`tests/test_openapi_contract.py` 核对实际载荷和 OpenAPI。测试用临时文档和确定性替身，不以协议通过宣称检索准确率提升。质量评测方法见 [BENCHMARKS.md](BENCHMARKS.md)。
+`tests/providers/test_manual_access.py` 覆盖手册权限、HTTP 并发、独立 MCP 委托和真实 stdio 子进程；`tests/providers/test_archive.py` 对合成 PDF 执行预览、入库、重试与原文查证。`tests/runtime/test_mcp.py` 核对无状态传输、工具数量和读写声明；`tests/retrieval/test_query_experience.py` 对照 REST 与 MCP 的本地查询，`tests/documents/test_source_reading.py` 验证原件变更与越界，`tests/runtime/test_openapi_contract.py` 核对实际载荷和 OpenAPI。测试用临时文档和确定性替身，不以协议通过宣称检索准确率提升。质量评测方法见 [BENCHMARKS.md](BENCHMARKS.md)。

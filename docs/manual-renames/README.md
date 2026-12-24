@@ -14,7 +14,7 @@
 重新入库零错误。回滚脚本在 NAS 的 `_backup/rename-20261125/rollback.sh`。
 
 这批暴露的命名形态已经固化成 `tools/rename_manuals.py` 的规则和
-`tests/test_rename_tools.py` 的用例。
+`tests/evaluation/test_path_tools.py` 的用例。
 
 ## 新增一批时的做法
 

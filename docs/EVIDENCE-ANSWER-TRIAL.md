@@ -68,7 +68,7 @@ negative与答案标注不注入任务。工具自行检索得到的证据可包
 ```bash
 # 用mktemp等先建立新独立目录；同名文件已存在时拒绝覆盖
 .venv/bin/python tools/prepare_evidence_answer_trial.py --output <新建立的本地目录>
-.venv/bin/python -m unittest tests.test_evidence_answer_trial
+.venv/bin/python -m unittest tests.evaluation.test_evidence_tools
 ```
 
 ## 仍未通过的目标门槛

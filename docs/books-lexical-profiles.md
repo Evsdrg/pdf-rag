@@ -62,6 +62,6 @@ MCP books_search 参数：
 
 ## 3. 验证与未来门槛
 
-    python -m unittest tests.test_books_natural_profile tests.test_books tests.test_books_mcp tests.test_books_tokenizer_parity
+    python -m unittest tests.books.test_lexical_profiles tests.books.test_books tests.books.test_mcp tests.books.test_lexical_profiles
 
 新测试覆盖 v1 hash 公式兼容、自然match与any排名相同、指定范围/预算/空结果的原契约、源修改后的拒绝及 locator回读、真实 CLI 和 stdio MCP、词典哈希错误/非法格式/不安全路径/越界以及不同profile旧index拒绝读取与覆盖。没有在本次新profile上执行完整真实T2基准端到端；此前消融为独立 lexical harness，不能证明生产召回或扫描性能。建议在新库试运行后用合法冻结 OOV/单字/专名、词界冲突、中文长期书籍及中英源码/技术资料 qrels 对照 v1，关注 recall@k、严格证据正确率、磁盘/峰值RSS、建库和冷热查询。不要把自然问句 OR 和词典profile捆绑成默认；不通过门槛时保留v1及显式 natural即可。

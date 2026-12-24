@@ -38,10 +38,10 @@ uv run python -m backend.ingest --rebuild-fts
 
 - 通过真实 CLI 在独立目录用开放授权 SRD 5.1 PDF（403物理页、源 SHA256 2504d2a0abb0a4d491a939be4f17910a2dde0312570ab8d208080225ccf0a1f0）建库 950块、403/403物理页，仅 chunks；云端一次构建74.7秒，不能外推为生产吞吐。第2页官方标记 intentionally blank，但有原生页眉/说明，正常保留。
 - 本地网络 connect 阻断下检索：Dwarven Resilience top5 含 p3，Potion of Healing 含 p68，Uncanny Dodge 含 p38/p40，strategy 明确 fts/rerank=false，上游指标无请求。实际授权见官方发布页 https://www.dndbeyond.com/srd 与 CC BY 4.0。
-- 新测试 tests/test_fts_only.py：真实 CLI PDF/MD、空白页、旧 UID、全文更新、跨文件删除隔离和 rebuild、扫描旧版保留与 pending、模型/向量库拒绝、bundle 拒绝、源变更、合并失败处理；使用临时库及 sitecustomize 阻止 IPv4/IPv6 connect/模型网络请求，未改真实数据库。
+- 新测试 tests/storage/test_fts_only.py：真实 CLI PDF/MD、空白页、旧 UID、全文更新、跨文件删除隔离和 rebuild、扫描旧版保留与 pending、模型/向量库拒绝、bundle 拒绝、源变更、合并失败处理；使用临时库及 sitecustomize 阻止 IPv4/IPv6 connect/模型网络请求，未改真实数据库。
 - 现有默认 legacy OCR/embedding 单元测试使用内部 fixture/mock；云端环境的代理变量会令本地 httpx mock/OCR loopback 失败，测试时下列仅对测试进程清理代理变量（不改变生产 SDK 行为）。
 
 ```bash
 env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
-  uv run python -m unittest -v tests.test_fts_only
+  uv run python -m unittest -v tests.storage.test_fts_only
 ```

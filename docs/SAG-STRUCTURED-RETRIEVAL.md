@@ -226,8 +226,8 @@ uv run --frozen python tools/bench_logic.py --structured-only --json /tmp/bench-
 | 关系评测集 | `eval_relations.json`、`tools/eval_relations.py` | v2保留32题/80目标，27题/66目标评分；块内锚点校验，旧v1保留；来源/别名/订购身份分开 |
 | 来源/词法/参数覆盖 | `query_lex.py`、`entity.py`、`retrieval._cover_evidence` | 同字节同页折叠、实体不重复加分、完整料号/单位边界、无信号回退与有界证据槽测试 |
 | 有界检索路径 | `retrieval._entity_trace/_channel_structured` | `test_expansion_path_is_hydrated_and_bounded`；真实索引种子文件/页/MD5 回表检查 |
-| 重排/片段证据对齐 | `backend/evidence.py`、`retrieval._rerank_docs` | `tests/test_evidence.py` 验证正文相等、两窗共预算、块偏移与连续表头边界 |
-| 同行条件事实 | `backend/table_facts.py`、`retrieval._structured_facts` | `tests/test_table_facts.py` 验证不继承/不串用、歧义拒绝、原文偏移；57文档319条字面投影抽查 |
+| 重排/片段证据对齐 | `backend/evidence.py`、`retrieval._rerank_docs` | `tests/retrieval/test_evidence.py` 验证正文相等、两窗共预算、块偏移与连续表头边界 |
+| 同行条件事实 | `backend/table_facts.py`、`retrieval._structured_facts` | `tests/documents/test_tables.py` 验证不继承/不串用、歧义拒绝、原文偏移；57文档319条字面投影抽查 |
 | 协议和客户端 | 统一 Agent API、`StructuredEvidence.vue`、pi JSON 透传 | `test_structured_fields_survive_single_payload_and_response_budget`；浏览器合成响应验收；前端/pi测试 |
 
 执行的验证入口：

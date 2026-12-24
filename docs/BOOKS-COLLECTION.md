@@ -105,7 +105,7 @@ uv run --frozen python -m backend.books_mcp --registry "$REG" --collection books
 ## 6. 测试
 
 ```bash
-uv run --frozen --group test python -m unittest -v tests.test_books tests.test_books_mcp
+uv run --frozen --group test python -m unittest -v tests.books.test_books tests.books.test_mcp
 ```
 
 单测含独立集合/同名文件、范围下推、全文中英文、SHA 与 parser 升级增量、源变化、解析失败回滚、路径/符号链接、代次分页、无模型及实际 CLI 与 MCP stdio 调用。研究和集成测试使用临时目录、合法样本或合成文本，不对用户电脑执行，也不下载/入库外部 Provider。生产大库性能、长书级层次检索、整库删除和跨库模型并行仍是后续工作。

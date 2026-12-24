@@ -85,7 +85,7 @@ op：eq、lt、le、gt、ge、between（包含端点）。文本报告的标量�
 
 ```bash
 uv run --frozen --group test python -X dev -W error::ResourceWarning -W error::FutureWarning \
-  -m unittest -v tests.test_books_quantity
+  -m unittest -v tests.books.test_lexical_evidence
 ```
 
 测试使用本地合成 Books 文档，实际 CLI、来源约束、单位大小写、signed/range、条件/否定、未知/直接证据组、原件回读、源变更、过期侧车、失败构建原子保留和无网络。没有线上模型或真实用户数据。

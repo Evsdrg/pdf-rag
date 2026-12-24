@@ -136,7 +136,7 @@ build 使用 `--max-blocks` 等对应参数；search 使用 `--max-hops`、`--fa
 
 ```bash
 uv run --frozen --group test python -X dev -W error::ResourceWarning -W error::FutureWarning \
-  -m unittest -v tests.test_graph_sidecar
+  -m unittest -v tests.books.test_graph_sidecar
 ```
 
 用合成档案验证实际 CLI、图前缀/范围/原件回读、旧图失败不覆盖、同字节不同 inode 的源索引替换、source variation、实体和章节 hub、预算、无文本存储、无网络。真实公开 EPUB/PDF 的效果对照另行进行；不要把单元测试或固定小样本当成生产规模或事实准确率保证。
