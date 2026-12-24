@@ -376,7 +376,8 @@ function fileBase(file: string) {
 .timing-summary { color: var(--rag-muted); margin: -6px 0 0; font-size: 12px; line-height: 1.5; }
 .timing-note { display: block; color: var(--rag-muted); font-size: 11px; }
 .row {
-  max-width: 760px;
+  min-width: 0;
+  width: 100%;
 }
 .opt-lbl {
   font-size: 13px;
@@ -387,7 +388,8 @@ function fileBase(file: string) {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  max-width: 900px;
+  min-width: 0;
+  width: 100%;
 }
 .diagnostics-detail { overflow-wrap: anywhere; }
 .diagnostics-detail pre { white-space: pre-wrap; }

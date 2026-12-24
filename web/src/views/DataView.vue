@@ -384,7 +384,7 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
 </template>
 
 <style scoped>
-.page { max-width: 1100px; }
+.page { width: 100%; min-width: 0; }
 .card { margin-bottom: 16px; }
 .hint { font-size: 12.5px; color: var(--rag-muted); line-height: 1.6; }
 .hint.small { font-size: 12px; color: var(--rag-muted); margin-top: 10px; }
@@ -394,13 +394,13 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
 .gap { margin: 12px 0; }
 .grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
   gap: 6px 20px;
   font-size: 13px;
   color: var(--rag-text);
 }
 .k { display: inline-block; width: 76px; color: var(--rag-muted); }
-.provider, .config-preview { margin-top: 14px; }
+.provider, .config-preview { margin-top: 14px; min-width: 0; overflow-x: auto; }
 .preview-table-wrap { max-height: 340px; overflow: auto; }
 .config-table { width: 100%; overflow-wrap: anywhere; }
 .config-table td { max-width: 260px; white-space: pre-wrap; }

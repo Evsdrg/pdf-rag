@@ -75,7 +75,7 @@ const themeOverrides: GlobalThemeOverrides = {
 .nav-link { display: block; margin: 3px 0; padding: 9px 10px; text-decoration: none; color: var(--rag-text); border-left: 2px solid transparent; }
 .nav-link:hover { background: #282e40; }
 .nav-link.router-link-exact-active { background: #25324c; border-left-color: var(--rag-accent); color: var(--rag-accent); font-weight: 600; }
-.content { min-width: 0; overflow: auto; padding: clamp(14px, 2.5vw, 32px); }
+.content { min-width: 0; overflow: auto; padding: 16px; }
 @media (max-width: 820px) {
   .app-shell { height: auto; min-height: 100vh; min-height: 100dvh; display: block; }
   .sidebar { border-right: 0; border-bottom: 1px solid var(--rag-border); padding: 10px 14px; }
@@ -85,6 +85,6 @@ const themeOverrides: GlobalThemeOverrides = {
   nav { display: none; }
   nav.expanded { display: block; }
   .nav-group { margin-top: 12px; }
-  .content { overflow: visible; }
+  .content { overflow: visible; padding: 10px; }
 }
 </style>

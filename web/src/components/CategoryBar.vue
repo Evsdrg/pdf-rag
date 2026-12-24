@@ -31,18 +31,20 @@ const total = computed(() => props.items.reduce((s, i) => s + i.chunks, 0))
 .cat {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   font-size: 13px;
 }
 .name {
-  width: 150px;
+  flex: 0 1 150px;
+  min-width: 0;
   color: #a6adc8;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .track {
-  flex: 1;
+  flex: 1 1 90px;
+  min-width: 16px;
   height: 12px;
   background: #313244;
   border-radius: 6px;
@@ -55,13 +57,13 @@ const total = computed(() => props.items.reduce((s, i) => s + i.chunks, 0))
   transition: width 0.4s;
 }
 .n {
-  width: 52px;
+  flex: 0 0 52px;
   text-align: right;
   color: #f9e2af;
   font-variant-numeric: tabular-nums;
 }
 .pct {
-  width: 44px;
+  flex: 0 0 38px;
   text-align: right;
   color: #6c7086;
   font-variant-numeric: tabular-nums;

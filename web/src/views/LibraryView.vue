@@ -29,28 +29,28 @@ function covStatus(v: number): 'success' | 'warning' | 'error' {
 
 const partCols: DataTableColumns<VectorPartition> = [
   {
-    title: '分区', key: 'slug',
+    title: '分区', key: 'slug', width: 128, ellipsis: { tooltip: true },
     render: (r) => r.slug,
   },
-  { title: '模型', key: 'model', render: (r) => r.model || '-' },
-  { title: '维度', key: 'dim', width: 70, render: (r) => (r.dim ?? '-') },
+  { title: '模型', key: 'model', width: 140, ellipsis: { tooltip: true }, render: (r) => r.model || '-' },
+  { title: '维度', key: 'dim', width: 64, render: (r) => (r.dim ?? '-') },
   {
-    title: '块覆盖', key: 'ratio', width: 150,
+    title: '块覆盖', key: 'ratio', width: 100,
     render: (r) => h(NProgress, {
       type: 'line', percentage: pct(r.ratio), status: covStatus(r.ratio),
       height: 8, showIndicator: false,
     }),
   },
   {
-    title: '块数', key: 'blocks_covered', width: 130,
+    title: '块数', key: 'blocks_covered', width: 120,
     render: (r) => `${r.blocks_covered} / ${r.blocks_total}`,
   },
   {
-    title: '文件', key: 'files_covered', width: 110,
+    title: '文件', key: 'files_covered', width: 92,
     render: (r) => `${r.files_covered} / ${r.files_total}`,
   },
   {
-    title: '部分覆盖', key: 'files_partial', width: 100,
+    title: '部分覆盖', key: 'files_partial', width: 86,
     // 有向量块 < 该文件总块数:限流中断或按块补算的痕迹,最容易被忽略
     render: (r) => r.files_partial
       ? h(NTag, { size: 'small', type: 'warning', round: true }, () => `${r.files_partial} 份`)
@@ -64,7 +64,7 @@ function isSelected(slug: string) {
 }
 
 const histCols: DataTableColumns<HistoryEntry> = [
-  { title: '时间', key: 'time' },
+  { title: '时间', key: 'time', width: 176 },
   {
     title: '状态', key: 'status', width: 94,
     render: (r) => {
@@ -101,32 +101,34 @@ const histCols: DataTableColumns<HistoryEntry> = [
         </div>
         <n-tag v-if="stats.index_profile === 'fts_only'" type="info" size="small">FTS-only 索引：仅全文召回，无向量分区</n-tag>
 
-        <div class="grid">
-          <n-card title="类别分布" class="col">
-            <CategoryBar :items="stats.categories" />
-          </n-card>
-          <n-card title="索引历史" class="col">
-            <n-data-table v-if="stats.history.length" :columns="histCols" :data="stats.history" size="small" :bordered="false" :scroll-x="620" />
-            <n-empty v-else description="暂无历史记录" />
-          </n-card>
-        </div>
-
-        <n-card v-if="stats.vectors?.partitions.length" title="向量分区" class="gap">
-          <template #header-extra>
-            <span class="hint">
-              检索使用:{{ stats.vectors.selected.length
-                ? stats.vectors.selected.join(' → ')
-                : '无(检查优先级/排除配置)' }}
-            </span>
-          </template>
-          <n-data-table :columns="partCols" :data="stats.vectors.partitions"
-            size="small" :bordered="false" :row-props="(r: VectorPartition) => ({
-              class: isSelected(r.slug) ? 'row-on' : '' })" />
-          <div class="hint sub">
-            覆盖率按块统计——向量化的输入单位是块,同一文件可能只有部分块有向量。
-            「部分覆盖」列显示这类文件数,补跑一次索引可恢复。
+        <div class="library-layout">
+          <div class="grid" :class="{ 'with-vectors': !!stats.vectors?.partitions.length }">
+            <n-card title="类别分布" class="col category-card">
+              <CategoryBar :items="stats.categories" />
+            </n-card>
+            <n-card v-if="stats.vectors?.partitions.length" title="向量分区" class="col vector-card">
+              <div class="hint partition-selection">
+                检索使用:{{ stats.vectors.selected.length
+                  ? stats.vectors.selected.join(' → ')
+                  : '无(检查优先级/排除配置)' }}
+              </div>
+              <n-data-table :columns="partCols" :data="stats.vectors.partitions"
+                size="small" :bordered="false" :scroll-x="730" :scrollbar-props="{ trigger: 'none' }" :row-props="(r: VectorPartition) => ({
+                  class: isSelected(r.slug) ? 'row-on' : '' })" />
+              <div class="hint sub">
+                「部分覆盖」为仅部分块已向量化的文件数，补跑索引可恢复。
+              </div>
+            </n-card>
+            <n-card title="索引历史" class="col history-card">
+              <template #header-extra>
+                <span class="hint">{{ stats.history.length }} 条</span>
+              </template>
+              <n-data-table v-if="stats.history.length" :columns="histCols" :data="stats.history"
+                size="small" :bordered="false" :scroll-x="645" :max-height="340" :scrollbar-props="{ trigger: 'none' }" />
+              <n-empty v-else description="暂无历史记录" />
+            </n-card>
           </div>
-        </n-card>
+        </div>
 
         <n-card v-if="stats.skipped.length" title="无文本文件(扫描件,无法索引)" class="gap">
           <div v-for="s in stats.skipped" :key="s" class="skip">{{ s }}</div>
@@ -158,11 +160,22 @@ const histCols: DataTableColumns<HistoryEntry> = [
   font-size: 12px;
   color: var(--rag-muted);
 }
+.library-layout {
+  container-type: inline-size;
+  min-width: 0;
+}
 .grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
+  grid-template-columns: minmax(280px, 1fr) minmax(0, 2fr);
+  gap: var(--rag-gap);
   align-items: start;
+}
+.with-vectors .history-card {
+  grid-column: 1 / -1;
+}
+.partition-selection {
+  margin-bottom: 10px;
+  overflow-wrap: anywhere;
 }
 .col {
   min-width: 0;
@@ -190,5 +203,11 @@ const histCols: DataTableColumns<HistoryEntry> = [
 .empty {
   padding: 60px 0;
 }
-@media(max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+@container (max-width: 720px) {
+  .grid { grid-template-columns: minmax(0, 1fr); }
+}
+@container (min-width: 1700px) {
+  .with-vectors { grid-template-columns: minmax(280px, .8fr) minmax(0, 1.4fr) minmax(0, 1.25fr); }
+  .with-vectors .history-card { grid-column: auto; }
+}
 </style>
