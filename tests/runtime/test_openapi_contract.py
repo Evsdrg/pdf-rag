@@ -66,6 +66,7 @@ MODELS = {
     "/api/v2/categories": api_models.CategoriesResponse,
     "/api/v2/status": api_models.StatusResponse,
     PROVIDERS: api_models.ProvidersResponse,
+    PROVIDERS + "/plugins": api_models.PluginsResponse,
     PROVIDERS + "/archive-options": api_models.ArchiveOptions,
     PROVIDERS + "/{provider}/catalogs": api_models.CatalogResponse,
     PROVIDERS + "/{provider}/filter": api_models.FilterResponse,

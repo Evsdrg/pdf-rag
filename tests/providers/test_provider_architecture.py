@@ -1,6 +1,7 @@
 """Offline coverage for source namespaces, bounded deployment options, and adapter ownership."""
 import hashlib
 import os
+import socket
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -10,8 +11,11 @@ from unittest.mock import Mock, patch
 
 import httpx
 import pymupdf
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from backend import archive_layout, archive_rules, config, document_import, library, provider_bindings, provider_service
+from backend import (api_models, archive_layout, archive_rules, config, document_import, library,
+                     provider_bindings, provider_routes, provider_service)
 from backend.providers import LCSCClient, LCSCProvider, ProductAttachment, ProductDetail, Provider, ProviderRegistry
 from backend.providers.base import ProviderRequestError
 from backend.providers.settings import lcsc_options
@@ -90,6 +94,70 @@ class ProviderArchitectureTest(unittest.TestCase):
         with patch.object(registry_module, 'BUILTIN_PROVIDERS', (spec,)), patch.dict(os.environ, {"TEST_PLUGIN_ENABLED": "bad"}):
             with self.assertRaisesRegex(ValueError, "TEST_PLUGIN_ENABLED"):
                 validate_deployment_options(config)
+
+    def test_plugin_catalog_reports_real_registry_and_explicit_public_metadata_offline(self):
+        app = FastAPI()
+        app.include_router(provider_routes.router)
+        with patch.object(config, 'LCSC_ENABLED', False), patch.object(config, 'ADMIN_TOKEN', 'fixture-secret'), \
+             patch.dict(os.environ, {'LCSC_TIMEOUT_SECONDS': '9.5'}), \
+             patch.object(provider_service, '_REGISTRY', None), \
+             patch.object(socket.socket, 'connect', side_effect=AssertionError('网络禁止')), \
+             patch.object(library, 'get_table', side_effect=AssertionError('禁止扫描本地库')):
+            with TestClient(app) as client:
+                response = client.get('/api/providers/plugins')
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.headers['cache-control'], 'no-store')
+                payload = response.json()
+                self.assertEqual(api_models.PluginsResponse.model_validate(payload, strict=True).model_dump(), payload)
+                self.assertEqual([row['name'] for row in payload['plugins']], ['lcsc'])
+                plugin = payload['plugins'][0]
+                self.assertEqual(plugin['display_name'], '立创商城')
+                self.assertEqual(plugin['website'], 'https://www.szlcsc.com/')
+                self.assertFalse(plugin['enabled'])
+                self.assertIn('archive', plugin['capabilities'])
+                self.assertEqual(plugin['enabled_setting'], 'LCSC_ENABLED')
+                budget = next(row for row in plugin['budgets'] if row['key'] == 'LCSC_TIMEOUT_SECONDS')
+                self.assertEqual(budget['value'], 9.5)
+                self.assertEqual(set(plugin), {'name', 'enabled', 'capabilities', 'display_name',
+                                               'website', 'description', 'enabled_setting', 'budgets'})
+                self.assertNotIn('fixture-secret', response.text)
+            if provider_service._REGISTRY:
+                provider_service.reset()
+
+    def test_plugin_catalog_unknown_and_second_website_adapters_do_not_inherit_lcsc_metadata(self):
+        class ExampleProvider(Provider):
+            def search(self, query, limit=20):
+                raise AssertionError('catalog must not query provider')
+
+        spec = ProviderSpec('example', 'EXAMPLE_ENABLED',
+                            lambda *, enabled: ExampleProvider('example', enabled=enabled), lambda: {},
+                            display_name='Example', website='https://example.invalid/')
+        registry = ProviderRegistry([ExampleProvider('example', enabled=True), Provider('custom')])
+        with patch.object(registry_module, 'BUILTIN_PROVIDERS', (*registry_module.BUILTIN_PROVIDERS, spec)), \
+             patch.object(provider_service, '_REGISTRY', registry):
+            plugins = {row['name']: row for row in provider_service.list_plugins()['plugins']}
+        # LCSC specification is present but LCSC is not instantiated in this registry.
+        self.assertEqual(set(plugins), {'example', 'custom'})
+        self.assertEqual(plugins['example']['website'], 'https://example.invalid/')
+        self.assertEqual(plugins['example']['capabilities'], ['search'])
+        self.assertTrue(plugins['example']['enabled'])
+        self.assertIsNone(plugins['custom']['website'])
+        self.assertIsNone(plugins['custom']['enabled_setting'])
+        self.assertEqual(plugins['custom']['capabilities'], [])
+        self.assertEqual(plugins['custom']['budgets'], [])
+
+    def test_plugin_catalog_projects_public_budget_fields_and_rejects_signed_site_url(self):
+        spec = ProviderSpec('example', 'EXAMPLE_ENABLED', lambda *, enabled: Provider('example', enabled=enabled),
+                            lambda: {}, lambda: [
+                                {'key': 'RETRIES', 'value': 1, 'default': 2, 'lo': 0, 'hi': 5,
+                                 'secret': 'private-value'},
+                                {'key': 'BAD', 'value': 'private-value', 'default': 2, 'lo': 0, 'hi': 5},
+                            ], website='https://example.invalid/?token=private-value')
+        with patch.object(registry_module, 'BUILTIN_PROVIDERS', (spec,)):
+            metadata = registry_module.public_plugin_metadata('example')
+        self.assertIsNone(metadata['website'])
+        self.assertEqual(metadata['budgets'], [{'key': 'RETRIES', 'value': 1, 'default': 2, 'lo': 0, 'hi': 5}])
+        self.assertNotIn('private-value', str(metadata))
 
     def test_streaming_download_holds_concurrency_slot_until_body_closed(self):
         first_body = Event()

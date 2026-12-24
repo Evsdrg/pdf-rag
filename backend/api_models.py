@@ -386,6 +386,26 @@ class ProviderInfo(_Model):
     capabilities: list[str] = Field(default_factory=list)
 
 
+class PluginBudget(_Model):
+    key: str
+    value: float | int
+    default: float | int
+    lo: float | int
+    hi: float | int
+
+
+class PluginInfo(ProviderInfo):
+    display_name: str
+    website: str | None
+    description: str | None
+    enabled_setting: str | None
+    budgets: list[PluginBudget]
+
+
+class PluginsResponse(_Response):
+    plugins: list[PluginInfo]
+
+
 class ManualAccess(_Model):
     mode: Literal["trusted", "token"]
     header: str | None

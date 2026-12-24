@@ -19,6 +19,16 @@ def providers():
     return _call(agent_api.provider_list)
 
 
+@router.get("/plugins", response_model=models.PluginsResponse)
+def plugins():
+    """本地注册的插件及公开元数据，不探测在线可用性。"""
+    from . import provider_service
+
+    result = _call(lambda: agent_api.response(**provider_service.list_plugins()))
+    result.headers["Cache-Control"] = "no-store"
+    return result
+
+
 @router.get("/archive-options", response_model=models.ArchiveOptions, responses={
     403: {"model": models.ErrorResponse}, 503: {"model": models.ErrorResponse},
 })

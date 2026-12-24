@@ -12,7 +12,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import config, library, provider_bindings
-from .providers.registry import create_configured_registry, deployment_budgets, validate_deployment_options
+from .providers.registry import (create_configured_registry, deployment_budgets,
+                                 public_plugin_metadata, validate_deployment_options)
 from .providers import ProviderError, ProviderRateLimited, ProviderRegistry
 
 validate_deployment_options(config)
@@ -121,6 +122,12 @@ def list_providers() -> dict:
         providers.append({"name": name, "enabled": source.enabled,
                           "capabilities": list(source.capabilities)})
     return {"providers": providers}
+
+
+def list_plugins() -> dict:
+    """Describe the actual provider registry; no library, network, or model work."""
+    return {"plugins": [{**source, **public_plugin_metadata(source["name"])}
+                        for source in list_providers()["providers"]]}
 
 
 def deployment_summary() -> list[dict]:
