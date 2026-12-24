@@ -71,6 +71,46 @@ export function formatSampledAt(value: string | null) {
   return Number.isNaN(date.getTime()) ? '未知' : date.toLocaleString('zh-CN', { hour12: false })
 }
 
+/** A chart must not invent a ratio for unavailable, invalid or empty data. */
+export function percentage(part: number | null, total: number | null): number | null {
+  if (part == null || total == null || !Number.isFinite(part) || !Number.isFinite(total)
+      || total <= 0 || part < 0 || part > total) return null
+  return 100 * part / total
+}
+
+export function formatPercent(value: number | null): string {
+  if (value == null || !Number.isFinite(value) || value < 0 || value > 100) return '未知'
+  if (value > 0 && value < 0.05) return '<0.1%'
+  if (value < 100 && value >= 99.95) return '>99.9%'
+  return value.toLocaleString('zh-CN', { maximumFractionDigits: 1 }) + '%'
+}
+
+/** Only a complete, internally consistent count can support a format mix. */
+export function documentMix(source: DocumentTotals): number | null {
+  if (source.status !== 'complete' || source.files == null
+      || source.pdf == null || source.markdown == null
+      || source.pdf + source.markdown !== source.files) return null
+  return percentage(source.pdf, source.files)
+}
+
+/** Coverage uses the backend's unindexed path count; missing originals never inflate it. */
+export function coveragePercent(overview: Overview): number | null {
+  const { source, indexed, unindexed_files } = overview
+  if (source.status !== 'complete' || indexed.status !== 'complete'
+      || source.files == null || unindexed_files == null) return null
+  return percentage(source.files - unindexed_files, source.files)
+}
+
+/** Side-by-side logical size bars use the same scale, not additive disk usage. */
+export function storageComparison(storage: Overview['storage']): { source: number; index: number } | null {
+  const a = storage.source.logical_bytes, b = storage.index.logical_bytes
+  if (storage.source.status !== 'complete' || storage.index.status !== 'complete'
+      || a == null || b == null) return null
+  const scale = Math.max(a, b)
+  const source = percentage(a, scale), index = percentage(b, scale)
+  return source == null || index == null ? null : { source, index }
+}
+
 export const profileLabels: Record<IndexProfile, string> = {
   full: '向量 + 全文', fts_only: 'FTS-only · 仅全文', unknown: '未知',
 }
