@@ -35,7 +35,7 @@ from backend.providers import (
     ProviderRegistry,
     ProviderTransportError,
 )
-from tests.fixtures import integration
+from tests.fixtures import integration, offline_network
 
 
 PROVIDERS = "/api/providers"
@@ -86,7 +86,7 @@ class OpenAPIContractTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
-        cls.enterClassContext(patch.object(socket.socket, "connect", side_effect=AssertionError("禁止联网")))
+        cls.enterClassContext(offline_network("禁止联网"))
         source = root / "library"
         cls.enterClassContext(patch.multiple(config, PDF_ROOT=str(source), EXTERNAL_ROOT=str(root / "external"),
                                              DB_PATH=str(root / "db"), SETTINGS_FILE=root / "settings.json"))

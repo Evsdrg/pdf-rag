@@ -29,16 +29,21 @@ class FTSOnlyIntegration(unittest.TestCase):
         deny = self.root / "deny"
         deny.mkdir()
         # Also imported by spawned extraction workers; leave Unix IPC alone.
+        # Windows asyncio's self-pipe uses a loopback socketpair, so loopback
+        # stays reachable while every external destination is denied.
         (deny / "sitecustomize.py").write_text(
             """import socket
 _orig_connect=socket.socket.connect
 _orig_connect_ex=socket.socket.connect_ex
+_LOOPBACK={"127.0.0.1", "::1", "localhost"}
+def _loopback(address):
+    return isinstance(address, tuple) and bool(address) and str(address[0]).strip("[]").lower() in _LOOPBACK
 def guarded_connect(self, address):
-    if self.family in (socket.AF_INET, socket.AF_INET6):
+    if self.family in (socket.AF_INET, socket.AF_INET6) and not _loopback(address):
         raise AssertionError("TEST_NETWORK_DENIED")
     return _orig_connect(self, address)
 def guarded_connect_ex(self, address):
-    if self.family in (socket.AF_INET, socket.AF_INET6):
+    if self.family in (socket.AF_INET, socket.AF_INET6) and not _loopback(address):
         raise AssertionError("TEST_NETWORK_DENIED")
     return _orig_connect_ex(self, address)
 socket.socket.connect=guarded_connect
@@ -94,7 +99,9 @@ socket.socket.connect_ex=guarded_connect_ex
 
         def guarded(original):
             def call(sock, address):
-                if sock.family in (socket.AF_INET, socket.AF_INET6):
+                loopback = (isinstance(address, tuple) and bool(address)
+                            and str(address[0]).strip("[]").lower() in {"127.0.0.1", "::1", "localhost"})
+                if sock.family in (socket.AF_INET, socket.AF_INET6) and not loopback:
                     attempts.append(address)
                     raise AssertionError("TEST_NETWORK_DENIED")
                 return original(sock, address)

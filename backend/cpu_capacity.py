@@ -61,7 +61,7 @@ def _quota_limits():
         if group is None:
             continue
         root = PurePosixPath(_unescape(before[3]))
-        mount = Path(_unescape(before[4]))
+        mount = PurePosixPath(_unescape(before[4]))
         if not root.is_absolute() or not mount.is_absolute() or ".." in (*root.parts, *mount.parts):
             continue
         if group.is_relative_to(root):

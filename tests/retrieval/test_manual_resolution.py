@@ -3,7 +3,6 @@ import asyncio
 import hashlib
 import json
 from pathlib import Path
-import socket
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -24,7 +23,7 @@ from backend import (
 )
 from backend.agent_paging import json_size, MAX_RESPONSE_BYTES
 import server
-from tests.fixtures import integration
+from tests.fixtures import integration, offline_network
 
 
 @integration
@@ -38,7 +37,7 @@ class ManualResolutionTest(unittest.TestCase):
         root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
         cls.enterClassContext(patch.multiple(config, DB_PATH=str(root / "db"), PDF_ROOT=str(root / "docs"),
                                              EXTERNAL_ROOT=str(root / "ext"), LCSC_ENABLED=False))
-        cls.enterClassContext(patch.object(socket.socket, "connect", side_effect=AssertionError("禁止联网")))
+        cls.enterClassContext(offline_network("禁止联网"))
         cls.enterClassContext(patch.object(provider_service, "search", side_effect=AssertionError("禁止商城搜索")))
         for reset in (library.reset_table, retrieval.reset_cache, agent_documents.clear_cache, provider_service.reset):
             reset()

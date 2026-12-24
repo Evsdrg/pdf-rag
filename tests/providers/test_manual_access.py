@@ -3,7 +3,6 @@ import asyncio
 import json
 import os
 import secrets
-import socket
 import subprocess
 import sys
 import tempfile
@@ -28,7 +27,7 @@ from backend import (
     provider_service,
 )
 from tests.fixtures.mcp import ACCEPT, _parse_sse
-from tests.fixtures import integration
+from tests.fixtures import integration, offline_network
 
 
 OPTIONS = '/api/providers/archive-options'
@@ -69,7 +68,7 @@ class ManualAccessTest(unittest.TestCase):
                                          SETTINGS_FILE=root / 'data' / 'settings.json', DB_PATH=str(root / 'db'),
                                          EXTERNAL_ROOT=str(root / 'external'), PDF_ROOT=str(root / 'ordinary'),
                                          EXTERNAL_ROOTS_JSON='{}', _loaded=False, _overrides={}))
-        self.enterContext(patch.object(socket.socket, 'connect', side_effect=AssertionError('offline')))
+        self.enterContext(offline_network('offline'))
         self.client = self.enterContext(TestClient(main.app))
         self.token = secrets.token_hex(20)
         self.key = 'X-Lab-Key'

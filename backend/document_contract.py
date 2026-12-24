@@ -58,6 +58,13 @@ class _Snapshot:
 
 
 def _identity(s):
+    # Windows os.stat reports st_ctime as creation time (win32_xstat copies
+    # birthtime), while os.fstat reports NTFS ChangeTime.  Compare birthtime
+    # on both sides there so stat() and fstat() describe the same file.
+    if os.name == "nt":
+        changed = getattr(s, "st_birthtime_ns", None)
+        if changed is not None:
+            return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, changed)
     return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
 
 
@@ -164,8 +171,8 @@ def _warning(message, unit=None, **extra):
 
 
 def _pdf_records(snapshot):
-    import pymupdf
-    with pymupdf.open(snapshot.path) as doc:
+    from . import doc_utils
+    with doc_utils.open_pdf(snapshot.path) as doc:
         if not doc.is_pdf:
             raise DocumentError("原件不是 PDF", code="UNSUPPORTED_FORMAT")
         if doc.needs_pass or doc.is_encrypted:

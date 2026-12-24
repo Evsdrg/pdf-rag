@@ -3,7 +3,6 @@ import asyncio
 import hashlib
 import json
 from pathlib import Path
-import socket
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -23,7 +22,7 @@ from backend import (
     provider_service,
     retrieval,
 )
-from tests.fixtures import override_config
+from tests.fixtures import offline_network, override_config
 import server
 from tests.fixtures import integration
 
@@ -53,7 +52,7 @@ class QueryExperienceTest(unittest.TestCase):
         self.digest = rows[0]['md5']
         self.table = lancedb.connect(config.DB_PATH).create_table('chunks', data=pa.Table.from_pylist(rows, schema=ingest.schema()))
         ingest.ensure_fts_index(self.table)
-        self.enterContext(patch.object(socket.socket, 'connect', side_effect=AssertionError('network forbidden')))
+        self.enterContext(offline_network('network forbidden'))
         self.client = self.enterContext(TestClient(main.app))
 
     def get(self, resource, **params):

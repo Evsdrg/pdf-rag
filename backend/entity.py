@@ -205,8 +205,12 @@ def _cached_index(table) -> tuple[EntityIndex, bool, str, float]:
     # 一次只保留一份实体索引;同版本首批并发查询共享一次冷建。
     with _LOCK:
         version = int(table.version)
-        fingerprint = None if library._CACHE_INDEX_HANDLES else library.table_identity(table)
-        owner = table if library._CACHE_INDEX_HANDLES else fingerprint
+        if library._CACHE_INDEX_HANDLES:
+            fingerprint = None
+            owner = table
+        else:
+            fingerprint = library.table_identity(table)
+            owner = fingerprint if fingerprint is not None else library.LocalTableKey(table)
         def matches(record):
             return record and owner is not None and record[1] == version and (
                 record[0] is owner if library._CACHE_INDEX_HANDLES else record[0] == owner)
@@ -246,7 +250,11 @@ def get_index(table) -> EntityIndex:
 def index_for(table) -> EntityIndex | None:
     with _LOCK:
         cached = _CACHE
-    owner = table if library._CACHE_INDEX_HANDLES else library.table_identity(table)
+    if library._CACHE_INDEX_HANDLES:
+        owner = table
+    else:
+        fingerprint = library.table_identity(table)
+        owner = fingerprint if fingerprint is not None else library.LocalTableKey(table)
     return cached[2] if cached and owner is not None and cached[1] == int(table.version) and (
         cached[0] is owner if library._CACHE_INDEX_HANDLES else cached[0] == owner) else None
 

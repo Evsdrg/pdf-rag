@@ -654,7 +654,7 @@ def extract_chunks(path: str, rel: str, category_dir: str, ocr_dir: str, identit
         meta.update({k: identity[k] for k in ("model_no", "c_id", "category") if k in identity})
     tracker = _PageText()
     chunks: list[tuple[str, int]] = []
-    doc = fitz.open(path)
+    doc = doc_utils.open_pdf(path)
     try:
         # 文档标题:优先 PDF 元数据标题,否则型号,否则留空(由调用方兜底)
         meta["title"] = (doc.metadata or {}).get("title", "").strip() or meta.get("model_no", "")

@@ -1,6 +1,5 @@
 """Grouped runtime tests; original test cases and fixtures retained."""
 import json
-import socket
 import unittest
 from unittest.mock import patch
 from fastmcp import Client
@@ -9,7 +8,7 @@ import server
 from backend import agent_api, agent_images, agent_tasks, library
 from fastapi.testclient import TestClient
 from tests.fixtures.mcp import ACCEPT, INITIALIZE, _parse_sse
-from tests.fixtures import integration
+from tests.fixtures import integration, offline_network
 
 
 # mcp_discovery
@@ -31,7 +30,7 @@ def wire(result):
 @integration
 class MCPDiscoveryTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.enterContext(patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")))
+        self.enterContext(offline_network("network forbidden"))
 
     async def call(self, client, name, arguments, *, error=False):
         result = await client.call_tool("pdf_rag_" + name, arguments, raise_on_error=False)

@@ -266,9 +266,9 @@ class BundleRollbackTest(BundleFixture):
 
         def move(src, dst, *args, **kwargs):
             nonlocal target
-            if mounted and Path(src) == self.index:
+            if mounted and Path(src).resolve() == self.index.resolve():
                 raise OSError(errno.EBUSY, "mount point")
-            if Path(dst) == target:
+            if target is not None and Path(dst).resolve() == target.resolve():
                 target = None
                 raise OSError("publish failed")
             return replace(src, dst, *args, **kwargs)
@@ -343,7 +343,7 @@ class BundleRollbackTest(BundleFixture):
         replace = os.replace
 
         def blocked(src, dst):
-            if Path(dst) == self.index:
+            if Path(dst).resolve() == self.index.resolve():
                 raise OSError("index unavailable")
             return replace(src, dst)
 
