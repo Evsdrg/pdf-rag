@@ -188,7 +188,7 @@ const healthLabels = { ready: '全文索引就绪', degraded: '全文索引待�
 </template>
 
 <style scoped>
-.overview-page { max-width: 1440px; margin: 0 auto; min-width: 0; }
+.overview-page { width: 100%; min-width: 0; }
 .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: var(--rag-gap); margin: 18px 0; }
 .label { font-size: 13px; color: var(--rag-muted); display: block; }
 .metric strong, .storage-metrics strong { display: block; color: var(--rag-text); font-size: clamp(20px, 2.3vw, 30px); line-height: 1.4; margin-top: 6px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }

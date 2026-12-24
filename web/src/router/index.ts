@@ -11,6 +11,8 @@ const router = createRouter({
     { path: '/collections', name: 'collections', component: () => import('../views/CollectionsView.vue') },
     { path: '/search', name: 'search', component: () => import('../views/SearchView.vue') },
     { path: '/providers', name: 'providers', component: () => import('../views/ProvidersView.vue') },
+    { path: '/plugins', name: 'plugins', component: () => import('../views/PluginsView.vue') },
+    { path: '/runtime', name: 'runtime', component: () => import('../views/RuntimeView.vue') },
     { path: '/settings', name: 'settings', component: () => import('../views/SettingsView.vue') },
     { path: '/data', name: 'data', component: () => import('../views/DataView.vue') },
   ],
