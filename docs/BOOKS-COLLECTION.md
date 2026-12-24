@@ -105,7 +105,35 @@ uv run --frozen python -m backend.books_mcp --registry "$REG" --collection books
 ## 6. 测试
 
 ```bash
-uv run --frozen --group test python -m unittest -v tests.books.test_books tests.books.test_mcp
+uv run --frozen --group test python -m unittest -v tests.books.test_books tests.books.test_mcp tests.books.test_collection_web
 ```
 
 单测含独立集合/同名文件、范围下推、全文中英文、SHA 与 parser 升级增量、源变化、解析失败回滚、路径/符号链接、代次分页、无模型及实际 CLI 与 MCP stdio 调用。研究和集成测试使用临时目录、合法样本或合成文本，不对用户电脑执行，也不下载/入库外部 Provider。生产大库性能、长书级层次检索、整库删除和跨库模型并行仍是后续工作。
+
+## 7. Web 只读接入（可选）
+
+默认关闭，原有 CLI、独立 stdio MCP 与主库均不受影响。通过部署环境（或本机 .env）明确登记操作者信任的 registry；浏览器不能更改 registry、原件路径、索引目录、词典、侧车位置。
+
+```dotenv
+# Linux / WSL2，仅在已经审查好该 registry 中所有书籍库后设置。
+BOOKS_WEB_REGISTRY=/absolute/path/to/books-web-registry.json
+# 可选；显式列出已由本机 CLI 构建、在专用目录内的侧车。
+# 所有字段都可省略；缺省仅启用全文检索。
+BOOKS_WEB_SIDECARS_JSON={"books":{"exact":"/absolute/path/to/books-exact.sqlite3","quantity":"/absolute/path/to/books-quantity.sqlite3","graph":"/absolute/path/to/books-graph.sqlite3"}}
+```
+
+**权限边界**：启用即向能访问本服务的可信用户提供该 registry 内所有登记 Books 的只读内容。不存在隐式全库扫描，也没有分用户的 Collection ACL；不得将包含私人库的 registry 暴露给非授权客户端，不应直接开放到公网。需要不同读权限时，应通过独立服务实例/独立 registry 和入口认证隔离，不能将浏览器筛选当权限。侧车必须是现有普通无硬链接文件，位于所有登记索引与来源根之外；不可用、未配置者不显示对应模式。能力发现只查配置/文件边界，不证明侧车代次有效（每次实际查询重新核验，不自动降级为全文查询）。Windows 原生不满足安全原件打开条件，服务明确拒绝，使用 Linux 或 WSL2。
+
+进入「独立知识库」页面（`#/collections`），选择库，查看只读状态与索引代次，按根、来源、规范分类或文档 ID 限定范围，分页浏览已入库文档，使用 FTS 或明确选择已配置的辅助模式。数值查询的 concept/unit 选项由服务端提供，匹配与 unknown 分开，图模式固定 fill-only，仅补空位、不覆盖基线命中且不把图边当事实。检索候选是索引片段，点击「核验并回读原件」才通过源 SHA256/版本/定位器验证，PDF 展示物理页，EPUB/HTML/MD/TXT 展示语义定位单元；没有自动 OCR、嵌入、重排、入库、侧车构建或跨库搜索。需要写入或维护时继续使用经授权的本机 CLI；页面上的入库时原件大小与 SQLite 文件大小不是实时全盘占用，未初始化或契约不兼容时计数为未知，不能假定为空。
+
+### HTTP GET 端点
+
+| 路由 | 说明 |
+|---|---|
+| `/api/collections` | 是否启用 / 可用、已登记 Collection ID、来源根数、前五项根预览、查询 profile / capabilities；不打开索引、词典或文档，根的完整列表在 status。 |
+| `/api/collections/{id}/status` | 单库只读状态，已索引文档、块、原件逻辑大小（入库时记录）与 SQLite 文件大小、格式 / 根统计、分类选项（有界）与代次。 |
+| `/api/collections/{id}/documents` | `root_id`、`source`、`category`、`source_category`、`doc_id` 限定，`limit` 1–100；`cursor` 取上一批 `next_cursor`，变更范围、DB 版本或服务进程后必须重读首批。 |
+| `/api/collections/{id}/search` | 同上范围，`query` 必填，`top_k` 1–50 或库默认，`match=all/any/natural`；默认 `mode=fts`，仅管理员预配时可显式选 `exact/quantity/graph`。数值模式需 `concept,op,value,unit`（between 另需 upper）；数值以字符串原样传递，未知非满足。 |
+| `/api/collections/{id}/read` | 必传 `doc_id,block_id,expected_version`，只能按库内索引命中的 ID 回读版本绑定原件块，失败不返旧文本。 |
+
+分类查询参数重复传递逐级路径段（如 `category=literature&category=fiction`），一个空值 `category=` 明确未分类，省略为不限。所有 HTTP 响应有 128 KB 预算，文档分页若因预算减少条数仍返回下一游标，搜索以 `omitted_for_budget` / `truncated` 报告省略或扫描上限，不拆定位器；检索结果采用最多 1000 字符的 snippet，原件 read 返回完整已核验块或明确预算错误。成功结果 `schema_version=1`，常规错误 `{"schema_version":1,"error":{"code":"...","message":"..."}}`，未启用/索引不可用 503、未知登记 ID 404、无效参数/模式 400 或 422、过时代次/证据 409。不会返回服务端真实根路径、sidecar 路径或原始异常字符串。5 个端点均为只读，不接受任何物理路径或写入操作。Web 的 `catalog` 和 `status` 不调用上游网络或模型。

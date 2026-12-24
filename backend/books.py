@@ -194,8 +194,12 @@ class Collection:
         return self.roots[name]
 
 
-def load_collection(config_path, collection_id):
-    """Load trusted operator config. No service endpoints/user-selected native paths."""
+def load_collection_registry(config_path):
+    """Validate all trusted operator collection contracts without opening indexes or dictionaries.
+
+    Returns internal objects and dictionary specifications, not a public payload.
+    Callers must never serialize the operator-controlled native paths.
+    """
     try:
         p = Path(config_path)
         if p.stat().st_size > MAX_DB_JSON:
@@ -296,11 +300,22 @@ def load_collection(config_path, collection_id):
             if (_overlap(path, c.index_dir)
                     or any(_overlap(path, root.path) for root in c.roots.values())):
                 raise BooksError("dictionary must be outside all collection indexes and source roots")
-    if collection_id not in collections:
-        raise BooksError("unknown collection; no fallback")
     protected = tuple(sorted({p for c in collections.values() for p in
                               (c.index_dir, *(r.path for r in c.roots.values()))}, key=str))
-    selected = replace(collections[collection_id], protected_paths=protected)
+    return {cid: replace(c, protected_paths=protected) for cid, c in collections.items()}, lexicon_specs
+
+
+def load_collection(config_path, collection_id):
+    """Load one trusted operator collection and its exact dictionary contract."""
+    collections, lexicon_specs = load_collection_registry(config_path)
+    return select_collection(collections, lexicon_specs, collection_id)
+
+
+def select_collection(collections, lexicon_specs, collection_id):
+    """Load the selected dictionary after validating the full registry once."""
+    if collection_id not in collections:
+        raise BooksError("unknown collection; no fallback")
+    selected = collections[collection_id]
     if collection_id in lexicon_specs:
         path, digest = lexicon_specs[collection_id]
         try:

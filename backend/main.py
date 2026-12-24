@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from . import (agent_api, agent_routes, api_models, archive_layout, archive_rules, bundle, config, doc_utils, document_import,
+from . import (agent_api, agent_routes, api_models, archive_layout, archive_rules, bundle, collection_routes, config, doc_utils, document_import,
                index_profile, ingest_lock, library, log_filters, manual_access, manual_service, provider_routes,
                provider_service, retrieval, vecstore)
 from .file_guard import data_guard
@@ -64,6 +64,7 @@ log_filters.install_health_access_filter()
 app.include_router(agent_routes.router)
 app.include_router(provider_routes.router)
 app.include_router(overview_router)
+app.include_router(collection_routes.router)
 
 
 class SelectiveGZip:
