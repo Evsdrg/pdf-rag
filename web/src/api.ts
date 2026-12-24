@@ -125,7 +125,7 @@ export interface IngestState {
 }
 
 export interface EvidenceRef {
-  chunk_id: string
+  chunk_id: string | null
   index_md5: string | null
   start_offset: number
   end_offset: number
@@ -166,7 +166,8 @@ export interface SearchHit {
   kind?: 'pdf' | 'md'
   c_id: string
   version?: string
-  score: number
+  score: number | null
+  rerank_score?: number | null
   snippet: string
   snippet_ref?: EvidenceRef
   evidence_refs?: EvidenceRef[]
@@ -229,16 +230,33 @@ export interface SearchResponse {
   results: SearchHit[]
   strategy?: { intent: string; mode: string; rerank: boolean }
   warnings: ApiWarning[]
-  notice: string
-  structured: StructuredDiagnostics
-  timings_ms: SearchTimings
-  upstream: UpstreamDiagnostics
-  cached: boolean
+  notice?: string | null
+  degraded?: string[]
+  identity?: ModelIdentity[]
+  vector_partitions?: string[] | null
+  omitted_results?: number
+  continuation?: Continuation | null
+  counts?: Record<string, number>
+  debug?: { requested_mode?: string; mode: string; rerank: boolean; structured: boolean; file_count: number | null; vector_stale_hits: number; tuning?: Record<string, unknown> }
+  structured?: StructuredDiagnostics | null
+  timings_ms?: SearchTimings | null
+  upstream?: UpstreamDiagnostics | null
+  cached?: boolean | null
   truncated: boolean
   continuation_hint: string
 }
 
+export interface Continuation { type: 'cursor' | 'refine_query'; reason?: string | null }
+export interface ModelIdentity { token: string; status: 'matched' | 'unconfirmed'; files: string[] }
+export interface BatchResponse { count: number; total: number; truncated: boolean; next_cursor: string | null; continuation?: Continuation | null }
+export type SearchDetail = 'compact' | 'standard' | 'debug'
+export type DocumentPageBasis = 'physical' | 'h1_section'
 export interface PageResponse {
+  page?: number
+  kind?: 'pdf' | 'md'
+  page_basis?: DocumentPageBasis
+  start_offset?: number
+  end_offset?: number
   source_md5?: string | null
   text: string
   ocr: boolean
@@ -260,6 +278,10 @@ export interface FileEntry {
   c_id: string
   pages: number
   chunks: number
+  pages_basis?: 'indexed_max_page'
+  version?: string
+  chars_per_page?: number | null
+  suspect?: boolean | null
 }
 
 export function fileKeywordMatcher(keyword: string) {
@@ -401,20 +423,35 @@ export const getLibraryStatus = (signal?: AbortSignal) =>
 export const getHealth = (signal?: AbortSignal) =>
   get<{ ok: boolean; index_profile?: IndexProfile }>('/health', signal)
 
-export const getCategories = async () =>
-  (await get<{ categories: string[] }>('/v2/categories')).categories
-export async function getFiles(category?: string): Promise<FileEntry[]> {
-  const files: FileEntry[] = []
-  let cursor = ''
-  do {
-    const params = new URLSearchParams({ limit: '100' })
-    if (category) params.set('category', category)
-    if (cursor) params.set('cursor', cursor)
-    const batch = await get<{ files: FileEntry[]; next_cursor: string | null }>('/v2/files?' + params)
-    files.push(...batch.files)
-    cursor = batch.next_cursor ?? ''
-  } while (cursor)
-  return files
+export interface CategoriesResponse {
+  categories: string[]; subcategories?: Record<string, string[]>; count: number
+  warnings?: ApiWarning[]; truncated?: boolean; continuation?: Continuation | null
+}
+export interface FilesResponse extends BatchResponse {
+  files: FileEntry[]; warnings?: ApiWarning[]; quality_checked?: boolean; suspect_count?: number | null
+}
+export interface FileFilters {
+  category?: string; file?: string; model_no?: string; kind?: string; manufacturer?: string
+  keyword?: string; quality?: boolean; suspect_only?: boolean; limit?: number; cursor?: string
+}
+export const getCategoryInfo = (signal?: AbortSignal) => get<CategoriesResponse>('/v2/categories', signal)
+export const getCategories = async () => (await getCategoryInfo()).categories
+/** 来自服务端的有界清单；不跨页自动拉取。游标由服务端签名并绑定筛选条件。 */
+export function getFilesPage(filters: FileFilters = {}, signal?: AbortSignal) {
+  const params = new URLSearchParams({ limit: String(filters.limit ?? 30) })
+  for (const key of ['category', 'file', 'model_no', 'kind', 'manufacturer', 'keyword', 'cursor'] as const) {
+    if (filters[key]) params.set(key, filters[key])
+  }
+  if (filters.quality) params.set('quality', 'true')
+  if (filters.suspect_only) params.set('suspect_only', 'true')
+  return get<FilesResponse>('/v2/files?' + params, signal, 'no-store')
+}
+
+export function categoryOptions(data: CategoriesResponse) {
+  return data.categories.flatMap((category) => [
+    { label: category, value: category },
+    ...(data.subcategories?.[category] ?? []).map((prefix) => ({ label: '↳ ' + prefix, value: prefix })),
+  ])
 }
 
 // ---------- SWR(stale-while-revalidate)----------
@@ -488,7 +525,7 @@ export function searchOptions(mode: string, rerank: boolean, autoRerank: 'policy
 export const searchDocs = (
   q: string, category?: string, topK = 5, mode = 'mixed', rerank?: boolean,
   file?: string, maxPerDoc = 0, signal?: AbortSignal, structured = false, files?: string[],
-  manufacturer?: string,
+  manufacturer?: string, detail: SearchDetail = "standard",
 ) => {
   const params = new URLSearchParams({
     query: q, top_k: String(topK), mode, structured: String(structured),
@@ -498,6 +535,7 @@ export const searchDocs = (
   if (file) params.set('file', file)
   if (manufacturer?.trim()) params.set('manufacturer', manufacturer.trim())
   if (maxPerDoc > 0) params.set('max_per_doc', String(maxPerDoc))
+  if (detail !== "standard") params.set("detail", detail)
   // REST 用 files= 表示显式空范围；省略该参数会变成全库检索。
   if (files?.length === 0) params.set('files', '')
   for (const item of files ?? []) params.append('files', item)
@@ -513,6 +551,110 @@ export async function readPage(file: string, page: number, signal?: AbortSignal,
     throw new ApiError('原件与检索证据版本不一致', 409, 'SOURCE_CHANGED')
   }
   return data
+}
+
+interface EvidenceScope { category?: string; file?: string; files?: string[]; manufacturer?: string }
+function applyEvidenceScope(params: URLSearchParams, scope: EvidenceScope) {
+  if (scope.category) params.set('category', scope.category)
+  if (scope.file) params.set('file', scope.file)
+  if (scope.manufacturer?.trim()) params.set('manufacturer', scope.manufacturer.trim())
+  if (scope.files?.length === 0) params.set('files', '')
+  for (const item of scope.files ?? []) params.append('files', item)
+}
+export type GrepMatchMode = 'literal' | 'symbol' | 'regex'
+export interface GrepPage {
+  file: string; page: number; model_no: string; index_md5?: string | null
+  indexed_matches: number; omitted_contexts: number; contexts_truncated: boolean
+  contexts: { chunk_id: string; start_offset: number; end_offset: number; match: string; context: string }[]
+}
+export interface GrepResponse extends BatchResponse { results: GrepPage[]; count_basis: 'matched_pages'; matches_basis: 'indexed_text_including_duplicates'; warnings?: ApiWarning[] }
+export function grepDocs(pattern: string, matchMode: GrepMatchMode, scope: EvidenceScope = {}, cursor = '', signal?: AbortSignal) {
+  const params = new URLSearchParams({ pattern, match_mode: matchMode, max_hits: '20', flex_separator: 'false' })
+  applyEvidenceScope(params, scope)
+  if (cursor) params.set('cursor', cursor)
+  return get<GrepResponse>('/v2/grep?' + params, signal, 'no-store')
+}
+
+export interface ReadPart { page: number; text: string; start_offset: number; end_offset: number; truncated: boolean; ocr: boolean; warnings: ApiWarning[] }
+export interface ReadError { page: number; error: { code: string; message: string } }
+interface ReadDocument {
+  file: string; kind: 'pdf' | 'md'; page_basis: DocumentPageBasis; total_pages: number; source_md5?: string | null
+  next_cursor: string | null; continuation?: Continuation | null; truncated: boolean
+}
+export interface PagesResponse extends ReadDocument { pages: (ReadPart | ReadError)[] }
+export interface SectionResponse extends PagesResponse { section_id: string; title: string; section_basis: 'heading' | 'bookmark_pages' }
+export interface OutlineEntry { section_id: string; level: number; title: string; page: number }
+export interface OutlineResponse extends ReadDocument, BatchResponse { outline: OutlineEntry[]; note: string }
+async function readDocument<T extends { source_md5?: string | null }>(
+  path: string, file: string, args: Record<string, string>, cursor: string, expectedMd5: string | null | undefined, signal?: AbortSignal,
+) {
+  const params = new URLSearchParams({ file, ...args })
+  if (cursor) params.set('cursor', cursor)
+  if (expectedMd5) params.set('expected_md5', expectedMd5)
+  const data = await get<T>(path + '?' + params, signal, 'no-store')
+  verifyDigest(data, expectedMd5)
+  return data
+}
+function verifyDigest(data: { source_md5?: string | null }, expectedMd5?: string | null) {
+  // 新增接口必须返回核验摘要；不能把缺省摘要作为成功核验。
+  if (expectedMd5 && (typeof data.source_md5 !== 'string' || data.source_md5.toLowerCase() !== expectedMd5.toLowerCase())) {
+    throw new ApiError('原件与检索证据版本不一致或无法核验', 409, 'SOURCE_CHANGED')
+  }
+}
+export const readPages = (file: string, pages: string, cursor = '', expectedMd5?: string | null, signal?: AbortSignal) =>
+  readDocument<PagesResponse>('/v2/pages', file, { pages }, cursor, expectedMd5, signal)
+export const readSection = (file: string, sectionId: string, cursor = '', expectedMd5?: string | null, signal?: AbortSignal) =>
+  readDocument<SectionResponse>('/v2/section', file, { section_id: sectionId }, cursor, expectedMd5, signal)
+export const getOutline = (file: string, cursor = '', expectedMd5?: string | null, signal?: AbortSignal) =>
+  readDocument<OutlineResponse>('/v2/outline', file, { max_level: '6', limit: '60' }, cursor, expectedMd5, signal)
+
+export interface RenderMetadata {
+  schema_version: 2; file: string; page: number; page_basis: 'physical'; kind: 'pdf'; clip: number[]
+  width: number; height: number; mime_type: 'image/jpeg'; source_md5?: string | null
+}
+export async function renderPage(file: string, page: number, clip: number[] | undefined, expectedMd5?: string | null, signal?: AbortSignal) {
+  const params = new URLSearchParams({ file, page: String(page) })
+  if (clip) params.set('clip', JSON.stringify(clip))
+  if (expectedMd5) params.set('expected_md5', expectedMd5)
+  const response = await fetch(BASE + '/v2/render?' + params, { signal, cache: 'no-store', redirect: 'error' })
+  if (!response.ok) throw await apiError(response)
+  let metadata: RenderMetadata
+  try { metadata = JSON.parse(response.headers.get('X-PDF-RAG-Metadata') || '') }
+  catch { throw new Error('页图响应缺少元数据') }
+  if (!metadata || metadata.schema_version !== 2 || metadata.file !== file || metadata.page !== page || metadata.mime_type !== 'image/jpeg'
+    || response.headers.get('Content-Type')?.split(';')[0] !== 'image/jpeg') throw new Error('页图响应元数据异常')
+  verifyDigest(metadata, expectedMd5)
+  return { metadata, blob: await response.blob() }
+}
+
+export type ManualResolution = 'unique' | 'ambiguous' | 'not_found'
+export interface PartCandidate {
+  provider: string; provider_product_id: string; model: string; manufacturer?: string | null; package?: string | null
+  files: string[]; file_versions: string[]; exact: boolean; files_omitted: number; manual_resolution: ManualResolution; manual_count: number
+}
+export interface PartResolution {
+  query: string; resolution: 'exact' | 'ambiguous' | 'partial' | 'not_found'; manual_resolution: ManualResolution
+  manual_count: number; candidates: PartCandidate[]; total: number; warnings: ApiWarning[]; truncated: boolean; continuation?: Continuation | null
+}
+export const resolvePart = (query: string, signal?: AbortSignal) =>
+  get<PartResolution>('/v2/resolve-part?' + new URLSearchParams({ query }), signal, 'no-store')
+export interface ManualChoice { file: string; model_no: string; version: string; c_id: string }
+export interface EvidenceItem {
+  file: string; page: number; page_basis: DocumentPageBasis; model_no: string; version: string; c_id: string
+  model_match: boolean | null; source_verified: boolean
+  snippet_match: 'not_checked' | 'exact' | 'anchor_only' | 'not_matched' | 'no_text'
+  text: string; snippet_ref: EvidenceRef; evidence_refs?: EvidenceRef[]; structured_facts?: TableFact[]
+  context?: { page: number; basis: 'snippet' | 'anchor' | 'start' | 'end'; text: string; truncated: boolean; ocr: boolean; warnings: ApiWarning[] }[]
+}
+export interface EvidenceResponse {
+  query: string; evidence: EvidenceItem[]; manual_resolution?: ManualResolution | null; manual_count?: number | null; manuals?: ManualChoice[] | null
+  count: number; warnings: ApiWarning[]; identity: ModelIdentity[]; degraded: string[]; omitted_results: number; truncated: boolean; continuation?: Continuation | null
+}
+export function findEvidence(query: string, scope: Omit<EvidenceScope, 'file'> & { model_no?: string } = {}, includeContext = false, signal?: AbortSignal) {
+  const params = new URLSearchParams({ query, mode: 'fts', rerank: 'false', structured: 'false', include_context: String(includeContext) })
+  applyEvidenceScope(params, scope)
+  if (scope.model_no) params.set('model_no', scope.model_no)
+  return get<EvidenceResponse>('/v2/evidence?' + params, signal, 'no-store')
 }
 export const runIngest = (rebuild = false) =>
   post<{ ok: boolean; error?: string }>('/ingest' + (rebuild ? '?rebuild=true' : ''))

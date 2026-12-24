@@ -68,16 +68,18 @@ def read_section(file: str, section_id: str, max_chars: int = 0, cursor: str = "
 
 
 @router.get("/outline", response_model=models.OutlineResponse)
-def outline(file: str, max_level: int = 2, limit: int = 60, cursor: str = ""):
-    return _call(agent_api.get_outline, file=file, max_level=max_level, limit=limit, cursor=cursor)
+def outline(file: str, max_level: int = 2, limit: int = 60, cursor: str = "", expected_md5: Digest = ""):
+    return _call(agent_api.get_outline, file=file, max_level=max_level, limit=limit, cursor=cursor, expected_md5=expected_md5)
 
 
 @router.get("/files", response_model=models.FilesResponse)
 def files(category: str = "", file: str = "", model_no: str = "", kind: str = "",
-          limit: int = 30, cursor: str = "", manufacturer: Manufacturer = ""):
-    """枚举已索引手册；file 和 model_no 为不区分大小写的子串。"""
+          limit: int = 30, cursor: str = "", manufacturer: Manufacturer = "", keyword: str = "",
+          quality: bool = False, suspect_only: bool = False):
+    """枚举已索引手册；file/model_no 为子串，keyword 为文件/型号/C号/厂家别名并集。quality/suspect_only 选择主动体检。"""
     return _call(agent_api.list_files, category=category, file=file, model_no=model_no,
-                 kind=kind, limit=limit, cursor=cursor, manufacturer=manufacturer)
+                 kind=kind, limit=limit, cursor=cursor, manufacturer=manufacturer, keyword=keyword,
+                 quality=quality, suspect_only=suspect_only)
 
 
 @router.get("/render", response_class=Response, responses=models.RENDER_RESPONSES)

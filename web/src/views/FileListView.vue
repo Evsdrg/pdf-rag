@@ -1,33 +1,39 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref } from 'vue'
+import { computed, h, onMounted, onScopeDispose, ref, watch } from 'vue'
 import {
   NAlert, NButton, NCard, NDataTable, NEmpty, NInput,
-  NSelect, NSpace, NSpin, NSwitch, NTag, NTooltip, useMessage,
+  NSelect, NSpace, NSpin, NSwitch, NTag, NTooltip, NPopconfirm, useMessage,
 } from 'naive-ui'
 import type { DataTableColumns, SelectOption } from 'naive-ui'
 import PageDrawer from '../components/PageDrawer.vue'
 import {
-  docLabel, fileKeywordMatcher, getCategories, getExtractReport, getFiles, getOcrHealth, getSWR, pdfUrl,
-  reingestFiles, type ExtractReportItem, type FileEntry, type OcrHealth,
+  ApiError, docLabel, categoryOptions, getCategoryInfo, getFilesPage, getOcrHealth, pdfUrl,
+  reingestFiles, type FileEntry, type OcrHealth, type FilesResponse, type FileFilters,
 } from '../api'
 
-/** 文件条目 + 提取质量,合成一行展示 */
-interface Row extends FileEntry {
-  chars_per_page?: number
-  suspect?: boolean
-}
-
+type Row = FileEntry
 const message = useMessage()
 const files = ref<Row[]>([])
 const categories = ref<SelectOption[]>([])
 const category = ref<string | null>(null)
 const keyword = ref('')
+const model = ref('')
+const manufacturer = ref('')
+const kind = ref<string | null>(null)
+const quality = ref(false)
 const onlySuspect = ref(false)
 const err = ref('')
+const categoryWarning = ref('')
 const loading = ref(true)
 const busy = ref(false)
 const ocr = ref<OcrHealth | null>(null)
 const checked = ref<string[]>([])
+const result = ref<FilesResponse>()
+const cursorStack = ref([''])
+const currentPage = computed(() => cursorStack.value.length)
+const currentFilters = ref<FileFilters>({})
+let controller: AbortController | undefined
+let categoryController: AbortController | undefined
 
 /** 读页抽屉的目标(翻页/加载由 PageDrawer 自己负责) */
 const viewer = ref<{ file: string; page: number } | null>(null)
@@ -39,76 +45,77 @@ const drawerShow = computed({
   },
 })
 
-onMounted(async () => {
-  // 三路并行。SPA 内切回本页时 getSWR 会先用上次结果立即渲染,后台静默刷新。
-  // 不自动请求 OCR 健康:那属于主动探测上游,**只在用户点「刷新 OCR 状态」时查**。
-  try {
-    await Promise.all([
-      getSWR('categories', getCategories, (cats) => {
-        categories.value = cats.map((c) => ({ label: c, value: c }))
-      }),
-      load(),
-    ])
-  } catch (e) {
-    err.value = `无法连接后端服务:${(e as Error).message}`
-  } finally {
-    loading.value = false
-  }
-})
+onMounted(() => { void refreshCategories(); void applyFilters() })
+onScopeDispose(() => { controller?.abort(); categoryController?.abort() })
 
-/**
- * OCR 状态只在用户主动点按钮时拉一次(不自动、不定时)。
- * 后端返回的是"最近一次真实调用的结果",不再探测上游。
- */
+async function refreshCategories() {
+  categoryController?.abort()
+  const request = new AbortController()
+  categoryController = request
+  try {
+    const data = await getCategoryInfo(request.signal)
+    if (request.signal.aborted) return
+    categories.value = categoryOptions(data)
+    categoryWarning.value = data.warnings?.map(w => w.message).join('；') || ''
+  } catch(e) {
+    if (!request.signal.aborted) categoryWarning.value = '类别不可用：' + (e as Error).message
+  }
+}
+
 async function loadOcr() {
-  try {
-    ocr.value = await getOcrHealth()
-  } catch (e) {
-    message.error(`读取 OCR 状态失败:${(e as Error).message}`)
-  }
+  try { ocr.value = await getOcrHealth() }
+  catch (e) { message.error('读取 OCR 状态失败：' + (e as Error).message) }
 }
 
-async function load() {
+async function loadPage(stack: string[]) {
+  controller?.abort()
+  const request = new AbortController()
+  controller = request
   loading.value = true
+  err.value = ''
+  checked.value = []
+  files.value = []
+  result.value = undefined
   try {
-    // 体检数据按文件路径对齐到列表;取不到时降级为纯文件列表,不影响其他功能。
-    // 两路都用 SWR:切回本页时先出上次结果,后台再刷新。
-    await Promise.all([
-      getSWR(`files:${category.value ?? ''}`, () => getFiles(category.value || undefined),
-        (list) => { files.value = merge(list, lastReport) }),
-      getSWR('report', () => getExtractReport(200),
-        (report) => {
-          lastReport = report
-          files.value = merge(files.value as FileEntry[], report)
-        }).catch(() => {
-          // 体检接口失败时降级为纯文件列表(与改动前行为一致)
-          files.value = files.value.map((f) => ({ ...f, chars_per_page: undefined, suspect: undefined }))
-        }),
-    ])
-    checked.value = []
+    const data = await getFilesPage({ ...currentFilters.value, cursor: stack[stack.length - 1] }, request.signal)
+    if (controller !== request || request.signal.aborted) return
+    cursorStack.value = stack
+    files.value = data.files
+    result.value = data
+  } catch (e) {
+    if (controller !== request || request.signal.aborted) return
+    if (e instanceof ApiError && ['STALE_CURSOR', 'INVALID_CURSOR'].includes(e.code ?? '')) {
+      cursorStack.value = ['']
+      err.value = '索引或筛选条件已变化，请点击查询/刷新从首批重新读取。'
+    } else err.value = '读取文件清单失败：' + (e as Error).message
   } finally {
-    loading.value = false
+    if (controller === request) { controller = undefined; loading.value = false }
   }
 }
-
-/** 最近一次的体检数据:文件列表先到时也要能立刻合并上 */
-let lastReport: ExtractReportItem[] = []
-
-/** 把体检数据按文件路径并入文件列表 */
-function merge(list: FileEntry[], report: ExtractReportItem[]): Row[] {
-  const byFile = new Map(report.map((r) => [r.file, r]))
-  return list.map((f) => {
-    const r = byFile.get(f.file)
-    return { ...f, chars_per_page: r?.chars_per_page, suspect: r?.suspect }
-  })
+function applyFilters() {
+  currentFilters.value = {
+    category: category.value ?? undefined, keyword: keyword.value.trim(),
+    model_no: model.value.trim(), kind: kind.value ?? undefined,
+    manufacturer: manufacturer.value.trim(), quality: quality.value || onlySuspect.value,
+    suspect_only: onlySuspect.value, limit: 30,
+  }
+  cursorStack.value = ['']
+  return loadPage([''])
 }
-
-const filtered = computed(() => {
-  const matches = fileKeywordMatcher(keyword.value)
-  return files.value.filter((f) => (!onlySuspect.value || f.suspect) && matches(f))
-})
-
-const suspectCount = computed(() => files.value.filter((f) => f.suspect).length)
+function nextBatch() {
+  const cursor = result.value?.next_cursor
+  if (cursor) void loadPage([...cursorStack.value, cursor])
+}
+function prevBatch() {
+  if (cursorStack.value.length > 1) void loadPage(cursorStack.value.slice(0, -1))
+}
+// 条件变化后立即取消请求并清除旧批次；只有显式查询才生成新批次。
+watch(() => [category.value, keyword.value, model.value, manufacturer.value, kind.value, quality.value, onlySuspect.value], () => {
+  controller?.abort(); controller = undefined
+  loading.value = false; result.value = undefined; files.value = []; checked.value = []; err.value = ''
+  cursorStack.value = ['']
+}, { flush: 'sync' })
+const suspectCount = computed(() => result.value?.suspect_count)
 
 /** OCR 状态:后端返回的是"最近一次真实调用"的记录,不再主动探测上游 */
 const ocrText = computed(() => {
@@ -175,14 +182,14 @@ const columns = computed<DataTableColumns<Row>>(() => [
       r.file,
     ]),
   },
-  { title: '页数', key: 'pages', width: 64 },
+  { title: '索引最大页/节', key: 'pages', width: 110 },
   { title: '块数', key: 'chunks', width: 64 },
   {
     title: '提取密度',
     key: 'chars_per_page',
     width: 130,
     render: (r) => {
-      if (r.chars_per_page === undefined) return h('span', { class: 'muted' }, '—')
+      if (r.chars_per_page == null) return h('span', { class: 'muted' }, '—')
       const text = `${r.chars_per_page.toFixed(0)} 字符/页`
       return r.suspect
         ? h(NTag, { size: 'small', type: 'error' }, () => text)
@@ -209,26 +216,30 @@ const columns = computed<DataTableColumns<Row>>(() => [
         placeholder="全部类别"
         clearable
         style="width: 200px"
-        @update:value="load"
       />
-      <n-input v-model:value="keyword" placeholder="文件名 / 型号 / C编号 / 厂家或别名" clearable style="width: 300px" />
+      <n-input v-model:value="keyword" placeholder="文件名 / 型号 / C编号 / 厂家或别名" clearable style="width: 260px" @keyup.enter="applyFilters" />
+      <n-input v-model:value="model" placeholder="型号子串" clearable style="width: 150px" @keyup.enter="applyFilters" />
+      <n-input v-model:value="manufacturer" placeholder="厂家或别名（精确）" clearable style="width: 170px" @keyup.enter="applyFilters" />
+      <n-select v-model:value="kind" placeholder="全部格式" clearable style="width: 130px" :options="[{ label:'PDF', value:'pdf' }, { label:'Markdown', value:'md' }]" />
+      <n-button type="primary" :loading="loading" @click="applyFilters">查询 / 刷新</n-button>
+      <n-button size="small" @click="refreshCategories">刷新类别</n-button>
       <div class="flag">
-        <n-switch v-model:value="onlySuspect" size="small" />
+        <n-switch v-model:value="quality" size="small" aria-label="读取提取质量" />
+        <span>体检（可能扫描索引文本）</span>
+      </div>
+      <div class="flag">
+        <n-switch v-model:value="onlySuspect" size="small" aria-label="只看提取异常" />
         <span>只看提取异常</span>
         <n-tag v-if="suspectCount" size="small" type="error" round>{{ suspectCount }}</n-tag>
       </div>
-      <span class="count">{{ filtered.length }} 个文件</span>
+      <span class="count" role="status">{{ result ? '第 ' + currentPage + ' 批 · 本批 ' + result.count + ' / 过滤后共 ' + result.total + ' 个已索引文件' : '请选择条件后查询' }}</span>
     </div>
 
     <div class="toolbar">
-      <n-button
-        type="primary"
-        :loading="busy"
-        :disabled="!checked.length"
-        @click="reingestSelected"
-      >
-        重新提取所选({{ checked.length }})
-      </n-button>
+      <n-popconfirm @positive-click="reingestSelected">
+        <template #trigger><n-button type="primary" :loading="busy" :disabled="!checked.length">重新提取本批所选({{ checked.length }})</n-button></template>
+        可能重新提取文档并调用已配置模型/OCR，确定启动 {{ checked.length }} 份文档的任务？
+      </n-popconfirm>
       <n-button size="small" quaternary @click="loadOcr">刷新 OCR 状态</n-button>
       <n-tooltip trigger="hover">
         <template #trigger>
@@ -236,28 +247,35 @@ const columns = computed<DataTableColumns<Row>>(() => [
         </template>
         状态来自最近一次真实 OCR 调用,不做主动探测。要看当前是否为最新,点左侧「刷新 OCR 状态」。
       </n-tooltip>
-      <span class="muted small">OCR 地址 {{ ocr?.url || '-' }}</span>
+
     </div>
 
-    <n-alert v-if="suspectCount" type="warning" class="gap">
-      有 {{ suspectCount }} 份文档的每页文本量异常偏低(接近只有页眉),在库中基本不可检索。
-      勾选后点「重新提取所选」会重跑文本提取并对低文本页调用本地 OCR。
+    <n-alert v-if="result?.quality_checked" :type="suspectCount ? 'warning' : 'info'" class="gap">
+      筛选范围内提取异常：{{ suspectCount ?? '未知（体检不完整）' }} 份。异常表示每页文本量低于服务端阈值，不保证无法检索。
     </n-alert>
+    <n-alert v-if="categoryWarning" type="warning">{{ categoryWarning }}</n-alert>
+    <n-alert v-for="warning in result?.warnings" :key="warning.code" type="warning">{{ warning.message }}</n-alert>
     <n-alert v-if="err" type="warning" class="gap">{{ err }}</n-alert>
 
     <n-spin :show="loading">
       <n-data-table
-        v-if="filtered.length"
+        v-if="files.length"
         v-model:checked-row-keys="checked"
         :columns="columns"
-        :data="filtered"
+        :data="files"
+        :pagination="false"
         :row-key="(r: Row) => r.file"
         size="small"
         :bordered="false"
         :scroll-x="1000"
       />
-      <n-empty v-else description="无文件" class="gap" />
+      <n-empty v-else :description="result ? '无匹配的已索引文件' : '请点击查询/刷新'" class="gap" />
     </n-spin>
+    <n-space v-if="result" align="center" class="gap">
+      <n-button size="small" :disabled="currentPage <= 1 || loading" @click="prevBatch">上一批</n-button>
+      <span>第 {{ currentPage }} 批</span>
+      <n-button size="small" :disabled="!result.next_cursor || loading" @click="nextBatch">下一批</n-button>
+    </n-space>
   </n-card>
 
   <PageDrawer v-model:show="drawerShow" :file="viewer?.file ?? ''" :page="viewer?.page ?? 1" :width="720" ocr-label="OCR 结果" />

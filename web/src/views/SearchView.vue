@@ -1,16 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import {
-  NCard, NInput, NSelect, NButton, NTag, NSpace, NEmpty, NSpin, NSwitch, NDivider,
+  NCard, NInput, NSelect, NButton, NTag, NSpace, NEmpty, NSpin, NSwitch, NDivider, NInputNumber,
 } from 'naive-ui'
 import type { SelectOption } from 'naive-ui'
 import { useMessage } from 'naive-ui'
 import { useRoute, useRouter } from 'vue-router'
-import { docLabel, getCategories, parseExactFiles, searchDocs, searchMessages, searchOptions, pdfUrl } from '../api'
-import type { SearchHit, SearchResponse } from '../api'
+import { docLabel, getCategoryInfo, categoryOptions, parseExactFiles, searchDocs, searchMessages, searchOptions, pdfUrl } from '../api'
+import type { SearchHit, SearchResponse, SearchDetail } from '../api'
 import { useSearchProfile } from '../composables/useSearchProfile'
 import PageDrawer from '../components/PageDrawer.vue'
 import StructuredEvidence from '../components/StructuredEvidence.vue'
+import EvidenceTools from '../components/EvidenceTools.vue'
 
 const message = useMessage()
 const route = useRoute()
@@ -35,13 +36,17 @@ const { profile, ftsOnly, canSubmit } = useSearchProfile()
 const options = computed(() => searchOptions(mode.value, rerank.value, autoRerank.value, localOnly.value, ftsOnly.value))
 const structured = shallowRef(false)
 const topK = ref(8)
+const maxPerDoc = ref<number | null>(0)
+const detail = ref<SearchDetail>('standard')
+const lastResponse = shallowRef<SearchResponse>()
+const categoryWarning = ref('')
 const fileFilter = ref('')
 const manufacturer = ref('')
 const exactFiles = computed(() => parseExactFiles(route.query.files))
 const history = ref<string[]>(JSON.parse(localStorage.getItem('search_history') || '[]'))
 
 /** 读页抽屉的目标(翻页/加载由 PageDrawer 自己负责) */
-const viewer = shallowRef<SearchHit | null>(null)
+const viewer = shallowRef<{ file: string; page: number; expectedMd5?: string | null } | null>(null)
 
 /** 在途检索请求:新查询发出前取消旧的,避免慢响应晚到覆盖新结果 */
 let inFlight: AbortController | null = null
@@ -55,8 +60,9 @@ const drawerShow = computed({
 
 onMounted(async () => {
   try {
-    const cats = await getCategories()
-    categories.value = cats.map((c) => ({ label: c, value: c }))
+    const data = await getCategoryInfo()
+    categories.value = categoryOptions(data)
+    categoryWarning.value = data.warnings?.map(w => w.message).join('；') || ''
   } catch {
     message.warning('无法获取类别列表')
   }
@@ -70,10 +76,22 @@ watch(() => route.query, (params) => {
   diagnostics.value = ''
   timingSummary.value = ''
   strategy.value = undefined
+  lastResponse.value = undefined
   searched.value = false
   q.value = typeof params.query === 'string' ? params.query : ''
-  if (q.value && exactFiles.value !== undefined) void run(q.value)
+  // 路由只恢复查询条件，用户点搜索后才可能调用上游模型。
 }, { immediate: true })
+watch(() => [q.value, category.value, fileFilter.value, manufacturer.value, mode.value, rerank.value, autoRerank.value,
+  topK.value, maxPerDoc.value, detail.value, structured.value], () => {
+  inFlight?.abort()
+  inFlight = null
+  searching.value = false
+  results.value = []
+  lastResponse.value = undefined
+  diagnostics.value = timingSummary.value = ''
+  strategy.value = undefined
+  searched.value = false
+}, { flush: 'sync' })
 onScopeDispose(() => inFlight?.abort())
 
 function formatMs(value: number | undefined) {
@@ -129,6 +147,10 @@ async function run(query?: string) {
   q.value = queryText
   searching.value = true
   strategy.value = undefined
+  lastResponse.value = undefined
+  results.value = []
+  diagnostics.value = ''
+  searched.value = false
   timingSummary.value = ''
   inFlight?.abort()
   const ctrl = new AbortController()
@@ -137,9 +159,10 @@ async function run(query?: string) {
     if (!(await canSubmit(ctrl.signal))) return
     const response = await searchDocs(
       queryText, category.value || undefined, topK.value, options.value.mode, options.value.rerank,
-      fileFilter.value.trim() || undefined, 0, ctrl.signal, structured.value && !ftsOnly.value, exactFiles.value, manufacturer.value,
+      fileFilter.value.trim() || undefined, maxPerDoc.value ?? 0, ctrl.signal, structured.value && !ftsOnly.value && !localOnly.value, exactFiles.value, manufacturer.value, detail.value,
     )
     if (ctrl.signal.aborted) return
+    lastResponse.value = response
     results.value = response.results
     strategy.value = response.strategy
     timingSummary.value = timingLabel(response)
@@ -149,7 +172,7 @@ async function run(query?: string) {
     }
     diagnostics.value = [...new Set([
       ...searchMessages(response),
-      structuredStatus.enabled
+      structuredStatus?.enabled
         ? `结构化扩展（实验）：${statusLabels[structuredStatus.status]}`
           + (structuredStatus.status === 'used' ? `，补充 ${structuredStatus.added_pages ?? 0} 页候选` : '')
         : '',
@@ -171,9 +194,16 @@ async function run(query?: string) {
 
 /** 打开读页抽屉(内容加载与翻页交给 PageDrawer) */
 function openPage(hit: SearchHit) {
-  viewer.value = hit
+  viewer.value = { file: hit.file, page: hit.page, expectedMd5: hit.snippet_ref?.index_md5 }
 }
 
+function openEvidence(file: string, page: number, expectedMd5?: string | null) {
+  viewer.value = { file, page, expectedMd5 }
+}
+function selectEvidenceFile(file: string) {
+  fileFilter.value = ''
+  setExactFiles([file])
+}
 function fileBase(file: string) {
   const seg = file.split(/[\\/]/)
   return seg[seg.length - 1]
@@ -181,7 +211,7 @@ function fileBase(file: string) {
 </script>
 
 <template>
-  <n-card title="检索测试">
+  <n-card title="检索与证据">
     <n-space vertical :size="12">
       <div class="row">
         <n-input
@@ -221,6 +251,11 @@ function fileBase(file: string) {
             { label: '12', value: 12 },
             { label: '20', value: 20 },
           ]" />
+          <span class="opt-lbl">每份上限</span>
+          <n-input-number v-model:value="maxPerDoc" :min="0" :max="20" style="width: 110px" aria-label="每份文件命中上限（0为服务端默认）" />
+          <span class="opt-lbl">详情</span>
+          <n-select v-model:value="detail" aria-label="诊断详情" style="width:140px"
+            :options="[{ label: '精简', value: 'compact' }, { label: '标准', value: 'standard' }, { label: '调试', value: 'debug' }]" />
           <span class="opt-lbl">模式</span>
           <n-select :value="options.mode" :disabled="localOnly || ftsOnly" aria-label="检索模式" @update:value="mode = $event"
             style="width: 168px" :options="[
@@ -236,9 +271,10 @@ function fileBase(file: string) {
             ]" />
           <n-switch v-else :value="options.rerank" :disabled="localOnly || ftsOnly" aria-label="重排" @update:value="rerank = $event" />
           <span class="opt-lbl">结构化扩展（实验）</span>
-          <n-switch v-model:value="structured" :disabled="ftsOnly" aria-label="结构化扩展（实验）" />
+          <n-switch v-model:value="structured" :disabled="ftsOnly || localOnly" aria-label="结构化扩展（实验）" />
         </n-space>
       </div>
+      <p v-if="categoryWarning" class="diagnostics">{{ categoryWarning }}</p>
       <n-tag v-if="localOnly" type="info" size="small">仅查本地：固定全文检索，关闭重排</n-tag>
       <n-tag v-if="profile === 'unknown'" type="warning" size="small">无法确认索引模式，暂时仅使用全文检索，请检查服务后刷新</n-tag>
       <n-tag v-if="profile === 'fts_only'" type="info" size="small">FTS-only 索引：固定全文检索，关闭重排与结构化扩展</n-tag>
@@ -253,9 +289,7 @@ function fileBase(file: string) {
       <template v-if="history.length">
         <n-space size="small" wrap>
           <span class="opt-lbl">历史:</span>
-          <n-tag v-for="h in history" :key="h" size="small" style="cursor: pointer" @click="run(h)">
-            {{ h }}
-          </n-tag>
+          <n-button v-for="h in history" :key="h" size="tiny" @click="run(h)">{{ h }}</n-button>
         </n-space>
         <n-divider style="margin: 4px 0" />
       </template>
@@ -270,6 +304,15 @@ function fileBase(file: string) {
       <p v-if="timingSummary" class="timing-summary" :title="timingFootnote" aria-live="polite">
         检索耗时：{{ timingSummary }}<span class="timing-note">{{ timingFootnote }}</span>
       </p>
+      <details v-if="lastResponse" class="diagnostics-detail">
+        <summary>检索诊断（后端返回）</summary>
+        <p v-if="lastResponse.degraded?.length">降级：{{ lastResponse.degraded.join('、') }}</p>
+        <p v-for="item in lastResponse.identity" :key="item.token">型号 {{ item.token }}：{{ item.status }} · {{ item.files.length }} 份命中手册</p>
+        <p v-if="lastResponse.vector_partitions">向量分区：{{ lastResponse.vector_partitions.join('、') || '无' }}</p>
+        <p v-if="lastResponse.counts">各阶段数量：{{ lastResponse.counts }}</p>
+        <p v-if="lastResponse.truncated">省略 {{ lastResponse.omitted_results ?? '未知' }} 条 · {{ lastResponse.continuation?.type || '' }} {{ lastResponse.continuation?.reason || '' }}</p>
+        <pre v-if="lastResponse.debug">{{ JSON.stringify(lastResponse.debug, null, 2) }}</pre>
+      </details>
       <n-spin :show="searching">
         <div v-if="!searched" class="hint">
           <n-empty description="输入查询并搜索，可按类别、文件名或厂家限定范围" />
@@ -284,20 +327,22 @@ function fileBase(file: string) {
               :key="i"
               size="small"
               class="hit"
-              @click="openPage(r)"
+
             >
               <template #header>
                 <div class="hit-head">
                   <n-space align="center" size="small">
-                    <n-tag size="small" type="info">{{ r.score }}</n-tag>
+                    <n-tag v-if="r.score != null" size="small" type="info">相关度 {{ r.score }}</n-tag>
+                    <n-tag v-if="r.rerank_score != null" size="small">重排 {{ r.rerank_score }}</n-tag>
                     <n-tag v-if="r.category" size="small" type="default">{{ r.category }}</n-tag>
                     <n-tag v-if="r.model_no" size="small" type="success">{{ r.model_no }}</n-tag>
                     <n-tag v-else-if="r.product" size="small" type="success">{{ r.product }}</n-tag>
                     <n-tag v-if="r.version" size="small" type="warning">v{{ r.version }}</n-tag>
                   </n-space>
                   <n-space align="center" size="small">
-                    <span class="loc">第 {{ r.page }} 页</span>
-                    <n-button size="tiny" tag="a" :href="pdfUrl(r.file, r.page)" target="_blank" @click.stop>
+                    <span class="loc">{{ r.kind === 'md' ? '节' : '页' }} {{ r.page }}</span>
+                    <n-button size="tiny" @click="openPage(r)">核对原件</n-button>
+                    <n-button size="tiny" tag="a" :href="pdfUrl(r.file, r.page)" target="_blank" rel="noopener" title="打开当前原件，不主动核验索引版本" @click.stop>
                       {{ docLabel(r.file, r.kind) }}
                     </n-button>
                   </n-space>
@@ -306,6 +351,10 @@ function fileBase(file: string) {
               <div class="fname">{{ fileBase(r.file) }}</div>
               <div class="fpath">{{ r.file }}</div>
               <div class="snippet">{{ r.snippet }}</div>
+              <details v-if="r.source_aliases?.length"><summary>同字节原件（后端判定）</summary>
+                <p v-for="alias in r.source_aliases" :key="alias.file">{{ alias.file }} · {{ alias.model_no }}</p>
+                <p v-if="r.source_aliases_omitted">省略 {{ r.source_aliases_omitted }} 份</p>
+              </details>
               <StructuredEvidence :hit="r" />
             </n-card>
           </div>
@@ -314,8 +363,12 @@ function fileBase(file: string) {
     </n-space>
   </n-card>
 
+  <div style="margin-top: 16px">
+    <EvidenceTools :query="q" :category="category" :file="fileFilter" :manufacturer="manufacturer" :exact-files="exactFiles"
+      @open="openEvidence" @select-file="selectEvidenceFile" />
+  </div>
   <PageDrawer v-model:show="drawerShow" :file="viewer?.file ?? ''" :page="viewer?.page ?? 1"
-    :expected-md5="viewer?.snippet_ref?.index_md5" :width="760" />
+    :expected-md5="viewer?.expectedMd5" :width="760" />
 </template>
 
 <style scoped>
@@ -336,8 +389,9 @@ function fileBase(file: string) {
   gap: 10px;
   max-width: 900px;
 }
+.diagnostics-detail { overflow-wrap: anywhere; }
+.diagnostics-detail pre { white-space: pre-wrap; }
 .hit {
-  cursor: pointer;
   transition: border-color 0.2s;
 }
 .hit:hover {
@@ -348,6 +402,8 @@ function fileBase(file: string) {
   justify-content: space-between;
   align-items: center;
   width: 100%;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 .loc {
   font-size: 12px;

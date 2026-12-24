@@ -290,6 +290,7 @@ class OutlineEntry(_Model):
 
 
 class OutlineResponse(_BatchResponse, _Document):
+    source_md5: str | None = None
     outline: list[OutlineEntry]
     note: str
 
@@ -305,6 +306,8 @@ class IndexedFile(_Model):
     pages: int
     pages_basis: Literal["indexed_max_page"]
     chunks: int
+    chars_per_page: float | None = None
+    suspect: bool | None = None
     manufacturer: str | None = Field(default=None, description="原厂，多厂冲突时为空")
     current_manufacturer: str | None = Field(default=None, description="现厂家，多厂冲突时为空")
     manufacturer_aliases: list[str] | None = Field(default=None, description="可查名称，含原标记、别名和现厂家")
@@ -312,6 +315,8 @@ class IndexedFile(_Model):
 
 class FilesResponse(_BatchResponse):
     files: list[IndexedFile]
+    suspect_count: int | None = None
+    quality_checked: bool | None = None
     warnings: list[ApiWarning] = Field(default_factory=list)
 
 

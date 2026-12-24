@@ -66,5 +66,19 @@ export function usePageReader(target: PageTarget) {
     return load()
   }
 
-  return { current, content, loading, err, warning, turn, readMore: () => load(true) }
+  function go(page: number) {
+    if (!Number.isInteger(page) || page < 1 || (content.value?.total_pages && page > content.value.total_pages)) return
+    current.value = page
+    return load()
+  }
+
+  function invalidateSource() {
+    inFlight?.abort()
+    inFlight = null
+    content.value = null
+    loading.value = false
+    err.value = '源文件已变更，与检索结果的版本不一致。请重新索引后再检索。'
+  }
+
+  return { current, content, loading, err, warning, turn, go, invalidateSource, readMore: () => load(true) }
 }

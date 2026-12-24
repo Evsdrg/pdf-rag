@@ -238,6 +238,11 @@ class OpenAPIContractTest(unittest.TestCase):
         self.assertEqual(files.files[0].pages_basis, "indexed_max_page")
         last = self.get("/api/v2/files", limit=1, cursor=files.next_cursor)
         self.assertIsNone(last.next_cursor)
+        browser = self.get("/api/v2/files", keyword="guide.md", kind="md", quality=True)
+        self.assertEqual(browser.total, 1)
+        self.assertTrue(browser.quality_checked)
+        self.assertIsNotNone(browser.files[0].chars_per_page)
+        self.assertIsNotNone(browser.suspect_count)
         self.assertEqual(self.get("/api/v2/categories").categories, ["chips"])
         self.assertEqual(self.get("/api/v2/status").indexed_files, 2)
         with patch.object(config, "PDF_ROOT", str(Path(config.PDF_ROOT) / "absent")):
@@ -255,8 +260,11 @@ class OpenAPIContractTest(unittest.TestCase):
         batch = self.get("/api/v2/pages", file=GUIDE, pages="2,99")
         self.assertIn("Pin 1", batch.pages[0].text)
         self.assertEqual(batch.pages[1].error.code, "PAGE_OUT_OF_RANGE")
-        outline = self.get("/api/v2/outline", file=GUIDE, limit=1)
-        section = self.get("/api/v2/section", file=GUIDE, section_id=outline.outline[0].section_id, max_chars=12000)
+        outline = self.get("/api/v2/outline", file=GUIDE, limit=1, expected_md5=self.guide_md5)
+        self.assertEqual(outline.source_md5, self.guide_md5)
+        section = self.get("/api/v2/section", file=GUIDE, section_id=outline.outline[0].section_id, max_chars=12000,
+                           expected_md5=self.guide_md5)
+        self.assertEqual(section.source_md5, self.guide_md5)
         self.assertEqual(section.pages[0].text, first.text + last.text)
 
     def test_provider_payloads_including_missing_price_and_local_binding(self):

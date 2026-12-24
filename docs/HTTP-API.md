@@ -14,9 +14,9 @@ REST 手册查询和读取统一使用 `/api/v2/*`，元器件数据源使用 `/
 | `GET /api/v2/grep` | `pattern`、`match_mode`、`manufacturer`、`category`、`file`、重复 `files`、`max_hits`、`context`、`flex_separator`、`cursor` | `regex`（默认）、`literal` 或 `symbol`，按页聚合上下文 |
 | `GET /api/v2/page` | `file`、`page`、`expected_md5`、`max_chars`、`cursor` | 读取单页，支持续读 |
 | `GET /api/v2/pages` | `file`、`pages`、`expected_md5`、`max_chars`、`cursor` | 一次最多 50 页，共享预算；部分越界按项报错，全部越界返回 400 |
-| `GET /api/v2/outline` | `file`、`max_level`、`limit`、`cursor` | 分页目录与 `section_id` |
+| `GET /api/v2/outline` | `file`、`max_level`、`limit`、`cursor`、`expected_md5` | 分页目录与 `section_id` |
 | `GET /api/v2/section` | `file`、`section_id`、`expected_md5`、`max_chars`、`cursor` | 读取 Markdown 标题范围或 PDF 书签页范围 |
-| `GET /api/v2/files` | `category`、`file`、`model_no`、`manufacturer`、`kind`、`limit`、`cursor` | 已索引文件元数据分页 |
+| `GET /api/v2/files` | `category`、`file`、`model_no`、`manufacturer`、`kind`、`keyword`、`quality`、`suspect_only`、`limit`、`cursor` | 已索引文件元数据服务端筛选、分页及可选提取体检 |
 | `GET /api/v2/categories` | 无 | 已索引类别 |
 | `GET /api/v2/status` | 无 | 源文件/索引覆盖与 OCR 最近真实调用 |
 | `GET /api/v2/render` | `file`、`page`、`clip`、`max_size`、`expected_md5` | 本地 PDF 页图 JPEG，不调用模型 |
@@ -40,9 +40,11 @@ GET /api/v2/grep?pattern=AT%2BMODE&match_mode=literal&files=A.md&files=B.pdf
 
 - `evidence` 的 `source_verified` 仅核验文件版本和页号；`snippet_match` 默认 `not_checked`。传 `include_context=true` 后区分整段匹配（`exact`）、仅定位到相同整行（`anchor_only`）、未匹配（`not_matched`）和无可读文字（`no_text`）。后两者请检查 `warnings` 并复核原件，PDF 可用 `/api/v2/render`。
 - `search`、`resolve-part`、`evidence` 截断时按 `continuation.type=refine_query` 缩小范围重查，不传 `cursor`。其余支持分页的接口在 `type=cursor` 时把 `next_cursor` 原样传回。
-- 单页、多页、章节和页图可传 `expected_md5`（搜索或证据的 `snippet_ref.index_md5`，grep 的 `index_md5`）。核验通过返回 `source_md5`。`render.clip` 是 JSON 字符串，如 `[0,0,0.5,0.5]`；成功返回 `image/jpeg`，引用 JSON 在 `X-PDF-RAG-Metadata` 响应头。
+- 单页、多页、章节、目录和页图可传 `expected_md5`（搜索或证据的 `snippet_ref.index_md5`，grep 的 `index_md5`）。核验通过返回 `source_md5`。`render.clip` 是 JSON 字符串，如 `[0,0,0.5,0.5]`；成功返回 `image/jpeg`，引用 JSON 在 `X-PDF-RAG-Metadata` 响应头。
 - 手册与 Provider 只读路由在 OpenAPI 中声明成功响应及 400/404/409/500 错误。JSON 带 `schema_version=2`；领域错误为 `{error:{code,message,details}}`。409 `SOURCE_CHANGED` 需核对原件与索引，409 `SEARCH_INVALIDATED` 需重新检索。FastAPI 参数类型、枚举校验保留标准 422。
 - FTS-only 索引（`INDEX_PROFILE=fts_only` 或库内 `.index-profile.json` 标记）上，`search` 显式请求 `mode=vector`、`rerank=true` 或 `structured=true` 返回 400 `MODEL_DISABLED`，应改用 `mode=fts, rerank=false, structured=false`；默认 `mixed`/`auto` 会被限制为纯 FTS 并在 `warnings` 给出 `FTS_ONLY_PROFILE`。`GET /api/health`、`GET /api/stats` 与 `GET /api/v2/status` 返回 `index_profile`（`full` / `fts_only` / `unknown`，旧服务可能省略）。模式为 `unknown` 时，`stats.warnings` 与 `status.health.warnings` 提供 `INDEX_PROFILE_UNKNOWN` 告警，跳过向量诊断。此时 stats 的空分区列表不表示分区不存在。FTS-only 库的健康度不报 `VECTOR_MISSING` 等向量告警。
+
+**文件清单浏览方式**：`/api/v2/files?keyword=QMC&kind=pdf&limit=30` 的 keyword（至多 256 字符）为不区分大小写的字面子串，在文件名、型号、C 编号、原厂、现厂家、别名之间取并集；与其他条件取交集。返回 `total` 是同一版本、同一筛选范围的完整计数，`count` 仅为当前批次大小。按 `next_cursor` 续读，并保持筛选参数不变；版本、条件或相关归档元数据变化的无效游标必须从头读取。默认不计算提取质量；主动传 `quality=true` 或 `suspect_only=true` 才请求缓存的体检（冷缓存可能扫描索引文本），此时 `quality_checked` 为 true，逐文件返回可用的 `chars_per_page` / `suspect`，`suspect_count` 是筛选范围的异常数量，若体检不完整则为 null。suspect_only 仅返回确定异常的文件，不把无数据当正常。页数使用 `pages_basis=indexed_max_page`，不等同于原件真实页数。
 
 ### Provider 数据源
 

@@ -288,8 +288,8 @@ def read(file: str, numbers: list[int], max_chars: int, cursor: str = "",
         return payload
 
 
-def outline(file: str, max_level: int, limit: int, cursor: str):
-    with Reader(file) as reader:
+def outline(file: str, max_level: int, limit: int, cursor: str, expected_md5: str = ""):
+    with Reader(file, expected_md5) as reader:
         entries = [{k: v for k, v in entry.items() if k != "offset"}
                    for entry in reader.sections() if entry["level"] <= max_level]
         return bounded_items(entries, "outline", {**reader.base(),

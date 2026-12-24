@@ -69,17 +69,22 @@ def read_section(file: str, section_id: str, max_chars: int = 0, cursor: str = "
                                 expected_md5=expected_md5)
 
 
-def get_outline(file: str, max_level: int = 2, limit: int = 60, cursor: str = "") -> dict:
+def get_outline(file: str, max_level: int = 2, limit: int = 60, cursor: str = "",
+                expected_md5: str = "") -> dict:
     check_int(max_level, "max_level", 1, 6)
     check_int(limit, "limit", 1, 100)
-    return agent_documents.outline(file, max_level, limit, cursor)
+    return agent_documents.outline(file, max_level, limit, cursor, expected_md5)
 
 
 def list_files(category: str = "", file: str = "", model_no: str = "", kind: str = "",
-               limit: int = 30, cursor: str = "", manufacturer: str = "") -> dict:
+               limit: int = 30, cursor: str = "", manufacturer: str = "", keyword: str = "",
+               quality: bool = False, suspect_only: bool = False) -> dict:
     check_int(limit, "limit", 1, 100)
     if kind not in ("", "pdf", "md"):
         raise library.LibraryError("kind 需为 pdf 或 md")
+    if len(keyword) > 256:
+        raise library.LibraryError("keyword 不得超过256字符")
+    keyword = keyword.strip().casefold()
     table = require_table()
     files = library.files_index(table)
     cat = library.normalize_category(category)
@@ -92,16 +97,43 @@ def list_files(category: str = "", file: str = "", model_no: str = "", kind: str
     manufacturer = manufacturer.strip()
     warnings = []
     files = query_scope.with_manufacturers(table, files, manufacturer, warnings=warnings)
+    if keyword:
+        # 关键词为字面子串的并集，类别/型号/厂家等显式条件仍取交集。
+        def matches(row):
+            fields = [row.get(k) for k in ("file", "model_no", "c_id", "manufacturer", "current_manufacturer")]
+            return any(keyword in v.casefold() for v in fields + list(row.get("manufacturer_aliases") or ()) if v)
+        files = [row for row in files if matches(row)]
+    threshold = None
+    suspect_count = None
+    if quality or suspect_only:
+        # 体检可能在冷缓存扫描文本，必须由用户主动选择，不能每次浏览清单都触发。
+        threshold = config.get("min_chars_per_page")
+        report = {row["file"]: row for row in library.extract_report(table, threshold)}
+        files = [{**row, "chars_per_page": report[row["file"]]["chars_per_page"],
+                  "suspect": report[row["file"]]["suspect"]}
+                 if row["file"] in report else row for row in files]
+        if any("suspect" not in row for row in files):
+            warnings.append({"code": "EXTRACT_REPORT_INCOMPLETE", "message": "部分文件体检不可用，异常数未知"})
+        else:
+            suspect_count = sum(bool(row.get("suspect")) for row in files)
+        if suspect_only:
+            files = [row for row in files if row.get("suspect") is True]
     scope = ("files", cat, file, model_no, kind)
     if manufacturer:
         scope += (manufacturer,)
+    if keyword or quality or suspect_only:
+        scope += ("browser_filters", keyword, quality, suspect_only)
     # 绑定和厂家规则可以独立于 chunks 更新；没有附加元数据时沿用清单身份。
     revision = library.table_identity(table)
     if not revision:
         revision = fingerprint((config.DB_PATH, table.version, files))
-    elif manufacturer or any("manufacturer_aliases" in row for row in files):
+    elif manufacturer or keyword or quality or suspect_only or any("manufacturer_aliases" in row for row in files):
         revision = fingerprint((revision, files))
+    if quality or suspect_only:
+        revision = fingerprint((revision, threshold))
     base = response(warnings=warnings) if warnings else response()
+    if quality or suspect_only:
+        base.update(suspect_count=suspect_count, quality_checked=True)
     return bounded_items(files, "files", base, scope, revision, limit, cursor)
 
 

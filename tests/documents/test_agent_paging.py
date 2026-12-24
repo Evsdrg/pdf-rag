@@ -54,6 +54,51 @@ class PagingTest(unittest.TestCase):
             table.version = 2
             self.assertEqual(agent_api.invoke(agent_api.list_files, cursor=cursor)[0]["error"]["code"], "STALE_CURSOR")
 
+    def test_browser_filters_and_quality_are_server_side_and_revision_bound(self):
+        files = [
+            {"file": "chips/one.pdf", "category": "chips", "model_no": "AA", "kind": "pdf", "c_id": "C42"},
+            {"file": "chips/two.md", "category": "chips", "model_no": "BB", "kind": "md", "c_id": "",
+             "manufacturer_aliases": ["OldCo", "NewCo"]},
+            {"file": "chips/three.pdf", "category": "chips", "model_no": "OldCo 123", "kind": "pdf"},
+        ]
+        table = SimpleNamespace(version=1)
+        report = [{"file": f["file"], "chars_per_page": 10 if i == 1 else 400,
+                   "suspect": i == 1} for i, f in enumerate(files)]
+        from backend import scope
+        with patch.object(library, "get_table", return_value=table), \
+             patch.object(library, "files_index", return_value=files), \
+             patch.object(scope, "with_manufacturers", side_effect=lambda _, rows, *a, **kw: rows), \
+             patch.object(library, "extract_report", return_value=report) as extract, \
+             patch.object(config, "get", return_value=100) as setting:
+            self.assertEqual(agent_api.list_files(keyword="c42")["total"], 1)
+            self.assertEqual(agent_api.list_files(keyword=" OLDco ", kind="md")["total"], 1)
+            extract.assert_not_called()
+            first = agent_api.list_files(keyword="oldco", quality=True, limit=1)
+            self.assertEqual(first["total"], 2)
+            self.assertEqual(first["suspect_count"], 1)
+            self.assertTrue(first["quality_checked"])
+            self.assertTrue(first["files"][0]["suspect"])
+            cursor = first["next_cursor"]
+            self.assertEqual(agent_api.list_files(keyword="oldco", quality=True, cursor=cursor)["files"][0]["file"],
+                             files[2]["file"])
+            self.assertEqual(agent_api.invoke(agent_api.list_files, keyword="aa", quality=True, cursor=cursor)
+                             [0]["error"]["code"], "INVALID_CURSOR")
+            self.assertEqual(agent_api.list_files(suspect_only=True)["total"], 1)
+            setting.return_value = 200
+            self.assertEqual(agent_api.invoke(agent_api.list_files, keyword="oldco", quality=True, cursor=cursor)
+                             [0]["error"]["code"], "STALE_CURSOR")
+
+    def test_outline_pins_expected_original(self):
+        import hashlib
+        self.write("# First\ntext\n# Second\nmore")
+        digest = hashlib.md5((self.root / "guide.md").read_bytes()).hexdigest()
+        outline = agent_api.get_outline("guide.md", expected_md5=digest, limit=1)
+        self.assertEqual(outline["source_md5"], digest)
+        self.write("# First\nupdated\n# Second\nmore")
+        data, code = agent_api.invoke(agent_api.get_outline, "guide.md", expected_md5=digest)
+        self.assertEqual(code, 409)
+        self.assertEqual(data["error"]["code"], "SOURCE_CHANGED")
+
     def test_read_large_markdown_complete_across_cursors(self):
         text = "# MQTT\n" + ("电气参数和 AT+QMTCONN 说明\\\"\n" * 3000)
         self.write(text)

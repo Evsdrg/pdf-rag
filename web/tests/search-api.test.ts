@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { effectScope, nextTick, reactive } from 'vue'
-import { ApiError, parseExactFiles, readPage, searchDocs, searchMessages, searchOptions } from '../src/api.ts'
+import { ApiError, parseExactFiles, readPage, searchDocs, searchMessages, searchOptions, getFilesPage, getCategoryInfo, categoryOptions, grepDocs, readPages, readSection, getOutline, renderPage, resolvePart, findEvidence } from '../src/api.ts'
 import { useSearchProfile } from '../src/composables/useSearchProfile.ts'
 import { usePageReader } from '../src/composables/usePageReader.ts'
 
@@ -200,4 +200,79 @@ test('search defaults structured expansion off and explicitly forwards opt-in', 
   } finally {
     globalThis.fetch = previous
   }
+})
+
+test('browser list filters use one bounded request; cursor and category warnings remain server-provided', async (t) => {
+  const calls: URL[] = []
+  const signal = new AbortController().signal
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    calls.push(new URL(url, 'http://localhost'))
+    assert.equal(init.signal, signal)
+    if (calls.length === 1) return Response.json({ files: [], count: 0, total: 600, next_cursor: 'more+/=', truncated: true, quality_checked: true, suspect_count: null })
+    return Response.json({ categories: ['chips'], subcategories: { chips: ['chips/CPU'] }, warnings: [{ code: 'W', message: 'warning' }] })
+  })
+  const result = await getFilesPage({ category: 'chips', keyword: '中文+C_42', manufacturer: '厂', kind: 'md', model_no: 'A%', cursor: 'next+/=', quality: true, suspect_only: true }, signal)
+  assert.equal(calls.length, 1)
+  assert.equal(result.total, 600)
+  assert.equal(result.next_cursor, 'more+/=')
+  assert.equal(result.suspect_count, null)
+  assert.deepEqual(Object.fromEntries(calls[0].searchParams), {
+    limit: '30', category: 'chips', model_no: 'A%', kind: 'md', manufacturer: '厂', keyword: '中文+C_42', cursor: 'next+/=', quality: 'true', suspect_only: 'true',
+  })
+  const categories = await getCategoryInfo(signal)
+  assert.deepEqual(categoryOptions(categories).map(x => x.value), ['chips', 'chips/CPU'])
+  assert.equal(categories.warnings?.[0].message, 'warning')
+})
+
+test('tool queries preserve exact-empty scope; resolution and evidence do not request upstream models or providers', async (t) => {
+  const calls: URL[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    calls.push(new URL(url, 'http://localhost'))
+    return Response.json({})
+  })
+  await grepDocs('VDD_1%', 'symbol', { files: [], manufacturer: '源', category: 'chip' }, 'next+/=')
+  await resolvePart('C123')
+  await findEvidence('供电', { model_no: 'A', category: 'chip', files: ['A+/C.pdf'] }, false)
+  await searchDocs('q', undefined, 5, 'fts', false, undefined, 3, undefined, false, undefined, undefined, 'debug')
+  assert.equal(calls[0].pathname, '/api/v2/grep')
+  assert.equal(calls[0].searchParams.get('files'), '')
+  assert.equal(calls[0].searchParams.get('match_mode'), 'symbol')
+  assert.equal(calls[0].searchParams.get('cursor'), 'next+/=')
+  assert.equal(calls[1].pathname, '/api/v2/resolve-part')
+  assert.equal(calls[1].searchParams.has('provider'), false)
+  assert.equal(calls[2].pathname, '/api/v2/evidence')
+  assert.equal(calls[2].searchParams.get('mode'), 'fts')
+  assert.equal(calls[2].searchParams.get('rerank'), 'false')
+  assert.equal(calls[2].searchParams.get('include_context'), 'false')
+  assert.equal(calls[2].searchParams.get('files'), 'A+/C.pdf')
+  assert.equal(calls[3].searchParams.get('max_per_doc'), '3')
+  assert.equal(calls[3].searchParams.get('detail'), 'debug')
+})
+
+test('outline, batch, section and render requests retain the exact digest and reject a changed or missing verified digest', async (t) => {
+  const calls: URL[] = []
+  const result = { source_md5: digest }
+  const image = () => new Response(new Uint8Array([255,216,255,217]), { headers: {
+    'Content-Type': 'image/jpeg',
+    'X-PDF-RAG-Metadata': JSON.stringify({ schema_version: 2, file: 'guide.pdf', page: 3, mime_type: 'image/jpeg', source_md5: digest }),
+  }})
+  const replies = [Response.json(result), Response.json(result), Response.json(result), image(),
+    Response.json({ source_md5: 'b'.repeat(32) }), Response.json({})]
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    calls.push(new URL(url, 'http://localhost'))
+    assert.equal(init.cache, 'no-store')
+    return replies.shift()!
+  })
+  await getOutline('guide.pdf', 'old+/', digest)
+  await readPages('guide.pdf', '1,3-5', 'pages+=', digest)
+  await readSection('guide.pdf', 'sec+/', 'section+=', digest)
+  const rendered = await renderPage('guide.pdf', 3, [0,0,.5,1], digest)
+  assert.equal(rendered.blob.size, 4)
+  assert.equal(calls[0].searchParams.get('cursor'), 'old+/')
+  assert.equal(calls[1].searchParams.get('pages'), '1,3-5')
+  assert.equal(calls[2].searchParams.get('section_id'), 'sec+/')
+  assert.equal(calls[3].searchParams.get('clip'), '[0,0,0.5,1]')
+  for (const call of calls) assert.equal(call.searchParams.get('expected_md5'), digest)
+  await assert.rejects(readPages('guide.pdf', '1', '', digest), { code: 'SOURCE_CHANGED' })
+  await assert.rejects(readSection('guide.pdf', 'sec', '', digest), { code: 'SOURCE_CHANGED' })
 })
