@@ -175,45 +175,59 @@ onBeforeRouteLeave(() => !hasDraft.value || window.confirm('有未保存的配�
         <dt>独立手册令牌</dt><dd>{{ payload.deployment.credentials.manual ? '已配置' : '未配置' }}</dd>
       </dl>
       <NEmpty v-else description="当前后端未提供部署状态" />
+      <NCollapse v-if="payload?.deployment?.providers?.length" class="advanced">
+        <NCollapseItem name="provider-budgets" title="数据源部署预算（修改环境后重启）">
+          <section v-for="provider in payload.deployment.providers" :key="provider.name">
+            <h3>{{ provider.name }} · {{ provider.enabled ? '启用' : '未启用' }}</h3>
+            <p class="rag-muted">{{ provider.enabled_setting }}；这些仅是安全的有界预算，不包括凭据或 URL 白名单。</p>
+            <dl class="deployment-status">
+              <template v-for="budget in provider.budgets" :key="budget.key">
+                <dt><code>{{ budget.key }}</code></dt>
+                <dd>{{ budget.value }}（默认 {{ budget.default }}，范围 {{ budget.lo }}–{{ budget.hi }}）</dd>
+              </template>
+            </dl>
+          </section>
+        </NCollapseItem>
+      </NCollapse>
     </NTabPane>
     </NTabs>
   </div>
 </template>
 
 <style scoped>
-.deployment-status { display: grid; grid-template-columns: minmax(110px, 1fr) minmax(0, 2fr); gap: 12px; padding: 18px; border: 1px solid #313244; }
-.deployment-status dt { color: #a6adc8; }
+.deployment-status { display: grid; grid-template-columns: minmax(110px, 1fr) minmax(0, 2fr); gap: 12px; padding: 18px; border: 1px solid var(--rag-border); }
+.deployment-status dt { color: var(--rag-muted); }
+.deployment-status code { overflow-wrap: anywhere; }
 .deployment-status dd { margin: 0; overflow-wrap: anywhere; }
 .settings-page { max-width: 1280px; margin: 0 auto; padding-bottom: 12px; }
 .page-header { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 22px; }
 .page-header h2 { margin: 0; font-size: 23px; }
-.page-header p, .section-header p { margin: 6px 0 0; color: #9399b2; font-size: 13px; line-height: 1.6; }
-.header-tools { display: flex; align-items: center; gap: 10px; color: #9399b2; font-size: 12px; white-space: nowrap; }
+.page-header p, .section-header p { margin: 6px 0 0; color: var(--rag-muted); font-size: 13px; line-height: 1.6; }
+.header-tools { display: flex; align-items: center; gap: 10px; color: var(--rag-muted); font-size: 12px; white-space: nowrap; }
 .search-bar { display: flex; gap: 12px; margin-bottom: 22px; }
 .search-bar :deep(.n-input) { flex: 1; }
 .settings-layout { display: grid; grid-template-columns: 195px minmax(0, 1fr); gap: 24px; }
 .category-nav { align-self: start; position: sticky; top: 0; display: flex; flex-direction: column; gap: 6px; }
-.category-button { border: 1px solid #313244; border-radius: 0; color: #cdd6f4; background: transparent; text-align: left; padding: 12px; cursor: pointer; }
-.category-button:hover { background: #1e1e2e; }
-.category-button.selected { background: #1e1e2e; border-color: #45475a; border-left: 3px solid #89b4fa; }
+.category-button { border: 1px solid var(--rag-border); border-radius: var(--rag-radius); color: var(--rag-text); background: transparent; text-align: left; padding: 12px; cursor: pointer; }
+.category-button:hover { background: var(--rag-surface); }
+.category-button.selected { background: var(--rag-surface); border-color: var(--rag-border); border-left: 3px solid var(--rag-accent); }
 .category-heading { display: flex; justify-content: space-between; align-items: center; font-size: 14px; font-weight: 600; }
-.category-description { display: block; margin-top: 4px; color: #7f849c; font-size: 11px; line-height: 1.5; }
-.selected .category-heading { color: #89b4fa; }
+.category-description { display: block; margin-top: 4px; color: var(--rag-muted); font-size: 11px; line-height: 1.5; }
+.selected .category-heading { color: var(--rag-accent); }
 .modified-dot { min-width: 17px; text-align: center; font-size: 10px; color: #f9e2af; }
-.nav-note { margin: 18px 12px; color: #6c7086; font-size: 11px; line-height: 1.8; }
-.settings-content { min-width: 0; border: 1px solid #313244; border-radius: 0; background: #1e1e2e; padding: 24px; }
+.nav-note { margin: 18px 12px; color: var(--rag-muted); font-size: 11px; line-height: 1.8; }
+.settings-content { min-width: 0; border: 1px solid var(--rag-border); border-radius: var(--rag-radius); background: var(--rag-surface); padding: 24px; }
 .section-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 18px; }
 .section-header h3 { font-size: 18px; margin: 0; }
 .section-hint { margin-bottom: 6px; font-size: 12px; }
-.advanced { margin-top: 24px; padding-top: 18px; border-top: 1px solid #45475a; }
-.advanced-note { color: #7f849c; font-size: 12px; }
+.advanced { margin-top: 24px; padding-top: 18px; border-top: 1px solid var(--rag-border); }
+.advanced-note { color: var(--rag-muted); font-size: 12px; }
 .empty-state { padding: 48px 0; }
 .notice { margin-bottom: 18px; }
-.save-bar { position: sticky; bottom: 0; z-index: 5; display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-top: 24px; padding: 15px 18px; border: 1px solid #45475a; border-radius: 0; background: #181825; }
+.save-bar { position: sticky; bottom: 0; z-index: 5; display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-top: 24px; padding: 15px 18px; border: 1px solid var(--rag-border); border-radius: var(--rag-radius); background: var(--rag-canvas); }
 /* 本页所有组件（含弹层）统一为直角，不引入另一套卡片与按钮语言。 */
-.settings-page :deep(*) { border-radius: 0 !important; }
-.save-bar strong { font-size: 13px; color: #cdd6f4; }
-.save-hint { display: block; font-size: 11px; color: #7f849c; margin-top: 4px; }
+.save-bar strong { font-size: 13px; color: var(--rag-text); }
+.save-hint { display: block; font-size: 11px; color: var(--rag-muted); margin-top: 4px; }
 .save-actions { display: flex; gap: 10px; align-items: center; }
 @media (max-width: 1050px) {
   .settings-layout { grid-template-columns: 1fr; gap: 14px; }

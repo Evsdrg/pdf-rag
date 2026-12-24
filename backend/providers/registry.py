@@ -10,7 +10,7 @@ from typing import Iterable
 
 from .base import Provider
 from .lcsc import LCSCProvider
-from .settings import lcsc_options
+from .settings import lcsc_options, lcsc_public_budgets
 
 DEFAULT_LCSC_ENABLED = False
 
@@ -69,9 +69,10 @@ class ProviderSpec:
     enabled_setting: str
     factory: Callable[..., Provider]
     options: Callable[[], dict]
+    public_budgets: Callable[[], list[dict]] | None = None
 
 
-BUILTIN_PROVIDERS = (ProviderSpec("lcsc", "LCSC_ENABLED", LCSCProvider, lcsc_options),)
+BUILTIN_PROVIDERS = (ProviderSpec("lcsc", "LCSC_ENABLED", LCSCProvider, lcsc_options, lcsc_public_budgets),)
 
 
 def _enabled(spec: ProviderSpec, config) -> bool:
@@ -100,3 +101,11 @@ def validate_deployment_options(config=None) -> None:
     for spec in BUILTIN_PROVIDERS:
         _enabled(spec, config)
         spec.options()
+
+
+def deployment_budgets(config) -> list[dict]:
+    """Opt-in safe public numeric metadata, not arbitrary constructor options."""
+    return [{"name": spec.name, "enabled": _enabled(spec, config),
+             "enabled_setting": spec.enabled_setting,
+             "budgets": spec.public_budgets() if spec.public_budgets else []}
+            for spec in BUILTIN_PROVIDERS]

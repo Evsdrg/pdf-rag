@@ -294,13 +294,13 @@ const columns = computed<DataTableColumns<Row>>(() => [
   align-items: center;
   gap: 6px;
   font-size: 13px;
-  color: #a6adc8;
+  color: var(--rag-muted);
 }
 .count {
-  color: #6c7086;
+  color: var(--rag-muted);
   font-size: 13px;
 }
-.muted { color: #6c7086; }
+.muted { color: var(--rag-muted); }
 .small { font-size: 12px; }
 .ok { color: #a6e3a1; font-size: 12.5px; }
 .gap { margin: 12px 0; }

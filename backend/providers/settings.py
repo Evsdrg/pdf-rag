@@ -33,3 +33,10 @@ def lcsc_options(environment: Mapping[str, str] | None = None) -> dict:
             raise ValueError(f"{key} must be in [{lo}, {hi}]")
         result[argument] = value
     return result
+
+
+def lcsc_public_budgets() -> list[dict]:
+    """Explicit numeric-only disclosure of safe deployment budgets."""
+    values = lcsc_options()
+    return [{"key": key, "value": values[arg], "default": default, "lo": lo, "hi": hi}
+            for key, arg, _convert, default, lo, hi in LCSC_SETTINGS]

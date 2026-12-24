@@ -348,6 +348,8 @@ export interface ConfigPayload {
     model_queue_timeout: number
     mcp_inproc: boolean
     credentials: { embed: boolean; ocr: boolean; admin: boolean; manual: boolean }
+    providers?: { name: string; enabled: boolean; enabled_setting: string
+      budgets: { key: string; value: number; default: number; lo: number; hi: number }[] }[]
   }
 }
 

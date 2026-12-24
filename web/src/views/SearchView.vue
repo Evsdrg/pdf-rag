@@ -373,14 +373,14 @@ function fileBase(file: string) {
 
 <style scoped>
 .diagnostics { color: #f9e2af; margin: 0; font-size: 13px; }
-.timing-summary { color: #a6adc8; margin: -6px 0 0; font-size: 12px; line-height: 1.5; }
-.timing-note { display: block; color: #7f849c; font-size: 11px; }
+.timing-summary { color: var(--rag-muted); margin: -6px 0 0; font-size: 12px; line-height: 1.5; }
+.timing-note { display: block; color: var(--rag-muted); font-size: 11px; }
 .row {
   max-width: 760px;
 }
 .opt-lbl {
   font-size: 13px;
-  color: #6c7086;
+  color: var(--rag-muted);
 }
 .results {
   margin-top: 16px;
@@ -395,7 +395,7 @@ function fileBase(file: string) {
   transition: border-color 0.2s;
 }
 .hit:hover {
-  border-color: #89b4fa;
+  border-color: var(--rag-accent);
 }
 .hit-head {
   display: flex;
@@ -407,23 +407,23 @@ function fileBase(file: string) {
 }
 .loc {
   font-size: 12px;
-  color: #6c7086;
+  color: var(--rag-muted);
 }
 .fname {
   font-weight: 600;
-  color: #cdd6f4;
+  color: var(--rag-text);
   font-size: 13px;
 }
 .fpath {
   font-family: Consolas, monospace;
   font-size: 11px;
-  color: #6c7086;
+  color: var(--rag-muted);
   margin: 2px 0 8px;
   word-break: break-all;
 }
 .snippet {
   font-size: 13px;
-  color: #a6adc8;
+  color: var(--rag-muted);
   white-space: pre-wrap;
   line-height: 1.6;
   max-height: 160px;

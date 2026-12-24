@@ -386,10 +386,10 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
 <style scoped>
 .page { max-width: 1100px; }
 .card { margin-bottom: 16px; }
-.hint { font-size: 12.5px; color: #a6adc8; line-height: 1.6; }
+.hint { font-size: 12.5px; color: var(--rag-muted); line-height: 1.6; }
 .hint.small { font-size: 12px; color: var(--rag-muted); margin-top: 10px; }
-.hint code { color: #89b4fa; }
-.label { font-size: 13px; color: #cdd6f4; }
+.hint code { color: var(--rag-accent); }
+.label { font-size: 13px; color: var(--rag-text); }
 .muted { color: var(--rag-muted); font-size: 12.5px; }
 .gap { margin: 12px 0; }
 .grid {
@@ -397,7 +397,7 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
   grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
   gap: 6px 20px;
   font-size: 13px;
-  color: #cdd6f4;
+  color: var(--rag-text);
 }
 .k { display: inline-block; width: 76px; color: var(--rag-muted); }
 .provider, .config-preview { margin-top: 14px; }
@@ -405,11 +405,11 @@ const columns = computed<DataTableColumns<BundleEntry>>(() => [
 .config-table { width: 100%; overflow-wrap: anywhere; }
 .config-table td { max-width: 260px; white-space: pre-wrap; }
 .config-table code { color: var(--rag-muted); }
-.ptitle { font-size: 12.5px; color: #a6adc8; margin-bottom: 6px; }
+.ptitle { font-size: 12.5px; color: var(--rag-muted); margin-bottom: 6px; }
 .ptable { border-collapse: collapse; font-size: 12.5px; }
-.ptable th, .ptable td { border: 1px solid #313244; padding: 4px 10px; text-align: left; }
+.ptable th, .ptable td { border: 1px solid var(--rag-border); padding: 4px 10px; text-align: left; }
 .ptable th { color: var(--rag-muted); font-weight: 500; }
-.ptable .bundle { color: #89b4fa; }
+.ptable .bundle { color: var(--rag-accent); }
 .ptable .cur { color: var(--rag-muted); }
 @media(max-width: 760px) { .grid { grid-template-columns: 1fr; } }
 </style>

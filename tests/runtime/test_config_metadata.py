@@ -75,6 +75,9 @@ class ConfigMetadataTest(unittest.TestCase):
         self.assertEqual(status["external_roots"], ["lab"])
         self.assertEqual(status["index_profile"], "fts_only")
         self.assertEqual(status["credentials"], {"embed": True, "ocr": False, "admin": True, "manual": False})
+        lcsc = next(p for p in status["providers"] if p["name"] == "lcsc")
+        self.assertEqual(len(lcsc["budgets"]), 10)
+        self.assertTrue(all(type(item["value"]) in (int, float) for item in lcsc["budgets"]))
         payload = json.dumps(status)
         for secret in ("test-private-embedding-key", "test-private-admin-token", "/private/manuals"):
             self.assertNotIn(secret, payload)

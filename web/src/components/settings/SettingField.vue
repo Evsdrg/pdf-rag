@@ -84,22 +84,22 @@ const resetLabel = computed(() => props.dirty ? '撤销该项' : props.spec.auto
 </template>
 
 <style scoped>
-.setting-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; padding: 20px 0; border-bottom: 1px solid #313244; }
+.setting-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; padding: 20px 0; border-bottom: 1px solid var(--rag-border); }
 .setting-row:last-child { border-bottom: 0; }
 .setting-row.dirty { border-left: 3px solid #f9e2af; padding-left: 14px; }
 .setting-info { min-width: 0; flex: 1; }
-.setting-title { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-weight: 600; color: #cdd6f4; }
-.category-label { color: #9399b2; font-size: 11px; font-weight: 400; }
-.variable { display: block; color: #89b4fa; font-size: 11px; margin-top: 5px; overflow-wrap: anywhere; }
-.description { color: #a6adc8; line-height: 1.65; font-size: 12px; margin-top: 6px; max-width: 680px; }
-.metadata { display: flex; flex-wrap: wrap; gap: 5px 14px; margin-top: 7px; font-size: 11px; color: #7f849c; }
+.setting-title { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-weight: 600; color: var(--rag-text); }
+.category-label { color: var(--rag-muted); font-size: 11px; font-weight: 400; }
+.variable { display: block; color: var(--rag-accent); font-size: 11px; margin-top: 5px; overflow-wrap: anywhere; }
+.description { color: var(--rag-muted); line-height: 1.65; font-size: 12px; margin-top: 6px; max-width: 680px; }
+.metadata { display: flex; flex-wrap: wrap; gap: 5px 14px; margin-top: 7px; font-size: 11px; color: var(--rag-muted); }
 .metadata .risk { color: #f9e2af; }
 .setting-control { width: 160px; flex-shrink: 0; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; padding-top: 2px; }
 .setting-control.wide { width: min(34%, 340px); min-width: 180px; }
 .setting-control :deep(.n-input-number), .setting-control :deep(.n-select), .setting-control :deep(.n-input) { width: 100%; }
 .inactive .description, .inactive .setting-title { opacity: .55; }
-.disabled-reason { color: #9399b2; font-size: 11px; margin-top: 5px; }
-.reset-button { color: #9399b2; }
+.disabled-reason { color: var(--rag-muted); font-size: 11px; margin-top: 5px; }
+.reset-button { color: var(--rag-muted); }
 @media (max-width: 900px) {
   .setting-row { flex-direction: column; gap: 12px; }
   .setting-control, .setting-control.wide { width: 100%; min-width: 0; align-items: flex-start; }

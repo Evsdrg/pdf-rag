@@ -180,7 +180,7 @@ const eta = computed(() => {
   gap: 16px;
 }
 .phase {
-  color: #a6adc8;
+  color: var(--rag-muted);
   font-size: 13px;
 }
 .block {
@@ -189,7 +189,7 @@ const eta = computed(() => {
 .row-label {
   margin-bottom: 6px;
   font-size: 13px;
-  color: #a6adc8;
+  color: var(--rag-muted);
 }
 .stats {
   display: grid;

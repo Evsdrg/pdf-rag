@@ -8,6 +8,7 @@
   --rag-text: #e2e6f1;
   --rag-muted: #acb2c4;
   --rag-gap: 14px;
+  --rag-radius: 4px;
 }
 .rag-page-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
 .rag-page-header h1 { margin: 2px 0 6px; line-height: 1.25; font-size: clamp(24px, 3vw, 32px); font-weight: 650; color: var(--rag-text); }

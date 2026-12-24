@@ -296,6 +296,7 @@ def get_config() -> dict:
         "model_max_concurrency": config.MODEL_MAX_CONCURRENCY,
         "model_queue_timeout": config.MODEL_QUEUE_TIMEOUT,
         "mcp_inproc": config.MCP_INPROC,
+        "providers": provider_service.deployment_summary(),
         "credentials": {
             "embed": bool(config.EMBED_API_KEY), "ocr": bool(config.OCR_API_KEY),
             "admin": bool(config.ADMIN_TOKEN), "manual": bool(config.MANUAL_TOKEN),

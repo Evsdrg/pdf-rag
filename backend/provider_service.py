@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import config, library, provider_bindings
-from .providers.registry import create_configured_registry, validate_deployment_options
+from .providers.registry import create_configured_registry, deployment_budgets, validate_deployment_options
 from .providers import ProviderError, ProviderRateLimited, ProviderRegistry
 
 validate_deployment_options(config)
@@ -121,6 +121,10 @@ def list_providers() -> dict:
         providers.append({"name": name, "enabled": source.enabled,
                           "capabilities": list(source.capabilities)})
     return {"providers": providers}
+
+
+def deployment_summary() -> list[dict]:
+    return deployment_budgets(config)
 
 
 def has_capability(provider: str, capability: str) -> bool:

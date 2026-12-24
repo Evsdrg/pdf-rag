@@ -340,7 +340,7 @@ function searchLocal() {
 <style scoped>
 .notice { margin-bottom: 12px; }
 .parameters { max-height: 360px; overflow: auto; font-size: 12px; white-space: pre-wrap; }
-.archive-bar { padding: 10px; color: #a6adc8; font-size: 13px; background: #181825; }
+.archive-bar { padding: 10px; color: var(--rag-muted); font-size: 13px; background: var(--rag-canvas); }
 .archive-preview { margin-top: 8px; overflow-wrap: anywhere; }
-.access-note, .local-doc { color: #a6adc8; font-size: 12px; }
+.access-note, .local-doc { color: var(--rag-muted); font-size: 12px; }
 </style>

@@ -185,15 +185,15 @@ function addCategory() {
 </template>
 
 <style scoped>
-.archive { padding: 20px; border: 1px solid #313244; background: #1e1e2e; }
+.archive { padding: 20px; border: 1px solid var(--rag-border); background: var(--rag-surface); }
 .access, .save-bar { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
 h3, p { margin: 0; }
-p { font-size: 13px; color: #a6adc8; line-height: 1.7; margin: 6px 0 10px; }
+p { font-size: 13px; color: var(--rag-muted); line-height: 1.7; margin: 6px 0 10px; }
 .options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr)); gap: 12px; margin: 18px 0; }
 .options label { display: grid; align-content: center; gap: 6px; }
 .toggle { grid-template-columns: 1fr auto; align-items: center; padding: 0 12px; }
-.layout { padding: 10px 14px; background: #181825; }
-code { color: #89b4fa; overflow-wrap: anywhere; }
+.layout { padding: 10px 14px; background: var(--rag-canvas); }
+code { color: var(--rag-accent); overflow-wrap: anywhere; }
 .layout code { margin-left: 10px; }
 .sections { margin: 20px 0; }
 .scroll { overflow-x: auto; margin-bottom: 10px; }
@@ -204,6 +204,6 @@ code { color: #89b4fa; overflow-wrap: anywhere; }
 .wide th:nth-child(2) { width: 31%; }
 .paths { max-height: 240px; overflow-y: auto; }
 .paths code { display: block; }
-.status { position: sticky; bottom: 0; z-index: 5; background: #181825; }
-.save-bar { padding: 14px; border: 1px solid #45475a; }
+.status { position: sticky; bottom: 0; z-index: 5; background: var(--rag-canvas); }
+.save-bar { padding: 14px; border: 1px solid var(--rag-border); }
 </style>
