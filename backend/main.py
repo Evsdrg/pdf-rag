@@ -355,15 +355,37 @@ def export_config_file() -> FileResponse:
                         filename=dest.name)
 
 
-@app.post("/api/import/config")
-def import_config_file(payload: dict) -> dict:
-    """导入配置:只应用包内的可调项覆盖值。"""
+def _import_config_values(payload: dict) -> dict:
     tunables = (payload or {}).get("tunables")
     if not isinstance(tunables, dict):
         raise HTTPException(400, "配置内容缺少 tunables 字段")
+    if any(not isinstance(value, dict) or "value" not in value for value in tunables.values()):
+        raise HTTPException(400, "配置项需要 value 字段")
+    return {k: v["value"] for k, v in tunables.items()}
+
+
+@app.post("/api/import/config/inspect")
+def inspect_config_file(payload: dict) -> dict:
+    """只读预检：后端校验、规范化并比较覆盖值，不写盘或连接上游。"""
+    try:
+        return config.preview_overrides(_import_config_values(payload))
+    except (KeyError, ValueError, TypeError) as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/import/config")
+def import_config_file(payload: dict) -> dict:
+    """导入配置:只应用包内的可调项覆盖值。新版 Web 提交预检 revision。"""
+    values = _import_config_values(payload)
+    expected = payload.get("expected_revision")
+    if expected is not None and not isinstance(expected, str):
+        raise HTTPException(400, "expected_revision 需要字符串")
     try:
         with data_guard():
-            config.set_many({k: v["value"] for k, v in tunables.items()})
+            if expected is not None and not hmac.compare_digest(
+                    expected, config.preview_overrides(values)["revision"]):
+                raise HTTPException(409, "配置已变化，请重新预检后确认导入")
+            config.set_many(values)
     except (KeyError, ValueError, TypeError) as e:
         raise HTTPException(400, str(e))
     retrieval.reset_client()

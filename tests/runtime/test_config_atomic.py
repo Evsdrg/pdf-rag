@@ -52,6 +52,38 @@ class AtomicConfigTest(unittest.TestCase):
         self.assertEqual(self.client.post('/api/config/reset', json={}).status_code, 200)
         self.assertEqual(config.current_overrides(), {})
 
+    def test_config_import_preview_does_not_write_and_detects_changed_revision(self):
+        payload = {"tunables": {"rrf_k": {"value": 37},
+                                "embed_base_url": {"value": "https://user:test-credential@example.invalid/private?secret=1"}}}
+        before = config.SETTINGS_FILE.read_bytes()
+        preview = self.client.post("/api/import/config/inspect", json=payload)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertEqual(config.SETTINGS_FILE.read_bytes(), before)
+        plan = preview.json()
+        self.assertEqual({item["name"] for item in plan["changes"]}, {"rrf_k", "embed_base_url"})
+        for sensitive in ("test-credential", "/private", "secret=1"):
+            self.assertNotIn(sensitive, preview.text)
+        # A concurrent configuration change invalidates the reviewed plan.
+        config.set_many({"rrf_k": 48})
+        response = self.client.post("/api/import/config", json={**payload, "expected_revision": plan["revision"]})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(config.get("rrf_k"), 48)
+        self.assertNotIn("embed_base_url", config.current_overrides())
+        revision = self.client.post("/api/import/config/inspect", json=payload).json()["revision"]
+        response = self.client.post("/api/import/config", json={**payload, "expected_revision": revision})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(config.get("rrf_k"), 37)
+
+    def test_invalid_import_preview_is_read_only(self):
+        before = config.SETTINGS_FILE.read_bytes()
+        for data in ({"tunables": {"ocr_backend": {"value": "bogus"}}},
+                     {"tunables": {"chunk_overlap_chars": {"value": 1200}, "chunk_max_chars": {"value": 500}}},
+                     {"tunables": {"rrf_k": "not-an-object"}}):
+            with self.subTest(data=data):
+                response = self.client.post("/api/import/config/inspect", json=data)
+                self.assertEqual(response.status_code, 400, response.text)
+                self.assertEqual(config.SETTINGS_FILE.read_bytes(), before)
+
     def test_io_failure_does_not_publish_new_values(self):
         with patch.object(Path, 'replace', side_effect=OSError('fixture error')):
             with self.assertRaises(OSError):

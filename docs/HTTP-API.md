@@ -96,7 +96,7 @@ GET /api/v2/grep?pattern=AT%2BMODE&match_mode=literal&files=A.md&files=B.pdf
 
 | 方法与路径 | 用途 |
 |---|---|
-| `GET /api/config` | 读取可调参数、默认值、范围和覆盖状态，不含环境密钥 |
+| `GET /api/config` | 读取可调参数、默认值、范围、实际来源、生效时机、风险/停用/依赖元数据，以及不含路径与密钥的只读 `deployment` 概况 |
 | `PUT /api/config` | 整批校验 `{"values":{...}}`，落盘成功再更新内存；失败不保留部分改动 |
 | `POST /api/config/reset` | `{"names":["rrf_k"]}` 清除指定覆盖；无请求体或 `{}` 重置全部。`names` 为空数组、`null`、含非法名称或请求有未知字段均返回 400 |
 
@@ -116,7 +116,8 @@ GET /api/v2/grep?pattern=AT%2BMODE&match_mode=literal&files=A.md&files=B.pdf
 | 方法与路径 | 用途 |
 |---|---|
 | `GET /api/export/config` | 导出可调配置，不含密钥 |
-| `POST /api/import/config` | 导入可调配置 |
+| `POST /api/import/config/inspect` | 同配置导入请求体，只读校验，返回规范化差异 `changes`、警告和 `revision`；不写盘、不调用上游，服务地址仅显示主机 |
+| `POST /api/import/config` | 导入可调配置；新版客户端确认预检后传 `expected_revision`，配置变化时 409 要求重新预检（旧客户端兼容缺省） |
 | `POST /api/export/bundle` | `include_docs=true`、`include_external=false` 分别选择普通、外部手册原件；`level` 为 1–19（默认 6） |
 | `GET /api/export/bundles` | 列出数据包及清单摘要 |
 | `GET /api/export/download` | 用 `name` 下载数据包 |

@@ -11,11 +11,13 @@
 索引子进程与并发池在任务启动时读取快照,修改后由下一轮索引使用。
 """
 import json
+import hashlib
 import math
 import os
 import threading
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -454,6 +456,57 @@ def _validate_combination(values: dict, changed) -> None:
         overlap = _effective(SPECS["chunk_overlap_chars"], values)
         if overlap >= maximum:
             raise ValueError("分块重叠字数必须小于分块最大字数")
+
+
+def _preview_value(name: str, value):
+    # Model/remote URLs may contain a credential or private path. A preview
+    # needs only the destination host, never raw userinfo/query/path.
+    if name not in _EXTERNAL_ADDRESS or not value:
+        return value
+    try:
+        parsed = urlsplit(value)
+        if parsed.hostname:
+            host = parsed.hostname
+            if ":" in host:
+                host = f"[{host}]"
+            port = f":{parsed.port}" if parsed.port is not None else ""
+            return f"{parsed.scheme}://{host}{port}/…"
+    except (ValueError, TypeError):
+        pass
+    return "（地址已隐藏）"
+
+
+def preview_overrides(values: dict) -> dict:
+    """Read-only import plan for exactly the same validation as set_many."""
+    previous = current_overrides()
+    normalized = validate_overrides(values)
+    merged = {**previous, **normalized}
+    _validate_combination(merged, normalized)
+    metadata = snapshot()
+    current = {name: _effective(SPECS[name], previous) for name in normalized}
+    revision = hashlib.sha256(json.dumps(
+        [previous, current, normalized], sort_keys=True, ensure_ascii=False,
+        separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+    changes = []
+    for name, value in normalized.items():
+        if name in previous and previous[name] == value:
+            continue
+        spec = metadata[name]
+        changes.append({
+            "name": name, "label": spec["label"], "current": _preview_value(name, current[name]),
+            "value": _preview_value(name, value), "risk": spec["risk"], "effect": spec["effect"],
+            # Applying a previously env/default-backed value creates an override
+            # even if the effective numeric value happens to be identical.
+            "creates_override": name not in previous,
+        })
+    warnings = []
+    if any(item["risk"] == "external_address" for item in changes):
+        warnings.append("服务地址预览仅显示目标主机，路径及凭据已隐藏；确认服务可信后再应用。")
+    if any(item["creates_override"] for item in changes):
+        warnings.append("导入会创建运行时覆盖值，即使当前有效值相同，也可能改变之后的环境默认行为。")
+    if any(item["risk"] in ("model_contract", "index_contract") for item in changes):
+        warnings.append("模型/索引契约可能改变；不会自动重建索引。")
+    return {"ok": True, "changes": changes, "revision": revision, "warnings": warnings}
 
 
 def _commit(values: dict) -> None:
