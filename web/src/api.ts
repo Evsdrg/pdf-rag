@@ -311,6 +311,15 @@ export interface ConfigSpec {
 export interface ConfigPayload {
   specs: Record<string, ConfigSpec>
   groups: string[]
+  deployment?: {
+    index_profile: IndexProfile
+    external_roots: string[] | null
+    external_max_bytes: number
+    model_max_concurrency: number
+    model_queue_timeout: number
+    mcp_inproc: boolean
+    credentials: { embed: boolean; ocr: boolean; admin: boolean; manual: boolean }
+  }
 }
 
 /** OCR 状态:配置 + 最近一次真实调用的结果(后端不做任何主动探测) */

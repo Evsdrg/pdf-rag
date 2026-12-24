@@ -161,11 +161,29 @@ onBeforeRouteLeave(() => !hasDraft.value || window.confirm('有未保存的配�
     <NTabPane name="archive" :tab="archiveDirty ? '手册归档（未保存）' : '手册归档'" display-directive="show:lazy">
       <ArchiveSettings @dirty="archiveDirty = $event" />
     </NTabPane>
+    <NTabPane name="deployment" tab="部署状态（只读）">
+      <NAlert type="info">这些设置由部署环境决定，Web 不提供写入入口。只展示逻辑根名和凭据是否已配置，不显示物理路径、密钥或令牌。</NAlert>
+      <dl v-if="payload?.deployment" class="deployment-status">
+        <dt>索引模式</dt><dd>{{ payload.deployment.index_profile }}</dd>
+        <dt>外部存储根</dt><dd>{{ payload.deployment.external_roots?.join('、') || '未知（请检查部署配置）' }}</dd>
+        <dt>单份下载上限</dt><dd>{{ (payload.deployment.external_max_bytes / 1048576).toFixed(1) }} MiB</dd>
+        <dt>跨进程模型预算</dt><dd>{{ payload.deployment.model_max_concurrency || '不启用全局限额' }}{{ payload.deployment.model_max_concurrency ? ' 路' : '' }}；排队超时 {{ payload.deployment.model_queue_timeout }} 秒</dd>
+        <dt>MCP 进程</dt><dd>{{ payload.deployment.mcp_inproc ? '内嵌' : '独立部署' }}</dd>
+        <dt>嵌入／重排凭据</dt><dd>{{ payload.deployment.credentials.embed ? '已配置' : '未配置' }}</dd>
+        <dt>OCR 凭据</dt><dd>{{ payload.deployment.credentials.ocr ? '已配置' : '未配置' }}</dd>
+        <dt>管理员令牌</dt><dd>{{ payload.deployment.credentials.admin ? '已配置' : '未配置' }}</dd>
+        <dt>独立手册令牌</dt><dd>{{ payload.deployment.credentials.manual ? '已配置' : '未配置' }}</dd>
+      </dl>
+      <NEmpty v-else description="当前后端未提供部署状态" />
+    </NTabPane>
     </NTabs>
   </div>
 </template>
 
 <style scoped>
+.deployment-status { display: grid; grid-template-columns: minmax(110px, 1fr) minmax(0, 2fr); gap: 12px; padding: 18px; border: 1px solid #313244; }
+.deployment-status dt { color: #a6adc8; }
+.deployment-status dd { margin: 0; overflow-wrap: anywhere; }
 .settings-page { max-width: 1280px; margin: 0 auto; padding-bottom: 12px; }
 .page-header { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 22px; }
 .page-header h2 { margin: 0; font-size: 23px; }

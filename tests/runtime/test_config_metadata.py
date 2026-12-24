@@ -64,3 +64,17 @@ class ConfigMetadataTest(unittest.TestCase):
             self.assertEqual(self.path.read_bytes(), before)
         config.set_many({"chunk_max_chars": 200, "chunk_overlap_chars": 40})
         self.assertEqual(config.get("chunk_overlap_chars"), 40)
+
+    def test_deployment_summary_never_returns_secret_or_native_paths(self):
+        from backend import main
+        with patch.object(main.doc_utils, "external_roots", return_value={"lab": "/private/manuals"}), \
+             patch.object(main.index_profile, "profile", return_value="fts_only"), \
+             patch.multiple(config, EMBED_API_KEY="test-private-embedding-key",
+                            OCR_API_KEY="", ADMIN_TOKEN="test-private-admin-token", MANUAL_TOKEN=""):
+            status = main.get_config()["deployment"]
+        self.assertEqual(status["external_roots"], ["lab"])
+        self.assertEqual(status["index_profile"], "fts_only")
+        self.assertEqual(status["credentials"], {"embed": True, "ocr": False, "admin": True, "manual": False})
+        payload = json.dumps(status)
+        for secret in ("test-private-embedding-key", "test-private-admin-token", "/private/manuals"):
+            self.assertNotIn(secret, payload)

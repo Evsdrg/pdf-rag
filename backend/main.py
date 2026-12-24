@@ -275,7 +275,25 @@ def extract_report(limit: Annotated[int, Query(ge=1, le=500)] = 60) -> list[dict
 
 @app.get("/api/config")
 def get_config() -> dict:
-    return {"specs": config.snapshot(), "groups": config.GROUPS}
+    # Deploy-time settings are read-only here. Never return native paths or
+    # credential values; root labels match the archive/overview contracts.
+    try:
+        roots = list(doc_utils.external_roots().keys())
+    except (OSError, ValueError):
+        roots = None
+    deployment = {
+        "index_profile": index_profile.profile(),
+        "external_roots": roots,
+        "external_max_bytes": config.EXTERNAL_MAX_BYTES,
+        "model_max_concurrency": config.MODEL_MAX_CONCURRENCY,
+        "model_queue_timeout": config.MODEL_QUEUE_TIMEOUT,
+        "mcp_inproc": config.MCP_INPROC,
+        "credentials": {
+            "embed": bool(config.EMBED_API_KEY), "ocr": bool(config.OCR_API_KEY),
+            "admin": bool(config.ADMIN_TOKEN), "manual": bool(config.MANUAL_TOKEN),
+        },
+    }
+    return {"specs": config.snapshot(), "groups": config.GROUPS, "deployment": deployment}
 
 
 @app.put("/api/config")
