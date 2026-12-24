@@ -118,6 +118,7 @@ function setup(t: TestContext) {
   const state = scope.run(() => useProviderSearch({
     success: notify('success'), warning: notify('warning'), info: notify('info'), error: notify('error'),
   }, ({ filename }) => saved.push(filename)))!
+  state.provider.value = 'lcsc'
   async function find() {
     replies.push(matches)
     await state.search(matches.query)

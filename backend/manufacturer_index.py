@@ -62,7 +62,7 @@ def enrich(table, rows: list[dict]) -> list[dict]:
         path = row['file']
         items = _verified(path, grouped[path]) if path in grouped else []
         # 一份共享手册可以属于多个商品。不要根据单值型号列推断哪条关联更可信。
-        brands = [book.resolve(file=path, product_id=item.get('external_id') if item.get('provider') == 'lcsc' else '',
+        brands = [book.resolve(file=path, product_id=item.get('external_id') or '', provider=item.get('provider') or '',
                                model_no=item.get('model_no') or '',
                                manufacturer=item.get('original_manufacturer') or item.get('manufacturer') or '',
                                release_date=item.get('release_date') or '') for item in items]

@@ -50,6 +50,7 @@ test('filtered pages keep the submitted conditions and stop at has_more=false', 
   t.after(() => scope.stop())
   const noop = () => {}
   const app = scope.run(() => useProviderSearch({ info: noop, success: noop, warning: noop, error: assert.fail }))!
+  app.provider.value = 'lcsc'
   const pages: string[] = []
   t.mock.method(globalThis, 'fetch', async (input: string) => {
     const params = new URL(input, 'https://example.invalid').searchParams
@@ -67,6 +68,7 @@ test('keyword pages respect explicit has_more for both short and full pages', as
   t.after(() => scope.stop())
   const noop = () => {}
   const app = scope.run(() => useProviderSearch({ info: noop, success: noop, warning: noop, error: assert.fail }))!
+  app.provider.value = 'lcsc'
   const pages: string[] = []
   t.mock.method(globalThis, 'fetch', async (input: string) => {
     const params = new URL(input, 'https://example.invalid').searchParams

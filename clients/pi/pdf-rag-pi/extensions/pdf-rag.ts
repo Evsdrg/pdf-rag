@@ -150,7 +150,7 @@ const manualFields: Record<ManualTool, readonly string[]> = {
 	archive_options: ["schema_version", "default_location", "locations", "categories", "id", "primary", "secondary",
 		"count", "total", "truncated", "next_cursor", "continuation", "type"],
 	provider_preview: ["schema_version", "file", "warnings", "reused"],
-	provider_import: ["schema_version", "ok", "provider", "product_id", "document_id", "file", "stored", "indexed",
+	provider_import: ["schema_version", "ok", "provider", "product_id", "requested_product_id", "document_id", "file", "stored", "indexed",
 		"ingest_started", "sha256", "bytes", "pages", "warnings", "pending_indexing"],
 };
 
@@ -188,7 +188,8 @@ function validManualResponse(name: ManualTool, body: unknown, params: Record<str
 	if (name === "provider_preview") return isBoolean(body.reused) && isTexts(body.warnings);
 	// 导入结果必须对应本次请求；立创商品号按服务端约定大写规范化。
 	const product = (value: unknown) => typeof value === "string" && typeof params.product_id === "string" &&
-		(params.provider === "lcsc" ? value.toUpperCase() === params.product_id.toUpperCase() : value === params.product_id);
+		(body.requested_product_id !== undefined ? body.requested_product_id === params.product_id && !!value.trim()
+            : params.provider === "lcsc" ? value.toUpperCase() === params.product_id.toUpperCase() : value === params.product_id);
 	return body.ok === true && body.provider === params.provider && product(body.product_id) &&
 		body.document_id === params.document_id && isBoolean(body.stored) && isBoolean(body.indexed) &&
 		isBoolean(body.ingest_started) && isSha256(body.sha256) && isInteger(body.bytes) && body.bytes > 0 &&

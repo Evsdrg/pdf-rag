@@ -22,6 +22,7 @@ from . import (agent_api, agent_routes, api_models, archive_layout, archive_rule
                provider_service, retrieval, vecstore)
 from .file_guard import data_guard
 from .overview import active_ingest, router as overview_router
+from .providers.legacy import LEGACY_C_ID_PROVIDER
 
 ROOT = Path(__file__).resolve().parent
 
@@ -633,6 +634,7 @@ class ArchiveDirectories(BaseModel):
     category_ids: list[archive_rules.Identifier] = Field(default_factory=list, max_length=2000)
     catalog_ids: list[Annotated[int, Field(gt=0, lt=2**31)]] = Field(default_factory=list, max_length=2000)
     preview: bool = True
+    provider: archive_rules.Identifier = LEGACY_C_ID_PROVIDER
 
 
 @app.post('/api/admin/archive/directories')
@@ -640,12 +642,12 @@ def archive_directories(payload: ArchiveDirectories, x_admin_token: Annotated[st
     """预建选定分类，仅显式传 catalog_ids 时读取商城分类，不创建厂家目录。"""
     _require_admin(x_admin_token)
     if not 1 <= len(payload.category_ids) + len(payload.catalog_ids) <= 2000:
-        raise HTTPException(422, '请选择 1–2000 个预设或立创分类')
+        raise HTTPException(422, '请选择 1–2000 个预设或来源分类')
     try:
         return archive_layout.directories(payload.location, payload.category_ids, payload.preview,
-                                          catalog_ids=payload.catalog_ids)
+                                          catalog_ids=payload.catalog_ids, provider=payload.provider)
     except library.LibraryError as exc:
-        raise HTTPException(503, '立创分类不可用，请检查来源开关或稍后重试') from exc
+        raise HTTPException(503, '来源分类不可用，请检查来源开关或稍后重试') from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     except OSError:

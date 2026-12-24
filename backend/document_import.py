@@ -14,8 +14,8 @@ import pymupdf
 
 from . import archive_layout, archive_rules, config, doc_utils, ingest_lock, library, provider_bindings, provider_service
 from .file_guard import data_guard
-from .providers.base import ProviderRequestError, safe_external_name
-from .providers.lcsc_client import LCSCClient
+from .providers.base import safe_external_name
+from .providers.legacy import LEGACY_C_ID_PROVIDER
 
 # 下载必须先在内存中完整核验。限制并发大响应，不占用入库锁或在工作线程排队。
 _DOWNLOAD_SLOTS = threading.BoundedSemaphore(2)
@@ -43,7 +43,13 @@ def require_capability(provider: str, capability: str, *, require_enabled: bool 
 
 
 def _validate_request(provider: str, product_id: str, document_id: str) -> str:
+    if (not isinstance(product_id, str) or not product_id.strip() or len(product_id) > 256
+            or any(ord(c) < 32 or ord(c) == 127 for c in product_id)):
+        raise ImportFailure(400, "商品编号无效")
     product_id = provider_service.validate_product_id(provider, product_id)
+    if (not isinstance(product_id, str) or not product_id.strip() or len(product_id) > 256
+            or any(ord(c) < 32 or ord(c) == 127 for c in product_id)):
+        raise ImportFailure(422, "数据源返回的商品编号无效")
     if not isinstance(document_id, str) or not re.fullmatch(r"[0-9a-f]{64}", document_id):
         raise ImportFailure(400, "附件标识无效")
     return product_id
@@ -56,32 +62,18 @@ def _target(rel: str) -> Path:
         raise ImportFailure(422, '外部手册路径无效或存储位置不可用，请检查目录和挂载') from None
 
 
-def _legacy_paths(product_id: str, model: str, sha256: str, catalog_name: str, kind: str):
-    # 兼容两代旧布局。只按内容复用，不向任何旧目录写入。
-    names = provider_service.import_paths('lcsc', product_id, model, sha256)
-    category = archive_layout.component(catalog_name)
-    for rel in names:
-        for directory in dict.fromkeys(('', category)):
-            candidate = rel.replace('external/', f'external/{directory}/', 1) if directory else rel
-            yield candidate
-            if kind != 'spec':
-                suffix = '_证书.pdf' if kind == 'cert' else '_附件.pdf'
-                parent, _, name = candidate.rpartition('/')
-                stem = name[:-4].removesuffix('_规格书').encode()[:180 - len(suffix.encode())]
-                yield parent + '/' + stem.decode(errors='ignore').rstrip(' ._') + suffix
-
-
 def store_pdf(provider: str, product_id: str, model: str, data: bytes, sha256: str, *,
               catalog_name: str = "", kind: str = "spec", name: str = "",
               layout: archive_layout.Layout | None = None) -> tuple[str, bool]:
     """调用方持有数据锁。先复用相同内容，否则以不覆盖方式发布文件。"""
     legacy = ()
-    if provider == "lcsc":
+    if provider_service.has_capability(provider, "archive"):
         product_id = provider_service.validate_product_id(provider, product_id)
-        layout = layout or archive_layout.layout(product_id, model, catalog_name=catalog_name, kind=kind, name=name)
-        collision = archive_layout.pdf_name(product_id, model, name, kind, sha256)
+        layout = layout or archive_layout.layout(product_id, model, catalog_name=catalog_name, kind=kind, name=name, provider=provider)
+        collision = archive_layout.pdf_name(product_id, model, name, kind, sha256,
+                                            casefold_code=(provider == LEGACY_C_ID_PROVIDER))
         paths = (layout.file, f'{layout.directory}/{collision}')
-        legacy = _legacy_paths(product_id, model, sha256, catalog_name, kind)
+        legacy = provider_service.legacy_archive_paths(provider, product_id, model, sha256, catalog_name, kind)
     else:
         paths = provider_service.import_paths(provider, product_id, model, sha256)
 
@@ -143,11 +135,11 @@ class _Attachment:
     catalog_id: int
     manufacturer: str
 
-    def layout(self, code, rules, location, category):
+    def layout(self, provider, code, rules, location, category):
         return archive_layout.layout(code, self.model, name=self.name, kind=self.kind,
                                      catalog_name=self.catalog_name, catalog_id=self.catalog_id,
                                      manufacturer=self.manufacturer, location=location, category=category,
-                                     rules=rules)
+                                     rules=rules, provider=provider)
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,19 +159,19 @@ def _describe(provider: str, product_id: str, document_id: str) -> _Attachment:
     size = attachment.get("size_bytes")
     if isinstance(size, int) and size > config.EXTERNAL_MAX_BYTES:
         raise ImportFailure(413, "手册超过允许的大小上限")
-    if provider == "lcsc" and not external:
-        try:
-            LCSCClient.validate_url(url, expected_host="atta.szlcsc.com")
-        except ProviderRequestError:
+    try:
+        provider_service.validate_attachment_url(provider, url, external=external)
+    except library.LibraryError as exc:
+        if exc.code in ("PROVIDER_REQUEST_INVALID", "PROVIDER_RESPONSE_INVALID"):
             raise ImportFailure(422, "不允许的附件地址") from None
+        raise
     detail = provider_service.product(provider, product_id, include_price=False)["detail"]
     if detail.get("provider_product_id") != product_id:
         raise ImportFailure(400, "商品编号与详情不一致")
-    attributes = detail.get('attributes') or {}
-    return _Attachment(url, external, attachment.get('name') or '', attachment.get('kind') or 'spec',
-                       str(detail.get('manufacturer_part_number') or ''),
-                       str(attributes.get('catalog_name') or '').strip(), attributes.get('catalog_id') or 0,
-                       str(detail.get('manufacturer') or '').strip())
+    metadata = provider_service.archive_metadata(provider, detail)
+    return _Attachment(url, external, attachment.get("name") or "", attachment.get("kind") or "spec",
+                       metadata["model"], metadata["catalog_name"], metadata["catalog_id"],
+                       metadata["manufacturer"])
 
 
 def _fetch_pdf(provider: str, product_id: str, document_id: str) -> _VerifiedPDF:
@@ -246,8 +238,9 @@ def download_document(provider: str, product_id: str, document_id: str) -> tuple
     product_id = _validate_request(provider, product_id, document_id)
     pdf = _verified_pdf(provider, product_id, document_id)
     source = pdf.source
-    if provider == 'lcsc' and source.external:
-        return pdf.data, archive_layout.pdf_name(product_id, source.model, source.name, source.kind)
+    if provider_service.has_capability(provider, 'archive') and source.external:
+        return pdf.data, archive_layout.pdf_name(product_id, source.model, source.name, source.kind,
+                                                  casefold_code=(provider == LEGACY_C_ID_PROVIDER))
     name = _UNSAFE.sub("_", source.name.replace("\\", "/").rsplit("/", 1)[-1])
     if source.kind != "spec":
         name = name.replace("规格书", "证书" if source.kind == "cert" else "附件")
@@ -284,7 +277,7 @@ def load_archive_rules() -> archive_rules.Rules:
 
 
 def _options(provider, location, category):
-    if provider != 'lcsc':
+    if not provider_service.has_capability(provider, 'archive'):
         if location or category:
             raise ImportFailure(400, '该数据源未提供归档选项')
         return None
@@ -303,7 +296,7 @@ def _options(provider, location, category):
 def preview_document(provider, product_id, document_id, *, location='', category=''):
     require_capability(provider, 'import', require_enabled=False)
     product_id = _validate_request(provider, product_id, document_id)
-    if provider != 'lcsc':
+    if not provider_service.has_capability(provider, 'archive'):
         raise ImportFailure(501, '该数据源未提供归档预览')
     previous = _previous(provider, product_id, document_id, preview=True)
     if previous:
@@ -311,7 +304,7 @@ def preview_document(provider, product_id, document_id, *, location='', category
     rules = _options(provider, location, category)
     with _attachment_errors():
         source = _describe(provider, product_id, document_id)
-    layout = source.layout(product_id, rules, location, category)
+    layout = source.layout(provider, product_id, rules, location, category)
     warnings = list(layout.warnings)
     if _target(layout.file).exists():
         warnings.append('已有同名文件，下载后按内容复用或追加摘要')
@@ -324,7 +317,7 @@ def _download(provider, product_id, document_id, location, category):
     md5 = hashlib.md5(pdf.data).hexdigest()
     sha256 = hashlib.sha256(pdf.data).hexdigest()
     source = pdf.source
-    layout = source.layout(product_id, rules, location, category) if rules else None
+    layout = source.layout(provider, product_id, rules, location, category) if rules else None
 
     # 下载和解析不占锁。落盘前重新查重，避免并行请求保存两份相同内容。
     with data_guard():
@@ -353,6 +346,7 @@ def import_document(provider: str, product_id: str, document_id: str, *,
                     spawn: Callable[[list[str]], None], location='', category='') -> dict:
     # 来源停用后仍能为已验证的本地附件重试索引。在线调用另由注册表检查启用状态。
     require_capability(provider, "import", require_enabled=False)
+    requested_product_id = product_id
     product_id = _validate_request(provider, product_id, document_id)
     try:
         doc_utils.source_roots()
@@ -371,6 +365,8 @@ def import_document(provider: str, product_id: str, document_id: str, *,
 
     result = {"ok": True, "provider": provider, "product_id": product_id,
               "document_id": document_id, "ingest_started": False, **info}
+    if requested_product_id != product_id:
+        result["requested_product_id"] = requested_product_id
     if needs_index:
         try:
             spawn(["--only", info["file"]])

@@ -102,7 +102,7 @@ class ProviderAPITest(unittest.TestCase):
         sources = {item["name"]: item for item in self.client.get("/api/providers").json()["providers"]}
         self.assertFalse(sources["lcsc"]["enabled"])
         self.assertEqual(sources["lcsc"]["capabilities"], ["search", "product", "price_stock", "attachments",
-                                                          "download", "import", "sync", "catalogs", "filter"])
+                                                          "download", "import", "sync", "catalogs", "filter", "archive"])
         self.assertEqual(sources["fixture"]["capabilities"], ["search", "product", "price_stock", "attachments"])
         with patch.object(source, "list_attachments", side_effect=AssertionError("online method forbidden")):
             result = provider_service.documents("lcsc", " c123 ", local_only=True)

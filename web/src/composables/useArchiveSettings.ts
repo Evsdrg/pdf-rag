@@ -15,13 +15,15 @@ export function useArchiveSettings() {
   const location = ref<string | null>(null)
   const categoryIds = ref<string[]>([])
   const catalogIds = ref<string[]>([])
+  const catalogProvider = ref('')
+  watch(catalogProvider, () => { catalogIds.value = [] }, { flush: 'sync' })
   const directories = shallowRef<ArchiveDirectories>()
   const selection = computed(() => {
     const rules = config.value?.rules
     if (dirty.value || !rules || !location.value || !(categoryIds.value.length || catalogIds.value.length)) return
     if (!rules.locations.some(row => row.id === location.value)
         || !categoryIds.value.every(id => rules.categories.some(row => row.id === id))) return
-    return { location: location.value, ids: [...categoryIds.value], catalogs: catalogIds.value.map(Number) }
+    return { location: location.value, ids: [...categoryIds.value], catalogs: catalogIds.value.map(Number), provider: catalogProvider.value || undefined }
   })
   watch(selection, () => { directories.value = undefined }, { flush: 'sync' })
 
@@ -66,7 +68,7 @@ export function useArchiveSettings() {
     error.value = notice.value = ''
     directories.value = undefined
     try {
-      const result = await archiveDirectories(token.value, target.location, target.ids, preview, target.catalogs)
+      const result = await archiveDirectories(token.value, target.location, target.ids, preview, target.catalogs, target.provider)
       if (selection.value !== target) return
       if (result.directories.some(path => !relativePath(path))) throw new Error('未收到有效的相对目录，请检查服务端配置')
       if (preview) directories.value = result
@@ -79,5 +81,5 @@ export function useArchiveSettings() {
   }
 
   return { token, config, draft, busy, dirty, error, notice, apply, revert, close,
-    location, categoryIds, catalogIds, selection, directories, prepare }
+    location, categoryIds, catalogIds, catalogProvider, selection, directories, prepare }
 }

@@ -27,7 +27,7 @@
 | `EXTERNAL_ROOT` | 默认外部根 `default`，留空使用 `<项目>/data/external`；逻辑路径 `external/<相对路径>` |
 | `EXTERNAL_ROOTS_JSON` | 服务端登记额外根名到绝对路径的 JSON 对象，默认 `{}`（不要填空字符串）；逻辑路径 `external/@roots/<根名>/<相对路径>`。见[部署示例](../DEPLOY.md#21-准备配置) |
 | `EXTERNAL_MAX_BYTES` | 单份外部下载的最大字节数；默认 67108864（64 MiB） |
-| `LCSC_ENABLED` | 默认 `0`；设为 `1` 后启用按需立创查询，不在启动时探测商城 |
+| `LCSC_ENABLED` | 默认 `0`；设为 `1` 后启用按需立创查询，不在启动时探测商城；可选运行预算见[数据源插件配置](PROVIDER-CONFIGURATION.md) |
 | `DB_PATH` | LanceDB 专用目录；留空使用 `<项目>/index.lance`。不要把配置或手册放在其下；挂载点内要为切换与备份留空间 |
 | `INDEX_PROFILE` | 留空或 `full` 为完整向量模式；`fts_only` 只用独立空库或已标记的纯全文库并禁止模型请求。见 [FTS-only](FTS-ONLY.md) |
 | `EMBED_BASE_URL` | 嵌入与重排共用的兼容接口根地址（含 `/v1` 或 `/v2`，不含 `/embeddings`、`/rerank`） |

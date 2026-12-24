@@ -8,6 +8,7 @@ import threading
 from pathlib import Path
 
 from . import fs_compat, config, doc_utils, library
+from .providers.legacy import legacy_c_id
 from .file_guard import file_guard
 
 _FORMAT_VERSION = 1
@@ -196,7 +197,7 @@ def external_identity(file: str, rows: list[dict], md5: str, sha256: str) -> dic
     products = {(row["provider"], row["external_id"]) for row in valid}
     model = models.pop() if len(models) == 1 else ""
     provider, product = products.pop() if len(products) == 1 else ("", "")
-    code = product if provider == "lcsc" and re.fullmatch(r"C[0-9]{1,31}", product) else ""
+    code = legacy_c_id(provider, product)
     identity = {"model_no": model, "c_id": code}
     # 只有实际归档的文件才有独立于存储前缀的一级分类。复用的普通手册不改变原分类。
     categories = {row['archive_category'] for row in valid if row.get('archive_category')}

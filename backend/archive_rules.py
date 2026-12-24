@@ -1,4 +1,5 @@
 """手册归档规则。只记录逻辑位置和品牌关系，不把部署机的绝对路径写入配置。"""
+import json
 import ntpath
 import os
 import re
@@ -12,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 
 from . import fs_compat, config, doc_utils
 from .file_guard import data_guard
+from .providers.legacy import LEGACY_C_ID_PROVIDER
 
 Identifier = Annotated[str, StringConstraints(pattern=r'^[A-Za-z0-9_-]{1,48}$')]
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
@@ -55,6 +57,7 @@ class Category(_Rule):
     id: Identifier
     primary: Label
     secondary: OptionalLabel = ''
+    catalog_provider: Identifier = LEGACY_C_ID_PROVIDER
     catalog_ids: list[Annotated[int, Field(gt=0, lt=2**31)]] = Field(default_factory=list, max_length=500)
 
 
@@ -77,7 +80,8 @@ class Manufacturer(_Rule):
 
 
 class Override(_Rule):
-    product_id: str = Field(default='', pattern=r'^(?:[cC][0-9]{1,31})?$')
+    provider: Identifier = LEGACY_C_ID_PROVIDER
+    product_id: str = Field(default='', max_length=256)
     model_no: str = Field(default='', max_length=512)
     file: str = Field(default='', max_length=1024)
     manufacturer: OptionalLabel = ''
@@ -87,6 +91,11 @@ class Override(_Rule):
     def check_identity(self):
         if sum(bool(s.strip()) for s in (self.product_id, self.model_no, self.file)) != 1:
             raise ValueError('每条补录应选择一个商品编号、型号或逻辑文件路径')
+        if self.product_id and (self.product_id.strip() != self.product_id
+                                or any(ord(c) < 32 or ord(c) == 127 for c in self.product_id)
+                                or (self.provider == LEGACY_C_ID_PROVIDER
+                                    and not re.fullmatch(r'[cC][0-9]{1,31}', self.product_id))):
+            raise ValueError('商品编号不是有效的来源专属编号')
         if self.file and ('\\' in self.file or ':' in self.file or '\x00' in self.file
                           or any(p in ('', '.', '..') for p in self.file.split('/'))):
             raise ValueError('请填写文件库中的完整逻辑路径')
@@ -99,7 +108,7 @@ class Override(_Rule):
         if self.file:
             return 'file', self.file
         if self.product_id:
-            return 'product_id', self.product_id.upper()
+            return product_selector(self.provider, self.product_id)
         return 'model_no', self.model_no.strip().casefold()
 
 
@@ -117,7 +126,7 @@ def _brands():
 
 
 class Rules(_Rule):
-    classification: Literal['lcsc', 'preset'] = 'lcsc'
+    classification: Literal['lcsc', 'provider', 'preset'] = 'lcsc'
     second_level: bool = True
     by_manufacturer: bool = True
     ownership: Literal['original', 'historical', 'current'] = 'original'
@@ -136,9 +145,9 @@ class Rules(_Rule):
             raise ValueError('默认存储位置不存在')
         if Location(id='default') not in self.locations:
             raise ValueError('必须保留默认存储位置 default')
-        ids = [i for row in self.categories for i in row.catalog_ids]
+        ids = [(row.catalog_provider, i) for row in self.categories for i in row.catalog_ids]
         if len(ids) != len(set(ids)):
-            raise ValueError('一个立创分类编号只能归入一个预设分类')
+            raise ValueError('同一来源分类编号只能归入一个预设分类')
         if len({r.selector() for r in self.overrides}) != len(self.overrides):
             raise ValueError('不可重复设置同一补录条件')
         BrandBook(self)
@@ -156,6 +165,11 @@ class Rules(_Rule):
             if item.id == ident:
                 return item
         raise ValueError('分类不存在，请重新选择')
+
+
+def product_selector(provider: str, product_id: str) -> tuple[str, str, str]:
+    # Legacy LCSC accepted lower-case C; other adapters' opaque IDs are exact.
+    return ("product_id", provider, product_id.upper() if provider == LEGACY_C_ID_PROVIDER else product_id)
 
 
 class BrandBook:
@@ -194,9 +208,9 @@ class BrandBook:
                 self._chains[key(alias)] = chain
         return chain
 
-    def resolve(self, *, manufacturer='', product_id='', model_no='', file='', release_date=''):
+    def resolve(self, *, manufacturer='', product_id='', provider=LEGACY_C_ID_PROVIDER, model_no='', file='', release_date=''):
         # 单商品比整型号更具体。文件级补录适用于旧资料，优先于型号兜底。
-        specs = [self.overrides.get(k) for k in (('product_id', product_id.upper()), ('file', file),
+        specs = [self.overrides.get(k) for k in (product_selector(provider, product_id), ('file', file),
                                                  ('model_no', model_no.strip().casefold()))]
         specified = next((s.manufacturer for s in specs if s and s.manufacturer), '')
         released = next((s.release_date for s in specs if s and s.release_date), release_date)
@@ -249,7 +263,14 @@ def save(rules: Rules) -> None:
     roots = doc_utils.external_roots()
     if any(location.root not in roots for location in rules.locations):
         raise ValueError('存储根尚未在服务端登记')
-    data = rules.model_dump_json(indent=2).encode()
+    payload = rules.model_dump()
+    for row in payload["categories"]:
+        if row["catalog_provider"] == LEGACY_C_ID_PROVIDER:
+            row.pop("catalog_provider")
+    for row in payload["overrides"]:
+        if row["provider"] == LEGACY_C_ID_PROVIDER:
+            row.pop("provider")
+    data = json.dumps(payload, indent=2, ensure_ascii=False).encode()
     if len(data) > _LIMIT:
         raise ValueError('归档规则超过大小上限')
     with data_guard():

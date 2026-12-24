@@ -95,6 +95,7 @@ class Provider:
         return self._enabled
 
     supports_sync = False
+    supports_archive = False
 
     @property
     def capabilities(self) -> tuple[str, ...]:
@@ -110,7 +111,27 @@ class Provider:
         for name, method in (("catalogs", "catalogs"), ("filter", "filter_products")):
             if callable(getattr(self, method, None)):
                 names.append(name)
+        if self.supports_archive:
+            names.append("archive")
         return tuple(names)
+
+    def validate_attachment_url(self, url: str, *, external: bool = False) -> None:
+        """Adapters must explicitly own validation and redirect/DNS safety."""
+        raise ProviderRequestError("Provider has no attachment URL validation policy")
+
+    def archive_metadata(self, detail: dict) -> dict:
+        """Translate provider-specific metadata into the generic archive contract."""
+        return {"model": str(detail.get("manufacturer_part_number") or ""),
+                "manufacturer": str(detail.get("manufacturer") or "").strip(),
+                "catalog_id": 0, "catalog_name": ""}
+
+    def archive_class_levels(self, levels: tuple[str, ...]) -> tuple[str, str]:
+        return (levels[0], levels[-1] if len(levels) > 1 else "") if levels else ("", "")
+
+    def legacy_archive_paths(self, product_id: str, model: str, sha256: str,
+                             catalog_name: str, kind: str) -> tuple[str, ...]:
+        """Only historical paths authorized by this adapter; never write there."""
+        return ()
 
     def exact_product_id(self, query: str) -> str | None:
         """Normalize an opaque ID locally; adapters may return None for search terms."""

@@ -19,16 +19,17 @@ const providers = computed(() => sources.value.map(({ name, enabled }) => ({
 const products = useProviderSearch(message)
 const { provider, result, candidates, hasMore, selected, localQuery, searching, selecting, importing, downloading, refreshing,
   search, clearSearch, turnPage, lookupLocal, selectProduct, importDocument, downloadDocument, refreshLocalDocuments } = products
-const { manualAccess, manualToken, policy, manualReady, manualAuth, location, category, choices, loading: loadingChoices,
-  previewing, preview, loadChoices, clearChoices, previewDocument, cancelPreview, confirmPreview } = useProviderArchive(products, message)
 const adminToken = ref('')
 watch(provider, () => { adminToken.value = '' }, { flush: 'sync' })
 onScopeDispose(() => { adminToken.value = '' })
 const source = computed(() => sources.value.find((item) => item.name === provider.value))
-const supports = (action: string) => !!source.value && (source.value.capabilities?.includes(action) ?? true)
+const supports = (action: string) => !!source.value?.capabilities?.includes(action)
 const canImport = computed(() => supports('import') && source.value?.enabled)
-const canArchive = computed(() => canImport.value && provider.value === 'lcsc')
-// 未声明能力的旧服务只显示原先的查询、导入和同步入口。
+const canArchive = computed(() => !!canImport.value && supports('archive'))
+const { manualAccess, manualToken, policy, manualReady, manualAuth, location, category, choices, loading: loadingChoices,
+  previewing, preview, loadChoices, clearChoices, previewDocument, cancelPreview, confirmPreview } =
+  useProviderArchive(products, message, () => canArchive.value)
+// 未声明能力的服务不猜测支持写操作。
 const online = (action: string) => !!source.value?.enabled && !!source.value.capabilities?.includes(action)
 const canSearch = computed(() => source.value?.enabled && supports('search'))
 const canFilter = computed(() => online('filter'))
@@ -134,7 +135,7 @@ function searchLocal() {
       <n-space align="center" wrap>
         <n-select v-model:value="provider" :options="providers" style="width: 170px" :disabled="!providers.length" />
         <n-input v-model:value="query" clearable :maxlength="200" style="width: 330px" @keyup.enter="submit"
-          :placeholder="filtering ? '商品关键词（选定分类后可留空）' : canSearch ? '型号或商品编号，如 STM32F103C8T6 / C8734' : '完整商品编号，如 C8734'" />
+          :placeholder="filtering ? '商品关键词（选定分类后可留空）' : canSearch ? '型号或商品编号' : '完整商品编号'" />
         <n-button v-if="canFilter && canSearch" secondary :type="filtering ? 'primary' : 'default'" @click="advanced = !advanced">
           {{ filtering ? '返回关键词查询' : '条件筛选' }}
         </n-button>

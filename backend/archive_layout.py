@@ -1,4 +1,4 @@
-"""将立创商品元数据和用户归档规则映射到有限层级的逻辑路径。"""
+"""将来源商品元数据和用户归档规则映射到有限层级的逻辑路径。"""
 import ntpath
 import os
 import re
@@ -7,6 +7,7 @@ from pathlib import Path
 
 from . import archive_rules, config, doc_utils, library, provider_service
 from .file_guard import data_guard
+from .providers.legacy import LEGACY_C_ID_PROVIDER
 
 UNSAFE = re.compile(r'[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069\\/:*?"<>|]+')
 
@@ -19,12 +20,14 @@ def component(value: str) -> str:
     return name
 
 
-def pdf_name(code: str, model: str, name: str, kind: str, digest: str = '') -> str:
+def pdf_name(code: str, model: str, name: str, kind: str, digest: str = '', *,
+             casefold_code: bool = True) -> str:
     """保留有意义的附件标题及版本；冲突后缀不能挤掉 C 号或文档类型。"""
+    code = component(code) or 'document'
     title = name.strip()
     stem = re.sub(r'\.pdf$', '', title, flags=re.I)
     stem = UNSAFE.sub('_', stem).strip(' ._')
-    stem = re.sub(rf'(?<![a-z0-9]){code}(?![a-z0-9])', '', stem, flags=re.I).strip(' ._-')
+    stem = re.sub(rf'(?<![A-Za-z0-9]){re.escape(code)}(?![A-Za-z0-9])', '', stem, flags=re.I if casefold_code else 0).strip(' ._-')
     label = {'spec': '规格书', 'cert': '证书'}.get(kind, '附件')
     if kind != 'spec':
         stem = stem.replace('规格书', label)
@@ -62,34 +65,25 @@ def _classes(primary: str, secondary: str, second_level: bool) -> tuple[str, ...
     return (first, second) if second and first.casefold() != second.casefold() else (first,)
 
 
-def _pick_levels(levels: tuple[str, ...]) -> tuple[str, str]:
-    """从立创多级路径选取(一级, 二级)目录名；顶层为合并桶（含 `/`）时下钻到语义更清晰的 L2。"""
-    if len(levels) >= 3 and '/' in levels[0]:
-        return levels[1], levels[-1]
-    if len(levels) >= 2:
-        return levels[0], levels[-1]
-    return levels[0], ''
-
-
-def _classify(rules, selected, catalog_id, catalog_name, warnings):
+def _classify(rules, selected, catalog_id, catalog_name, warnings, provider):
     if selected:
         category = rules.category(selected)
     elif rules.classification == 'preset':
-        category = next((c for c in rules.categories if catalog_id in c.catalog_ids), None)
+        category = next((c for c in rules.categories if c.catalog_provider == provider and catalog_id in c.catalog_ids), None)
     else:
         category = None
     if category:
         return _classes(category.primary, category.secondary, rules.second_level)
     if catalog_id:
         try:
-            levels = provider_service.catalog_levels('lcsc', catalog_id)
+            levels = provider_service.catalog_levels(provider, catalog_id)
         except library.LibraryError:
-            warnings.append('立创分类树暂不可用，已回退到商品分类')
+            warnings.append('来源分类树暂不可用，已回退到商品分类')
         else:
             if levels:
-                primary, secondary = _pick_levels(levels)
+                primary, secondary = provider_service.archive_class_levels(provider, levels)
                 return _classes(primary, secondary, rules.second_level)
-            warnings.append('未取得唯一的立创分类路径，已回退到商品分类')
+            warnings.append('未取得唯一的来源分类路径，已回退到商品分类')
     if not component(catalog_name):
         warnings.append('商品缺少分类信息，已放入未分类')
     return _classes(catalog_name, '', False)
@@ -114,34 +108,35 @@ class Layout:
 
 
 def layout(code: str, model: str, *, catalog_id=0, catalog_name='', manufacturer='', name='', kind='spec',
-           location='', category='', rules=None) -> Layout:
+           location='', category='', rules=None, provider=LEGACY_C_ID_PROVIDER) -> Layout:
     rules = rules or archive_rules.load()
     destination = rules.location(location)
     warnings = []
-    folders = _classify(rules, category, catalog_id, catalog_name, warnings)
-    brand = archive_rules.BrandBook(rules).resolve(manufacturer=manufacturer, product_id=code, model_no=model)
+    folders = _classify(rules, category, catalog_id, catalog_name, warnings, provider)
+    brand = archive_rules.BrandBook(rules).resolve(manufacturer=manufacturer, product_id=code, provider=provider, model_no=model)
     if rules.by_manufacturer:
         vendor = component(brand.directory)
         if vendor:
             folders += (vendor,)
         if brand.uncertain:
             warnings.append('缺少芯片首发日期或收购日期，暂按原标注厂家存放，请核对归属')
-    return Layout(_directory(destination, folders), folders[0], pdf_name(code, model, name, kind),
+    return Layout(_directory(destination, folders), folders[0], pdf_name(code, model, name, kind, casefold_code=(provider == LEGACY_C_ID_PROVIDER)),
                   brand, tuple(warnings))
 
 
-def directories(location: str, category_ids: list[str], preview: bool, *, catalog_ids: list[int] | None = None) -> dict:
+def directories(location: str, category_ids: list[str], preview: bool, *, catalog_ids: list[int] | None = None,
+                provider: str = LEGACY_C_ID_PROVIDER) -> dict:
     rules = archive_rules.load()
     destination = rules.location(location)
     selected = [rules.category(ident) for ident in dict.fromkeys(category_ids)]
     classes = [(item.primary, item.secondary) for item in selected]
     if catalog_ids:
         # 显式选择了商城分类时不能用商品名或其他目录兜底。一次读取树，预检整批后才建目录。
-        levels = provider_service.catalog_paths('lcsc', set(catalog_ids))
+        levels = provider_service.catalog_paths(provider, set(catalog_ids))
         for ident in dict.fromkeys(catalog_ids):
             if not levels.get(ident):
-                raise ValueError(f'立创分类 {ident} 未找到或对应多个路径，请重新选择')
-            classes.append(_pick_levels(levels[ident]))
+                raise ValueError(f'来源分类 {ident} 未找到或对应多个路径，请重新选择')
+            classes.append(provider_service.archive_class_levels(provider, levels[ident]))
     directories = {}
     for primary, secondary in classes:
         folders = _classes(primary, secondary, rules.second_level)

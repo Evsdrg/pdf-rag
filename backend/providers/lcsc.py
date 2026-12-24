@@ -362,6 +362,9 @@ class LCSCProvider(Provider):
         detail_cache_ttl_seconds: float = 1800.0,
         price_stock_cache_ttl_seconds: float = 300.0,
         cache_max_entries: int = 512,
+        attachment_cache_ttl_seconds: float = 120.0,
+        cooldown_seconds: float = 20.0,
+        max_concurrency: int = 3,
         clock: Callable[[], float] | None = None,
     ) -> None:
         super().__init__("lcsc", enabled=enabled)
@@ -376,6 +379,8 @@ class LCSCProvider(Provider):
                 timeout=timeout,
                 retries=retries,
                 backoff_seconds=backoff_seconds,
+                cooldown_seconds=cooldown_seconds,
+                max_concurrency=max_concurrency,
                 sleep=sleep,
             )
         if cache is not None and clock is not None:
@@ -398,10 +403,47 @@ class LCSCProvider(Provider):
             clock=clock or time.monotonic,
         )
         self._attachments = TTLCache[str, tuple[LCSCAttachment, ...]](
-            120.0, max_entries=cache_max_entries, clock=clock or time.monotonic,
+            attachment_cache_ttl_seconds, max_entries=cache_max_entries, clock=clock or time.monotonic,
         )
 
     supports_sync = True
+    supports_archive = True
+
+    def validate_attachment_url(self, url: str, *, external: bool = False) -> None:
+        if external:
+            # A syntactic check before preview; manufacturer.download does the
+            # actual public-DNS/IP/TLS/redirect verification on every hop.
+            _external_url(url)
+        else:
+            LCSCClient.validate_url(url, expected_host="atta.szlcsc.com")
+
+    def archive_metadata(self, detail: dict) -> dict:
+        metadata = super().archive_metadata(detail)
+        attributes = detail.get("attributes") or {}
+        metadata.update(catalog_name=str(attributes.get("catalog_name") or "").strip(),
+                        catalog_id=attributes.get("catalog_id") or 0)
+        return metadata
+
+    def archive_class_levels(self, levels: tuple[str, ...]) -> tuple[str, str]:
+        # LCSC merges unrelated top-level bins; descend to its semantic L2.
+        if len(levels) >= 3 and "/" in levels[0]:
+            return levels[1], levels[-1]
+        return super().archive_class_levels(levels)
+
+    def legacy_archive_paths(self, product_id, model, sha256, catalog_name, kind):
+        from ..archive_layout import component
+        paths = []
+        category = component(catalog_name)
+        for rel in self.import_paths(product_id, model, sha256):
+            for directory in dict.fromkeys(("", category)):
+                candidate = rel.replace("external/", f"external/{directory}/", 1) if directory else rel
+                paths.append(candidate)
+                if kind != "spec":
+                    suffix = "_证书.pdf" if kind == "cert" else "_附件.pdf"
+                    parent, _, name = candidate.rpartition("/")
+                    stem = name[:-4].removesuffix("_规格书").encode()[:180 - len(suffix.encode())]
+                    paths.append(parent + "/" + stem.decode(errors="ignore").rstrip(" ._") + suffix)
+        return tuple(paths)
 
     def exact_product_id(self, query: str) -> str | None:
         value = super().exact_product_id(query)

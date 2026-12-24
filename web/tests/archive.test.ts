@@ -229,7 +229,8 @@ function productSetup(t: TestContext) {
   const message = { info: notify, success: notify, warning: notify, error: notify }
   const saved: string[] = []
   const search = scope.run(() => useProviderSearch(message, ({ filename }) => saved.push(filename)))!
-  const archive = scope.run(() => useProviderArchive(search, message))!
+  search.provider.value = 'lcsc'
+  const archive = scope.run(() => useProviderArchive(search, message, () => search.provider.value === 'lcsc'))!
   async function select(id: string) {
     const item = { provider: 'lcsc', provider_product_id: id }
     replies.push({ candidates: [item] }, { ...item, product_id: id, local_documents: [], attachments: [{ document_id: 'a' }] })

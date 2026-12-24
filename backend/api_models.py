@@ -446,7 +446,8 @@ class ArchivePreview(_ManualFile):
 class DocumentImport(_ManualFile):
     ok: Literal[True]
     provider: str
-    product_id: str
+    product_id: str = Field(min_length=1, max_length=256)
+    requested_product_id: str | None = Field(default=None, min_length=1, max_length=256)
     document_id: str = Field(pattern='^[0-9a-f]{64}$')
     stored: bool
     indexed: bool

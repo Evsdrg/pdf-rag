@@ -63,7 +63,7 @@ function savePdf({ blob, filename }: Awaited<ReturnType<typeof downloadProviderD
 }
 
 export function useProviderSearch(message: Messages, save = savePdf) {
-  const provider = ref('lcsc')
+  const provider = ref('')
   const result = shallowRef<SearchResult | null>(null)
   const candidates = computed(() => result.value?.candidates ?? [])
   const hasMore = computed(() => {
@@ -103,6 +103,7 @@ export function useProviderSearch(message: Messages, save = savePdf) {
     clearSearch()
     const query = input.trim()
     const { filter, sort, stock, limit = filter ? 10 : 30 } = options
+    if (!provider.value) return message.warning("请选择数据源")
     if (!query && !filter?.catalog_id) return message.warning(filter ? '请选择分类或输入关键词' : '请输入型号或商品编号')
     const request = revision
     searching.value = true
@@ -329,7 +330,8 @@ export function useProviderSearch(message: Messages, save = savePdf) {
 }
 
 /** 手册令牌只在当前页面有效，不能从同步或规则编辑的管理令牌推导。 */
-export function useProviderArchive(search: ReturnType<typeof useProviderSearch>, message: Messages) {
+export function useProviderArchive(search: ReturnType<typeof useProviderSearch>, message: Messages,
+  supportsArchive: () => boolean = () => false) {
   const { selected, provider, importing, refreshing } = search
   const manualAccess = shallowRef<ManualAccess>()
   const manualToken = ref('')
@@ -373,7 +375,7 @@ export function useProviderArchive(search: ReturnType<typeof useProviderSearch>,
   })
 
   async function loadChoices() {
-    if (provider.value !== 'lcsc' || loading.value || importing.value) return
+    if (!supportsArchive() || loading.value || importing.value) return
     clearChoices()
     const request = loadRequest = new AbortController()
     const auth = manualAuth.value
@@ -395,7 +397,7 @@ export function useProviderArchive(search: ReturnType<typeof useProviderSearch>,
 
   async function previewDocument(item: ProviderAttachment) {
     const target = selected.value
-    if (!target || provider.value !== 'lcsc' || importing.value || refreshing.value || loading.value
+    if (!target || !supportsArchive() || importing.value || refreshing.value || loading.value
         || !canImportAttachment(target, item)) return
     const choice = { location: location.value || undefined, category: category.value || undefined }
     if ((choice.location && !choices.value?.locations.some(option => option.value === choice.location))

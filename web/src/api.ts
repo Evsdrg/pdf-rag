@@ -701,15 +701,15 @@ export const resetConfig = (names?: string[]) =>
     names ? { names } : {})
 
 export interface ArchiveRules {
-  classification: 'lcsc' | 'preset'
+  classification: 'lcsc' | 'provider' | 'preset'
   second_level: boolean
   by_manufacturer: boolean
   ownership: 'original' | 'historical' | 'current'
   default_location: string
   locations: { id: string; root: string; path: string }[]
-  categories: { id: string; primary: string; secondary: string; catalog_ids: number[] }[]
+  categories: { id: string; primary: string; secondary: string; catalog_ids: number[]; catalog_provider?: string }[]
   manufacturers: { name: string; aliases: string[]; successor: string; acquired_on: string }[]
-  overrides: { product_id: string; model_no: string; file: string; manufacturer: string; release_date: string }[]
+  overrides: { provider?: string; product_id: string; model_no: string; file: string; manufacturer: string; release_date: string }[]
 }
 
 export interface ArchiveConfig { roots: string[]; rules: ArchiveRules }
@@ -744,13 +744,13 @@ export const getArchive = (adminToken: string, signal?: AbortSignal) =>
 export const saveArchive = (adminToken: string, rules: ArchiveRules) =>
   archiveRequest<ArchiveConfig>(adminToken, 'PUT', rules)
 export async function archiveDirectories(adminToken: string, location: string, category_ids: string[], preview: boolean,
-  catalog_ids: number[] = []) {
+  catalog_ids: number[] = [], provider?: string) {
   if (!archiveId.test(location) || !(category_ids.length || catalog_ids.length) || category_ids.some(id => !archiveId.test(id))
       || catalog_ids.some(id => !Number.isSafeInteger(id) || id < 1)) {
     throw new Error('请选择存储位置和至少一个分类')
   }
   return archiveRequest<ArchiveDirectories>(adminToken, 'POST', { location, category_ids, preview,
-    ...(catalog_ids.length ? { catalog_ids } : {}) })
+    ...(catalog_ids.length ? { catalog_ids, ...(provider ? { provider } : {}) } : {}) })
 }
 
 // ---------- 导出 / 导入 ----------
@@ -1202,6 +1202,7 @@ export interface ProviderImportResult {
   ok: boolean
   provider?: string
   product_id?: string
+  requested_product_id?: string
   document_id?: string
   file: string
   stored?: boolean
@@ -1235,8 +1236,12 @@ function validImport(value: unknown, provider: string, productId: string, docume
       || (value.pending_indexing === true && value.ingest_started)
       || (value.stored !== undefined && typeof value.stored !== 'boolean')
       || (value.pages !== undefined && (!Number.isSafeInteger(value.pages) || (value.pages as number) <= 0))) return false
-  const sameProduct = value.product_id === productId || (provider === 'lcsc' && typeof value.product_id === 'string'
-    && value.product_id.toUpperCase() === productId.toUpperCase())
+  // New backends explicitly correlate adapter-normalized IDs. The old LCSC
+  // response had no echoed request ID, so preserve that one documented legacy exception.
+  const sameProduct = value.requested_product_id !== undefined
+    ? value.requested_product_id === productId && typeof value.product_id === 'string' && !!value.product_id.trim()
+    : value.product_id === productId || (provider === 'lcsc' && typeof value.product_id === 'string'
+      && value.product_id.toUpperCase() === productId.toUpperCase())
   return (value.schema_version === 2 || (!strict && value.schema_version === undefined))
     && (value.provider === provider || (!strict && value.provider === undefined))
     && (sameProduct || (!strict && value.product_id === undefined))

@@ -44,7 +44,7 @@ export function archiveForm(rules: ArchiveRules) {
     manufacturers: rules.manufacturers.map(row => ({ ...row, aliases: [...row.aliases] })),
     overrides: rules.overrides.map(row => {
       const field: MatchField = row.file ? 'file' : row.model_no ? 'model_no' : 'product_id'
-      return { field, value: row[field], manufacturer: row.manufacturer, release_date: row.release_date }
+      return { field, value: row[field], ...(row.provider ? { provider: row.provider } : {}), manufacturer: row.manufacturer, release_date: row.release_date }
     }),
   }
 }
@@ -80,16 +80,16 @@ export function archiveRules(form: ArchiveForm, roots: string[]): ArchiveRules {
     if (!roots.includes(root) || (path && !relativePath(path))) throw new Error(`存储位置第 ${i + 1} 行：请选择登记的根名，前缀请用相对路径，如 研发/手册`)
     return { id, root, path }
   })
-  const categories = form.categories.map(({ id, primary, secondary, catalog_ids }, i) => {
+  const categories = form.categories.map(({ id, primary, secondary, catalog_ids, catalog_provider }, i) => {
     const label = `预设分类第 ${i + 1} 行：`
     const numbers = catalog_ids.trim().split(/[\s,，、]+/).filter(Boolean).map(value => {
       if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < 1) {
-        throw new Error(`${label}立创分类 ID 应为正整数，多个用逗号分隔`)
+        throw new Error(`${label}来源分类 ID 应为正整数，多个用逗号分隔`)
       }
       return Number(value)
     })
     return { id, primary: folder(primary, `${label}一级分类`), secondary: secondary.trim() ? folder(secondary, `${label}二级分类`) : '',
-      catalog_ids: [...new Set(numbers)] }
+      catalog_ids: [...new Set(numbers)], ...(catalog_provider ? { catalog_provider } : {}) }
   })
   const manufacturers = form.manufacturers.map(({ name, aliases, successor, acquired_on }, i) => {
     const label = `厂家第 ${i + 1} 行：`
@@ -97,12 +97,12 @@ export function archiveRules(form: ArchiveForm, roots: string[]): ArchiveRules {
     return { name: name.trim(), aliases: [...new Set(aliases.map(alias => alias.trim()).filter(Boolean))],
       successor: successor.trim(), acquired_on: day(acquired_on, `${label}收购日期`) }
   })
-  const overrides = form.overrides.map(({ field, value, manufacturer, release_date }, i) => {
+  const overrides = form.overrides.map(({ field, value, provider, manufacturer, release_date }, i) => {
     const label = `单项修正第 ${i + 1} 行：`
     if (!value.trim()) throw new Error(`${label}请填写匹配值`)
     if (field === 'file' && !relativePath(value.trim())) throw new Error(`${label}文件请填写相对路径`)
     if (!manufacturer.trim() && !release_date.trim()) throw new Error(`${label}请填写原厂或首发日期`)
-    return { product_id: '', model_no: '', file: '', [field]: value.trim(),
+    return { product_id: '', model_no: '', file: '', [field]: value.trim(), ...(provider ? { provider } : {}),
       manufacturer: manufacturer.trim(), release_date: day(release_date, `${label}首发日期`) }
   })
   return { classification, second_level, by_manufacturer, ownership, default_location, locations, categories, manufacturers, overrides }

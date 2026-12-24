@@ -72,8 +72,10 @@ def _checked(action, args, status, data, credentials):
     # 先严格验证，再返回原字典，保留可选字段的缺省语义。错误详情不转发任意嵌套内容。
     if status == 200:
         result = _RESPONSES[action].model_validate(data, strict=True, extra='forbid')
-        if action == 'import' and (result.provider, result.product_id, result.document_id) != (
-                args['provider'], args['product_id'], args['document_id']):
+        if action == 'import' and ((result.provider, result.document_id) !=
+                (args['provider'], args['document_id']) or not (
+                    result.product_id == args['product_id'] if result.requested_product_id is None
+                    else result.requested_product_id == args['product_id'])):
             raise BackendError('导入结果与所选附件不一致，请核对本地绑定')
         if action == 'options' and result.count > args['limit']:
             raise BackendError('归档选项超过请求条数')

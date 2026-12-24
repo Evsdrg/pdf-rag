@@ -714,6 +714,7 @@ class ExternalSourceTest(unittest.TestCase):
         provider.supports_sync = True
         provider.get_product_detail = lambda code: ProductDetail("oem", code, "MCU-X")
         provider.list_attachments = lambda code: (ProductAttachment("https://example.invalid/guide.pdf"),)
+        provider.validate_attachment_url = lambda url, *, external=False: self.assertEqual(url, "https://example.invalid/guide.pdf")
         provider.download_attachment = lambda url, max_bytes: self._pdf_bytes()
         provider.import_paths = lambda code, model, digest: (first_path, f"external/OEM/{code}/{digest}.pdf")
         self.enterContext(patch.object(provider_service, "_REGISTRY", ProviderRegistry([provider])))

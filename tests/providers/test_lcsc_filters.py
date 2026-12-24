@@ -58,7 +58,7 @@ class LCSCFilterTests(unittest.TestCase):
 
     def test_capabilities_disabled_and_validation_before_network(self):
         with LCSCProvider(transport=httpx.MockTransport(self.fail)) as disabled:
-            self.assertEqual(disabled.capabilities[-2:], ("catalogs", "filter"))
+            self.assertEqual(disabled.capabilities[-3:], ("catalogs", "filter", "archive"))
             for method in (disabled.catalogs, disabled.filter_products, lambda: disabled.resolve("C1")):
                 with self.assertRaises(ProviderDisabledError):
                     method()

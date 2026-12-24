@@ -1,5 +1,6 @@
 """任务型查询：解析商品身份、核对检索证据。只组合已有能力，不生成答案或写入索引。"""
 from . import agent_api, agent_documents, library, provider_service, query_lex, retrieval, scope, windows
+from .providers.legacy import LEGACY_C_ID_PROVIDER
 from .agent_paging import MAX_RESPONSE_BYTES, json_size
 
 
@@ -23,7 +24,7 @@ def _local_matches(local, query, provider, warnings):
     for item in local:
         model, code = item.get("model_no") or "", item.get("c_id") or ""
         # 既有索引中的 c_id 只表示立创编号；没有编号的文档按型号分组。
-        yield "lcsc" if code else "local", code, model, item["file"]
+        yield LEGACY_C_ID_PROVIDER if code else "local", code, model, item["file"]
 
     # 商品可能复用无 c_id 的普通 PDF。仅为精确编号核验关联原件，不对模糊候选逐个读文件。
     sources = [provider] if provider else [p["name"] for p in provider_service.list_providers()["providers"]]

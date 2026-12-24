@@ -1,16 +1,24 @@
 <script setup lang="ts">
-import { computed, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { NAlert, NButton, NCheckbox, NCheckboxGroup, NCollapse, NCollapseItem, NDynamicTags,
   NInput, NRadio, NSelect, NSpace, NSwitch, NTable } from 'naive-ui'
 import { categoryOptions, locationOptions, newArchiveId } from '../../archive'
 import { useArchiveSettings } from '../../composables/useArchiveSettings'
 import { useProviderCatalogs } from '../../composables/useProviderFilters'
-
-const { match, options, cursor, loading, error: catalogError, load } = useProviderCatalogs(() => 'lcsc')
+import { getProviders, type ProviderInfo } from '../../api'
 
 const emit = defineEmits<{ dirty: [value: boolean] }>()
 const { token, config, draft, busy, dirty, error, notice, apply, close, revert,
-  location, categoryIds, catalogIds, selection, directories, prepare } = useArchiveSettings()
+  location, categoryIds, catalogIds, catalogProvider, selection, directories, prepare } = useArchiveSettings()
+const providers = ref<ProviderInfo[]>([])
+const sources = computed(() => providers.value.map(({ name }) => ({ label: name, value: name })))
+const catalogSources = computed(() => providers.value.filter(row => row.enabled && row.capabilities?.includes('catalogs'))
+  .map(({name}) => ({label: name, value: name})))
+const { match, options, cursor, loading, error: catalogError, load } = useProviderCatalogs(() => catalogProvider.value)
+onMounted(async () => {
+  try { providers.value = (await getProviders()).providers; catalogProvider.value = catalogSources.value[0]?.value ?? '' }
+  catch (e) { error.value = '未能加载数据源列表：' + (e as Error).message }
+})
 watch(dirty, value => emit('dirty', value), { flush: 'sync' })
 const roots = computed(() => config.value?.roots.map(value => ({ label: value, value })) ?? [])
 const locations = computed(() => config.value ? locationOptions(config.value.rules) : [])
@@ -27,15 +35,15 @@ function addLocation() {
   draft.value?.locations.push({ id: newArchiveId('loc'), root: 'default', path: '' })
 }
 function addCategory() {
-  draft.value?.categories.push({ id: newArchiveId('cat'), primary: '', secondary: '', catalog_ids: '' })
+  draft.value?.categories.push({ id: newArchiveId('cat'), primary: '', secondary: '', catalog_ids: '', catalog_provider: catalogProvider.value || undefined })
 }
 </script>
 
 <template>
-  <section class="archive" aria-label="立创手册归档">
+  <section class="archive" aria-label="手册归档">
     <div class="access">
       <div>
-        <h3>立创手册归档</h3>
+        <h3>手册归档</h3>
         <p>目录规则只影响新导入，厂家别名和归属修正也可用于查找旧手册。管理令牌不写入本地存储。</p>
       </div>
       <n-space align="center" size="small">
@@ -51,7 +59,7 @@ function addCategory() {
         <div class="options">
           <label>分类来源
             <n-select v-model:value="draft.classification" aria-label="分类来源" :options="[
-              { label: '立创分类', value: 'lcsc' }, { label: '预设分类', value: 'preset' },
+              { label: '来源分类（兼容旧值）', value: 'lcsc' }, { label: '来源分类', value: 'provider' }, { label: '预设分类', value: 'preset' },
             ]" />
           </label>
           <label>厂家归属<n-select v-model:value="draft.ownership" :options="ownershipOptions" aria-label="厂家归属" /></label>
@@ -81,14 +89,15 @@ function addCategory() {
             <n-button size="small" secondary @click="addLocation">添加位置</n-button>
           </n-collapse-item>
           <n-collapse-item name="categories" :title="`预设分类 · ${draft.categories.length}`">
-            <p>使用预设分类时按立创分类 ID 匹配。也可不填 ID，在导入时手动指定。关闭二级分类时保留已填的二级名称。</p>
+            <p>使用预设分类时按所选数据源及其分类 ID 匹配。旧规则未指定来源时仍绑定立创。也可不填 ID，在导入时手动指定。关闭二级分类时保留已填的二级名称。</p>
             <div v-if="draft.categories.length" class="scroll">
               <n-table size="small">
-                <thead><tr><th>一级分类</th><th>二级分类（可选）</th><th>立创分类 ID（可选）</th><th>操作</th></tr></thead>
+                <thead><tr><th>一级分类</th><th>二级分类（可选）</th><th>分类来源</th><th>来源分类 ID（可选）</th><th>操作</th></tr></thead>
                 <tbody><tr v-for="(row, i) in draft.categories" :key="row.id">
                   <td><n-input v-model:value="row.primary" size="small" placeholder="如 模拟芯片" :input-props="{ 'aria-label': '一级分类' }" /></td>
                   <td><n-input v-model:value="row.secondary" size="small" placeholder="如 运放" :disabled="!draft.second_level" :input-props="{ 'aria-label': '二级分类' }" /></td>
-                  <td><n-input v-model:value="row.catalog_ids" size="small" placeholder="多个用逗号分隔" :input-props="{ 'aria-label': '立创分类 ID' }" /></td>
+                  <td><n-select :value="row.catalog_provider ?? null" @update:value="row.catalog_provider = $event" :options="sources" size="small" placeholder="旧立创命名空间" aria-label="分类来源" /></td>
+                  <td><n-input v-model:value="row.catalog_ids" size="small" placeholder="多个用逗号分隔" :input-props="{ 'aria-label': '来源分类 ID' }" /></td>
                   <td><n-button text type="error" @click="draft.categories.splice(i, 1)">删除</n-button></td>
                 </tr></tbody>
               </n-table>
@@ -117,9 +126,10 @@ function addCategory() {
             <p>每行只匹配一个条件。填写型号原厂或首发日期，也可两项都填。</p>
             <div v-if="draft.overrides.length" class="scroll">
               <n-table size="small" class="wide">
-                <thead><tr><th>匹配条件</th><th>匹配值</th><th>型号原厂</th><th>首发日期</th><th>操作</th></tr></thead>
+                <thead><tr><th>匹配条件</th><th>商品来源</th><th>匹配值</th><th>型号原厂</th><th>首发日期</th><th>操作</th></tr></thead>
                 <tbody><tr v-for="(row, i) in draft.overrides" :key="i">
                   <td><n-select v-model:value="row.field" size="small" :options="matchOptions" aria-label="匹配条件" /></td>
+                  <td><n-select :value="row.provider ?? null" @update:value="row.provider = $event" :options="sources" :disabled="row.field !== 'product_id'" size="small" placeholder="旧立创命名空间" aria-label="商品来源" /></td>
                   <td><n-input v-model:value="row.value" size="small" :placeholder="row.field === 'file' ? '文件相对路径' : '完整编号或型号'" :input-props="{ 'aria-label': '匹配值' }" /></td>
                   <td><n-input v-model:value="row.manufacturer" size="small" placeholder="原厂名称" :input-props="{ 'aria-label': '型号原厂', list: 'archive-manufacturers' }" /></td>
                   <td><n-input v-model:value="row.release_date" size="small" placeholder="YYYY-MM-DD" :input-props="{ 'aria-label': '首发日期' }" /></td>
@@ -127,7 +137,7 @@ function addCategory() {
                 </tr></tbody>
               </n-table>
             </div>
-            <n-button size="small" secondary @click="draft.overrides.push({ field: 'product_id', value: '', manufacturer: '', release_date: '' })">添加修正</n-button>
+            <n-button size="small" secondary @click="draft.overrides.push({ field: 'product_id', value: '', provider: catalogProvider || undefined, manufacturer: '', release_date: '' })">添加修正</n-button>
           </n-collapse-item>
           <n-collapse-item name="directories" title="预建目录">
             <p v-if="dirty">请先保存或撤销归档规则改动，再预览目录。</p>
@@ -137,15 +147,16 @@ function addCategory() {
               <n-checkbox-group v-if="categories.length" v-model:value="categoryIds">
                 <n-space><n-checkbox v-for="item in categories" :key="item.value" :value="item.value" :label="item.label" /></n-space>
               </n-checkbox-group>
+              <n-select v-model:value="catalogProvider" :options="catalogSources" placeholder="选择分类来源" aria-label="预建分类来源" />
               <n-space align="center" size="small">
-                <n-input v-model:value="match" clearable :maxlength="200" placeholder="立创分类名，如 MCU" @keyup.enter="load()" />
-                <n-button :loading="loading" @click="load()">联网查立创分类</n-button>
+                <n-input v-model:value="match" clearable :maxlength="200" placeholder="来源分类名，如 MCU" @keyup.enter="catalogProvider && load()" />
+                <n-button :loading="loading" :disabled="!catalogProvider" @click="load()">联网查来源分类</n-button>
                 <n-button v-if="cursor" size="small" :disabled="loading" @click="load(true)">加载更多</n-button>
               </n-space>
               <n-alert v-if="catalogError" type="warning">{{ catalogError }}</n-alert>
               <n-select v-if="options.length || catalogIds.length" v-model:value="catalogIds" :options="options" multiple filterable clearable
-                placeholder="选择要预建的立创分类" aria-label="立创分类目录" />
-              <p v-if="catalogIds.length">预览和创建时会查询立创分类树，按首、末级建目录，不下载手册。</p>
+                placeholder="选择要预建的来源分类" aria-label="来源分类目录" />
+              <p v-if="catalogIds.length">预览和创建时会查询来源分类树，按首、末级建目录，不下载手册。</p>
               <n-button size="small" :disabled="!selection || !!busy" :loading="busy === 'preview'" @click="prepare(true)">预览目录</n-button>
               <template v-if="directories">
                 <div class="paths" role="status">

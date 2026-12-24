@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from threading import RLock
+from collections.abc import Callable
 from typing import Iterable
 
 from .base import Provider
 from .lcsc import LCSCProvider
+from .settings import lcsc_options
 
 DEFAULT_LCSC_ENABLED = False
 
@@ -56,3 +59,28 @@ def create_default_registry(
 ) -> ProviderRegistry:
     """Create the standard registry, explicitly registering LCSC as opt-in."""
     return ProviderRegistry([LCSCProvider(enabled=lcsc_enabled, **lcsc_options)])
+
+
+@dataclass(frozen=True)
+class ProviderSpec:
+    """Explicitly approved built-in adapter and deployment-level configuration."""
+    name: str
+    enabled_setting: str
+    factory: Callable[..., Provider]
+    options: Callable[[], dict]
+
+
+BUILTIN_PROVIDERS = (ProviderSpec("lcsc", "LCSC_ENABLED", LCSCProvider, lcsc_options),)
+
+
+def create_configured_registry(config) -> ProviderRegistry:
+    # Existing config.LCSC_ENABLED override semantics are retained. New built-ins
+    # add specs here, not conditionals in archive/import/search caller layers.
+    return ProviderRegistry(spec.factory(enabled=bool(getattr(config, spec.enabled_setting, False)),
+                                         **spec.options()) for spec in BUILTIN_PROVIDERS)
+
+
+def validate_deployment_options() -> None:
+    """Validate at startup without constructing clients or contacting sources."""
+    for spec in BUILTIN_PROVIDERS:
+        spec.options()

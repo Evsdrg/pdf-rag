@@ -12,7 +12,10 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import config, library, provider_bindings
-from .providers import ProviderError, ProviderRateLimited, ProviderRegistry, create_default_registry
+from .providers.registry import create_configured_registry, validate_deployment_options
+from .providers import ProviderError, ProviderRateLimited, ProviderRegistry
+
+validate_deployment_options()
 
 log = logging.getLogger("pdfrag.providers")
 _LOCK = RLock()
@@ -31,7 +34,7 @@ def _registry() -> ProviderRegistry:
     global _REGISTRY
     with _LOCK:
         if _REGISTRY is None:
-            _REGISTRY = create_default_registry(lcsc_enabled=bool(config.LCSC_ENABLED))
+            _REGISTRY = create_configured_registry(config)
         return _REGISTRY
 
 
@@ -118,6 +121,33 @@ def list_providers() -> dict:
         providers.append({"name": name, "enabled": source.enabled,
                           "capabilities": list(source.capabilities)})
     return {"providers": providers}
+
+
+def has_capability(provider: str, capability: str) -> bool:
+    with _LOCK:
+        registry = _registry()
+        try:
+            return capability in registry.get(provider, require_enabled=False).capabilities
+        except KeyError:
+            return False
+
+
+def validate_attachment_url(provider: str, url: str, *, external: bool = False) -> None:
+    _invoke(provider, "validate_attachment_url", url, external=external, require_enabled=False)
+
+
+def archive_metadata(provider: str, detail: dict) -> dict:
+    return _invoke(provider, "archive_metadata", detail, require_enabled=False)
+
+
+def archive_class_levels(provider: str, levels: tuple[str, ...]) -> tuple[str, str]:
+    return _invoke(provider, "archive_class_levels", levels, require_enabled=False)
+
+
+def legacy_archive_paths(provider: str, product_id: str, model: str, sha256: str,
+                         catalog_name: str, kind: str) -> tuple[str, ...]:
+    return _invoke(provider, "legacy_archive_paths", product_id, model, sha256,
+                   catalog_name, kind, require_enabled=False)
 
 
 def validate_product_id(provider: str, product_id: str) -> str:
@@ -254,6 +284,7 @@ def attachment_by_id(provider: str, product_id: str, document_id: str):
 
 
 def download_attachment(provider: str, url: str, max_bytes: int, *, external: bool = False) -> bytes:
+    validate_attachment_url(provider, url, external=external)
     method = "download_external_attachment" if external else "download_attachment"
     return _invoke(provider, method, url, max_bytes=max_bytes)
 
