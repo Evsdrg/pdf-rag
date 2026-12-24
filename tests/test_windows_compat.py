@@ -1,16 +1,16 @@
 """Windows-specific contracts exercised both on POSIX and in native Windows CI."""
 import errno
+import hashlib
 import ntpath
 import os
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from backend import doc_utils, file_guard, fs_compat, ingest_lock, library
+from backend import agent_api, agent_documents, config, doc_utils, file_guard, fs_compat, ingest_lock, library
 
 
 class PortablePaths(unittest.TestCase):
@@ -155,3 +155,23 @@ class BindingConfig(unittest.TestCase):
             self.assertEqual(result.strip(), "0.0.0.0 8123")
             result = subprocess.check_output(command, cwd=root, env=env | {"BACKEND_PORT": "8124"}, text=True)
             self.assertEqual(result.strip(), "0.0.0.0 8124")
+
+class EvidenceChangeTime(unittest.TestCase):
+    def test_equal_size_restored_mtime_invalidates_pinned_page(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "guide.md"
+            original = b"# Test\n3.3 V"
+            edited = b"# Test\n5.0 V"
+            path.write_bytes(original)
+            expected = hashlib.md5(original).hexdigest()
+            previous = path.stat()
+            with patch.multiple(config, PDF_ROOT=str(root), EXTERNAL_ROOT=str(root.parent / "external-unused")):
+                agent_documents.clear_cache()
+                self.assertIn("3.3", agent_api.read_page("guide.md", 1, expected_md5=expected)["text"])
+                path.write_bytes(edited)
+                os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+                self.assertEqual(path.stat().st_size, previous.st_size)
+                with self.assertRaises(agent_documents.SourceChanged):
+                    agent_api.read_page("guide.md", 1, expected_md5=expected)
+                self.assertIn("5.0", agent_api.read_page("guide.md", 1)["text"])

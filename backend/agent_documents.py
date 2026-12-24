@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pymupdf as fitz
 
-from . import config, doc_utils, index_profile, library
+from . import config, doc_utils, fs_compat, index_profile, library
 from .agent_paging import (MAX_RESPONSE_BYTES, bounded_items, decode_cursor,
                            encode_cursor, fingerprint, json_size)
 
@@ -37,9 +37,7 @@ def resolve(file: str) -> str:
 
 
 def revision(full: str) -> str:
-    stat = Path(full).stat()
-    key = (full, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
-           stat.st_ctime_ns, tuple(config.get(k) for k in _EXTRACT_PARAMS))
+    key = (full, *fs_compat.source_stat(full), tuple(config.get(k) for k in _EXTRACT_PARAMS))
     return fingerprint(key + ("fts_only",) if index_profile.is_fts_only() else key)
 
 

@@ -7,7 +7,7 @@
 - 准备 Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)；无需为后端单独安装系统 Python。项目默认使用 CPython 3.14，依赖锁文件也覆盖 3.13；使用这两个版本的常规解释器。前端 `web/dist/` 已随仓库提供，仅运行服务不需要 Node.js。
 - Linux x86_64 是现有部署和测试基线，包括 NAS。Windows x64（AMD64）原生是**试行兼容路径**，依赖锁中 3.13/3.14 有对应轮子，但完整原生 Windows 实机、驱动和大库迁移尚未验证。不要把 Linux 测试通过等同于 Windows 认证。Windows ARM64 原生暂不支持，锁文件的 LanceDB、PyArrow、PyMuPDF 缺少该架构的轮子。
 - 独立 [Books Collection](BOOKS-COLLECTION.md) 的安全原件读取依赖 POSIX no-follow 目录描述符，**不支持 Windows 原生进程**；在 Windows 上使用 WSL2/Linux 或 Linux 容器的 Books CLI/MCP。这里的 Windows 裸机指南针对主服务（datasheet/PDF 与 Markdown、Web/REST/MCP），不改变 Books 的安全约束。
-- Windows 建议使用本地 NTFS，项目、索引和可写外部根保持在短路径、可写目录，例如 `D:/pdf-rag`；手册正本可放另一块盘。避免 Windows 设备保留名、大小写冲突、超长路径和重解析点。exFAT、SMB/NAS 共享盘的硬链接、并发锁与原子替换行为没有相同保证；默认外部根和运行索引优先用本机磁盘，不共享同一活动库给多台机器。迁移前备份、检查路径/文件名；不通过放宽路径校验来迁就不同系统。
+- Windows 建议使用本地 NTFS，项目、索引和可写外部根保持在短路径、可写目录，例如 `D:/pdf-rag`；手册正本可放另一块盘。避免 Windows 设备保留名、大小写冲突、超长路径和重解析点。Windows 证据回读使用本机文件变更时间区分同大小、同 mtime 的修改；exFAT、SMB/NAS 共享盘的硬链接、文件变更时间、并发锁与原子替换行为没有相同保证；默认外部根和运行索引优先用本机磁盘，不共享同一活动库给多台机器。迁移前备份、检查路径/文件名；不通过放宽路径校验来迁就不同系统。
 - 本服务面向内网或本机，默认只监听环回；单份附件默认信任能访问服务的使用者，手册令牌与管理令牌**不是全站鉴权**。不要直接暴露到公网，按 [部署总览的权限约定](../DEPLOY.md#1-选择部署方式) 配置。
 
 ## 2. 安装与配置

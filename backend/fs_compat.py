@@ -4,6 +4,7 @@ from __future__ import annotations
 import ntpath
 import os
 import time
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -93,3 +94,45 @@ def local_path(uri) -> Path:
     elif parsed.netloc and parsed.netloc.lower() != "localhost":
         raise ValueError("本地索引 URI 不支持远程主机")
     return Path(path)
+
+
+@lru_cache(maxsize=1)
+def _windows_file_basic_api():
+    import ctypes
+    from ctypes import wintypes
+
+    class FileBasicInfo(ctypes.Structure):
+        _fields_ = [("CreationTime", ctypes.c_longlong), ("LastAccessTime", ctypes.c_longlong),
+                    ("LastWriteTime", ctypes.c_longlong), ("ChangeTime", ctypes.c_longlong),
+                    ("FileAttributes", wintypes.DWORD)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_info = kernel.GetFileInformationByHandleEx
+    get_info.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    get_info.restype = wintypes.BOOL
+    return kernel, get_info, FileBasicInfo
+
+
+def source_stat(path):
+    """Return physical identity + a real content/metadata change timestamp.
+
+    Windows stat.st_ctime_ns is creation time, not NTFS ChangeTime. Reading the
+    latter from the same handle as fstat prevents stale evidence-cache hits
+    when a same-size document is edited and its last-write time is restored.
+    Fail closed if the filesystem cannot provide the required metadata.
+    """
+    if os.name != "nt":
+        st = os.stat(path)
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+    import ctypes
+    import msvcrt
+
+    _, get_info, FileBasicInfo = _windows_file_basic_api()
+    with open(path, "rb") as stream:
+        st = os.fstat(stream.fileno())
+        info = FileBasicInfo()
+        if not get_info(msvcrt.get_osfhandle(stream.fileno()), 0, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not info.ChangeTime:
+            raise OSError("该文件系统无法提供 Windows 变更时间，请使用本地 NTFS 手册目录")
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, info.ChangeTime

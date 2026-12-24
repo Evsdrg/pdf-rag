@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import threading
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
@@ -31,12 +32,10 @@ def pid_alive(pid: int) -> bool:
     return _windows_pid_alive(pid)
 
 
-def _windows_pid_alive(pid: int) -> bool:
-    """Open an actual waitable process handle (64-bit safe); not merely a PID."""
+@lru_cache(maxsize=1)
+def _windows_process_api():
     import ctypes
     from ctypes import wintypes
-    if pid > 0xffffffff:
-        return False
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     kernel.OpenProcess.restype = wintypes.HANDLE
@@ -44,6 +43,15 @@ def _windows_pid_alive(pid: int) -> bool:
     kernel.WaitForSingleObject.restype = wintypes.DWORD
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
     kernel.CloseHandle.restype = wintypes.BOOL
+    return kernel
+
+
+def _windows_pid_alive(pid: int) -> bool:
+    """Open an actual waitable process handle (64-bit safe); not merely a PID."""
+    import ctypes
+    if pid <= 0 or pid > 0xffffffff:
+        return False
+    kernel = _windows_process_api()
     handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
     if not handle:
         # Invalid PID means no owner; access denial or an unexpected error
