@@ -1244,7 +1244,7 @@ function validImport(value: unknown, provider: string, productId: string, docume
       && value.product_id.toUpperCase() === productId.toUpperCase())
   return (value.schema_version === 2 || (!strict && value.schema_version === undefined))
     && (value.provider === provider || (!strict && value.provider === undefined))
-    && (sameProduct || (!strict && value.product_id === undefined))
+    && (sameProduct || (!strict && value.product_id === undefined && value.requested_product_id === undefined))
     && (value.document_id === documentId || (!strict && value.document_id === undefined))
     && (!strict || typeof value.stored === 'boolean')
 }

@@ -421,7 +421,7 @@ export function useProviderArchive(search: ReturnType<typeof useProviderSearch>,
   }
 
   function confirmPreview(item: ProviderAttachment) {
-    if (preview.value?.item !== item) return
+    if (!supportsArchive() || preview.value?.item !== item) return
     return search.importDocument(item, manualAuth.value, preview.value.choice)
   }
 

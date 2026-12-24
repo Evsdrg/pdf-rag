@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from threading import RLock
 from collections.abc import Callable
@@ -73,14 +74,29 @@ class ProviderSpec:
 BUILTIN_PROVIDERS = (ProviderSpec("lcsc", "LCSC_ENABLED", LCSCProvider, lcsc_options),)
 
 
+def _enabled(spec: ProviderSpec, config) -> bool:
+    current = getattr(config, spec.enabled_setting, None)
+    if current is not None:
+        return bool(current)
+    # New provider specs can register a deployment env flag without modifying
+    # the shared config module. Legacy config.LCSC_ENABLED remains authoritative.
+    value = os.getenv(spec.enabled_setting, "").strip().lower()
+    if value in ("1", "yes", "true", "on"):
+        return True
+    if value in ("", "0", "no", "false", "off"):
+        return False
+    raise ValueError(f"{spec.enabled_setting} must be a boolean")
+
+
 def create_configured_registry(config) -> ProviderRegistry:
     # Existing config.LCSC_ENABLED override semantics are retained. New built-ins
     # add specs here, not conditionals in archive/import/search caller layers.
-    return ProviderRegistry(spec.factory(enabled=bool(getattr(config, spec.enabled_setting, False)),
+    return ProviderRegistry(spec.factory(enabled=_enabled(spec, config),
                                          **spec.options()) for spec in BUILTIN_PROVIDERS)
 
 
-def validate_deployment_options() -> None:
+def validate_deployment_options(config=None) -> None:
     """Validate at startup without constructing clients or contacting sources."""
     for spec in BUILTIN_PROVIDERS:
+        _enabled(spec, config)
         spec.options()

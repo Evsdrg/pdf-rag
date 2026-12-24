@@ -15,7 +15,8 @@ from backend import archive_layout, archive_rules, config, document_import, libr
 from backend.providers import LCSCClient, LCSCProvider, ProductAttachment, ProductDetail, Provider, ProviderRegistry
 from backend.providers.base import ProviderRequestError
 from backend.providers.settings import lcsc_options
-from backend.providers.registry import create_configured_registry, validate_deployment_options
+from backend.providers import registry as registry_module
+from backend.providers.registry import ProviderSpec, create_configured_registry, validate_deployment_options
 
 
 class OtherArchiveProvider(Provider):
@@ -39,9 +40,6 @@ class OtherArchiveProvider(Provider):
     def download_attachment(self, url, max_bytes):
         self.validate_attachment_url(url)
         return self.pdf
-
-    def import_paths(self, product_id, model, sha256):
-        raise AssertionError('archive-capable provider must use generic layout')
 
     def archive_metadata(self, detail):
         return {**super().archive_metadata(detail), 'catalog_id': 484, 'catalog_name': 'OEM catalogue'}
@@ -83,6 +81,16 @@ class ProviderArchitectureTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 lcsc_options({key: value})
 
+    def test_registry_spec_uses_own_enable_env_without_shared_config_field(self):
+        spec = ProviderSpec("fixture", "TEST_PLUGIN_ENABLED",
+                            lambda *, enabled: Provider("fixture", enabled=enabled), lambda: {})
+        with patch.object(registry_module, 'BUILTIN_PROVIDERS', (spec,)), patch.dict(os.environ, {"TEST_PLUGIN_ENABLED": "1"}):
+            self.assertEqual(create_configured_registry(config).enabled_names(), ("fixture",))
+            validate_deployment_options(config)
+        with patch.object(registry_module, 'BUILTIN_PROVIDERS', (spec,)), patch.dict(os.environ, {"TEST_PLUGIN_ENABLED": "bad"}):
+            with self.assertRaisesRegex(ValueError, "TEST_PLUGIN_ENABLED"):
+                validate_deployment_options(config)
+
     def test_streaming_download_holds_concurrency_slot_until_body_closed(self):
         first_body = Event()
         release_first = Event()
@@ -122,6 +130,7 @@ class ProviderArchitectureTest(unittest.TestCase):
     def test_archive_capability_is_not_an_implicit_url_allowlist(self):
         source = Provider('untrusted_fixture', enabled=True)
         source.download_attachment = Mock()
+        self.assertNotIn('download', source.capabilities)
         with patch.object(provider_service, '_REGISTRY', ProviderRegistry([source])):
             with self.assertRaises(library.LibraryError) as cm:
                 provider_service.download_attachment(source.name, 'http://127.0.0.1/file.pdf', 10)
@@ -161,6 +170,7 @@ class ProviderArchitectureTest(unittest.TestCase):
         self.enterContext(patch.object(library, 'get_table', return_value=None))
         self.enterContext(patch.object(provider_bindings, 'indexed_pdfs', return_value={}))
         self.assertIn('archive', source.capabilities)
+        self.assertIn('import', source.capabilities)  # no unused import_paths hook
         document = provider_service.attachments('oem', 'C1')['attachments'][0]['document_id']
         preview = document_import.preview_document('oem', 'C1', document)
         self.assertEqual(preview['file'], 'external/OEM classification/Second tier/OEM/C1_guide_规格书.pdf')

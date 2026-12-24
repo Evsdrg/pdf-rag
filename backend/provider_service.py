@@ -15,7 +15,7 @@ from . import config, library, provider_bindings
 from .providers.registry import create_configured_registry, validate_deployment_options
 from .providers import ProviderError, ProviderRateLimited, ProviderRegistry
 
-validate_deployment_options()
+validate_deployment_options(config)
 
 log = logging.getLogger("pdfrag.providers")
 _LOCK = RLock()

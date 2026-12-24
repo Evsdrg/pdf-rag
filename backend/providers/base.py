@@ -19,12 +19,18 @@ def safe_external_name(value: str, fallback: str) -> str:
 
 
 @runtime_checkable
-class DocumentImporter(Protocol):
-    """Optional adapter operations needed to import a provider-listed attachment."""
+class ArchiveDocumentImporter(Protocol):
+    """Operations shared by any adapter that can import a listed attachment."""
 
     def get_product_detail(self, query: str) -> ProductDetail: ...
     def list_attachments(self, query: str) -> tuple[ProductAttachment, ...]: ...
     def download_attachment(self, url: str, max_bytes: int) -> bytes: ...
+
+
+@runtime_checkable
+class DocumentImporter(ArchiveDocumentImporter, Protocol):
+    """Older fixed-layout adapters must additionally supply safe local paths."""
+
     def import_paths(self, product_id: str, model: str, sha256: str) -> tuple[str, str]: ...
 
 
@@ -103,15 +109,21 @@ class Provider:
         methods = (("search", "search"), ("product", "get_product_detail"),
                    ("price_stock", "get_price_stock"), ("attachments", "list_attachments"),
                    ("download", "download_attachment"))
-        names = [name for name, method in methods if callable(getattr(self, method, None))]
-        if isinstance(self, DocumentImporter):
+        # A default deny URL policy is not download/import capability. The
+        # adapter must deliberately supply its validation hook.
+        validate = getattr(self, "validate_attachment_url", None)
+        validated = callable(validate) and getattr(validate, "__func__", None) is not Provider.validate_attachment_url
+        names = [name for name, method in methods if callable(getattr(self, method, None))
+                 and (name != "download" or validated)]
+        archive = validated and self.supports_archive and isinstance(self, ArchiveDocumentImporter)
+        if archive or (validated and isinstance(self, DocumentImporter)):
             names.append("import")
         if self.supports_sync:
             names.append("sync")
         for name, method in (("catalogs", "catalogs"), ("filter", "filter_products")):
             if callable(getattr(self, method, None)):
                 names.append(name)
-        if self.supports_archive:
+        if archive:
             names.append("archive")
         return tuple(names)
 

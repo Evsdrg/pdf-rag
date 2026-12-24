@@ -668,3 +668,45 @@ test('manufacturer filter keeps exact files and special characters; file keyword
   assert.deepEqual(one!.searchParams.getAll('files'), [entry.file])
   assert.equal(two!.searchParams.has('manufacturer'), false)
 })
+
+
+test('non-LCSC archive is driven by its declared capability, not source name', async t => {
+  const { scope, requests, replies } = setup(t)
+  const noop = () => {}
+  const messages = { info: noop, success: noop, warning: noop, error: assert.fail }
+  const search = scope.run(() => useProviderSearch(messages))!
+  assert.equal(search.provider.value, '')
+  search.provider.value = 'oem'
+  let allowed = false
+  const archive = scope.run(() => useProviderArchive(search, messages, () => allowed))!
+  archive.manualToken.value = token
+  await archive.loadChoices()
+  assert.equal(requests.length, 0)
+  allowed = true
+  replies.push(config)
+  await archive.loadChoices()
+  assert.equal(requests.length, 1)
+  assert.ok(archive.choices.value?.locations.length)
+})
+
+test('explicit source namespaces survive archive draft roundtrip', () => {
+  const scoped = structuredClone(config)
+  scoped.rules.categories[0]!.catalog_provider = 'oem'
+  scoped.rules.overrides[0]!.provider = 'oem'
+  scoped.rules.overrides[0]!.product_id = 'CaseSensitive'
+  scoped.rules.overrides[0]!.model_no = ''
+  assert.deepEqual(archiveRules(archiveForm(scoped.rules), scoped.roots), scoped.rules)
+})
+
+test('import correlation uses server canonicalization for opaque other-source IDs', async t => {
+  const { requests, replies } = setup(t)
+  const auth = { ...gated('X-Manual-Token'), token: 'manual-fixture' }
+  replies.push({ ...versionedImport(), provider: 'oem', product_id: 'Canonical', requested_product_id: ' raw ' })
+  // The request is not a case-insensitive comparison: the backend explicitly
+  // confirms it normalized this exact ID.
+  const result = await importProviderDocument('oem', ' raw ', 'a', auth)
+  assert.equal(result.product_id, 'Canonical')
+  replies.push({ ...versionedImport(), provider: 'oem', product_id: 'canonical', requested_product_id: 'other' })
+  await assert.rejects(importProviderDocument('oem', ' raw ', 'a', auth), /导入响应无效/)
+  assert.equal(requests.length, 2)
+})

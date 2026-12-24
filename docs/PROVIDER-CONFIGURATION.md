@@ -24,7 +24,7 @@
 
 ## 归档与兼容
 
-- `archive` 是独立能力。插件必须明确实现 `validate_attachment_url()`（基础类默认拒绝；真实网络 I/O 要在每跳校验）、`archive_metadata()`、可选 `archive_class_levels()` 与历史路径钩子。通用层只接受源自己的附件 ID，重新列出后确认 URL，不从前端接受 URL。
+- `archive` 是独立能力。插件必须明确实现 `validate_attachment_url()`（基础类默认拒绝且不广告下载、导入能力；真实网络 I/O 要在每跳校验）、`archive_metadata()`、可选 `archive_class_levels()` 与历史路径钩子。归档插件不必实现旧固定布局的 import_paths；只有非归档固定布局适配器需要它。通用层只接受源自己的附件 ID，重新列出后确认 URL，不从前端接受 URL。
 - `classification=provider` 表示按当前附件数据源分类；旧值 `lcsc` 继续作为兼容值。预设分类每行的 `catalog_provider` 与 `catalog_ids` 联合限定来源，省略 provider **固定指向旧立创命名空间**，不是首个可用源；不同源可复用相同数值分类号。显式预设仍可手动选用。
 - 人工商品修正每行的 `provider` 与 `product_id` 联合匹配，省略依然仅绑定旧立创编号。只有立创 C 号兼容大小写，其他源 opaque ID 必须用其服务端返回的规范编号精确匹配。旧索引 `c_id` 永远只表示立创编号，不会被其他提供商的 C 开头编号污染。新源身份由 `source_bindings.json` 的 provider + external_id 表示。
 - `POST /api/admin/archive/directories` 可显式传 `provider` 以查询选定源分类，省略仍使用旧立创来源；原有管理员鉴权、路径约束不变。前端在已注册源间选择，不猜分类归属。默认旧命名空间写盘省略新增字段以便旧规则安全回滚；使用新来源/新 classification 值之前应备份规则，旧版本无法解析新语义。
