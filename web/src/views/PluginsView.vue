@@ -104,7 +104,7 @@ onScopeDispose(() => request?.abort())
           <template #footer>
             <n-space align="center" justify="space-between">
               <span class="rag-muted">启用状态 · 未主动探测网站</span>
-              <RouterLink v-if="plugin.capabilities.length" to="/providers" class="rag-link">
+              <RouterLink v-if="plugin.capabilities.length" :to="{ name: 'providers', query: { provider: plugin.name } }" class="rag-link">
                 打开数据源操作
               </RouterLink>
             </n-space>
