@@ -163,7 +163,7 @@ onBeforeRouteLeave(() => !hasDraft.value || window.confirm('有未保存的配�
       <ArchiveSettings @dirty="archiveDirty = $event" />
     </NTabPane>
     <NTabPane name="deployment" tab="部署与管理">
-      <NAlert type="info">部署状态由运行环境决定，不提供写入入口。只展示逻辑根名和凭据是否已配置，不显示物理路径、密钥或令牌。</NAlert>
+      <NAlert type="info">部署参数由运行环境决定；密钥和物理路径不在网页显示。服务管理操作位于下方。</NAlert>
       <dl v-if="payload?.deployment" class="deployment-status">
         <dt>索引模式</dt><dd>{{ payload.deployment.index_profile }}</dd>
         <dt>外部存储根</dt><dd>{{ payload.deployment.external_roots?.join('、') || '未知（请检查部署配置）' }}</dd>
