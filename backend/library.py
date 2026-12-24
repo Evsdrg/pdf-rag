@@ -8,7 +8,7 @@ import re
 import stat
 from pathlib import Path
 
-from . import config, doc_utils, index_profile
+from . import fs_compat, config, doc_utils, index_profile
 
 log = logging.getLogger("pdfrag.library")
 
@@ -70,6 +70,9 @@ def index_disk_usage(path: str | Path) -> tuple[int, int]:
 
 # ---------- 连接与表句柄(两侧共用) ----------
 
+# Windows may deny replacement while another process retains a Lance handle.
+# Retain materialized metadata, not long-lived native file handles, on this OS.
+_CACHE_INDEX_HANDLES = os.name != "nt"
 _DB_CACHE = None
 _TABLE_CACHE = None
 _TABLE_IDENTITY = None
@@ -88,7 +91,7 @@ def table_identity(table) -> str | None:
     version = int(table.version)
     for name in (f"{2**64 - 1 - version:020d}", str(version)):
         try:
-            manifest = Path(uri, "_versions", f"{name}.manifest")
+            manifest = fs_compat.local_path(uri) / "_versions" / f"{name}.manifest"
             st = manifest.stat()
         except (OSError, ValueError):
             continue
@@ -110,12 +113,14 @@ def get_db():
     global _DB_CACHE
     if not os.path.isdir(config.DB_PATH):
         return None
-    if _DB_CACHE is None:
+    if _DB_CACHE is None or not _CACHE_INDEX_HANDLES:
         import lancedb
         db = lancedb.connect(config.DB_PATH)
         if "chunks" in db_table_names(db):
+            if not _CACHE_INDEX_HANDLES:
+                return db
             _DB_CACHE = db
-    return _DB_CACHE
+    return _DB_CACHE if _CACHE_INDEX_HANDLES else None
 
 
 def db_table_names(db) -> list[str]:
@@ -136,6 +141,8 @@ def get_table():
         return None
     try:
         fresh = db.open_table("chunks")
+        if not _CACHE_INDEX_HANDLES:
+            return fresh
         identity = table_identity(fresh)
         if identity and identity == _TABLE_IDENTITY and _TABLE_CACHE is not None:
             return _TABLE_CACHE
@@ -289,7 +296,8 @@ def cached(key: str, table, produce, *, revision=None):
     if hit is not None and (identity or hit[0] is table) and hit[1] == signature:
         return hit[2]
     val = produce()
-    cache[key] = (table, signature, val)
+    if _CACHE_INDEX_HANDLES or identity:
+        cache[key] = (table if _CACHE_INDEX_HANDLES else None, signature, val)
     return val
 
 
@@ -403,8 +411,14 @@ def _arrow_bytes(table) -> int | None:
             (name, int(part.version), str(getattr(part, "uri", "") or "")) for name, part in parts))
     except Exception:
         return None
+    cache_owner = table
+    if not _CACHE_INDEX_HANDLES:
+        # Versions can be reused across independently replaced directories.
+        identities = (table_identity(table), *(table_identity(part) for _, part in parts))
+        cache_owner = identities if all(identities) else None
     cached = _ARROW_BYTES_CACHE
-    if cached is not None and cached[0] is table and cached[1] == versions:
+    if cached is not None and cached[1] == versions and (
+            cached[0] is table if _CACHE_INDEX_HANDLES else cache_owner is not None and cached[0] == cache_owner):
         return cached[2]
     try:
         total = _streamed_arrow_bytes(table)
@@ -412,7 +426,8 @@ def _arrow_bytes(table) -> int | None:
             total += _streamed_arrow_bytes(part)
     except Exception:
         return None
-    _ARROW_BYTES_CACHE = (table, versions, total)
+    if cache_owner is not None:
+        _ARROW_BYTES_CACHE = (cache_owner, versions, total)
     return total
 
 
@@ -511,7 +526,7 @@ def write_ingest_history(records: list[dict]) -> None:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        fs_compat.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 

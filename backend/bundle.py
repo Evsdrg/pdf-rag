@@ -21,6 +21,7 @@ import errno
 import hashlib
 import json
 import os
+import ntpath
 import re
 import shutil
 import stat
@@ -33,7 +34,7 @@ from pathlib import Path
 
 import zstandard as zstd
 
-from . import config, doc_utils, index_profile, library, provider_bindings
+from . import fs_compat, config, doc_utils, index_profile, library, provider_bindings
 
 BUNDLE_FORMAT = "pdf-rag-bundle"
 BUNDLE_VERSION = 1
@@ -324,7 +325,7 @@ def export_bundle(dest: Path, include_docs: bool = True, level: int = DEFAULT_LE
                     _tar_add_bytes(tar, SETTINGS_NAME, config.SETTINGS_FILE.read_bytes())
         _require_stable_index()
         size = tmp.stat().st_size
-        os.replace(tmp, dest)
+        fs_compat.replace(tmp, dest)
 
     return {
         "path": str(dest), "bytes": size, "missing_documents": missing, "warnings": warnings,
@@ -413,7 +414,8 @@ def _tar_add_bytes(tar: tarfile.TarFile, name: str, data: bytes):
 def _safe_members(tar: tarfile.TarFile):
     """非法成员不能静默丢弃,否则会把不完整的恢复当成成功。"""
     for m in tar:
-        if (m.name.startswith("/") or "\\" in m.name or ".." in Path(m.name).parts
+        if (m.name.startswith("/") or ntpath.splitdrive(m.name)[0] or "\\" in m.name
+                or ".." in Path(m.name).parts or (os.name == "nt" and fs_compat.is_windows_reserved(m.name))
                 or m.issym()):
             raise ValueError(f"包内成员路径无效: {m.name}")
         yield m
@@ -785,11 +787,11 @@ class _Restore:
         if old is None:
             self.undo.callback(target.unlink, missing_ok=True)
         else:
-            self.undo.callback(os.replace, old, target)
+            self.undo.callback(fs_compat.replace, old, target)
 
     def move(self, src: Path, dst: Path):
-        os.replace(src, dst)
-        self.undo.callback(os.replace, dst, src)
+        fs_compat.replace(src, dst)
+        self.undo.callback(fs_compat.replace, dst, src)
 
 
 def _publish_documents(tx: _Restore, pending: list[tuple[Path, Path]], say) -> None:
@@ -803,7 +805,7 @@ def _publish_documents(tx: _Restore, pending: list[tuple[Path, Path]], say) -> N
             os.fsync(output.fileno())
         staged.append((output.name, target, old))
     for i, (name, target, old) in enumerate(staged, 1):
-        os.replace(name, target)
+        fs_compat.replace(name, target)
         tx.track_file(target, old)
         if i % 20 == 1:
             say(f"还原文档 {i}/{len(staged)}")

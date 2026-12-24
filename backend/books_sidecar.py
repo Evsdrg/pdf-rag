@@ -11,7 +11,7 @@ import sqlite3
 import stat
 import tempfile
 
-from . import books
+from . import fs_compat, books
 
 
 class SidecarError(books.BooksError):
@@ -169,7 +169,7 @@ def build_sidecar(c, path, *, kind, schema_version):
                 os.link(tmp,p)
                 tmp.unlink()
             else:
-                os.replace(tmp,p)
+                fs_compat.replace(tmp,p)
     except (sqlite3.DatabaseError, OSError) as exc:
         raise SidecarError(f"sidecar build failed: {exc}") from exc
     finally:

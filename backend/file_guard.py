@@ -1,6 +1,7 @@
 """Short cross-process critical sections for local data and ingest handoff."""
 import errno
 import os
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -25,8 +26,17 @@ def file_guard(path: Path, *, blocking: bool = True):
             if os.name == "nt":
                 import msvcrt
                 handle.seek(0)
-                mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
-                msvcrt.locking(handle.fileno(), mode, 1)
+                # LK_LOCK alone retries for only about ten seconds, unlike a
+                # blocking flock. Use nonblocking attempts so Windows and
+                # POSIX serialize long bundle/config operations consistently.
+                while True:
+                    try:
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        if not blocking or exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                            raise
+                        time.sleep(0.05)
             else:
                 import fcntl
                 mode = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB

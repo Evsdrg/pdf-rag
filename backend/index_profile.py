@@ -4,7 +4,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from . import config
+from . import fs_compat, config
 
 MARKER = ".index-profile.json"
 LEXICAL_PENDING_SLUG = "fts-only"
@@ -63,7 +63,7 @@ def require_models(operation: str) -> None:
 def prepare_write(db) -> bool:
     """持入库锁。未标记非空库不能切为 FTS-only；不创建/删除任何向量表。"""
     from . import library, vecstore
-    root = Path(db.uri)
+    root = fs_compat.local_path(db.uri)
     marked = _marked(root)
     requested = _configured()
     if marked and requested == "full":
@@ -95,7 +95,7 @@ def prepare_write(db) -> bool:
                 f.flush()
                 os.fsync(f.fileno())
                 f.close()
-                os.replace(f.name, root / MARKER)
+                fs_compat.replace(f.name, root / MARKER)
             finally:
                 Path(f.name).unlink(missing_ok=True)
     return True

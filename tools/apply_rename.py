@@ -11,7 +11,7 @@
 安全约束:
 
 * 改名前记录每个文件的 sha256,改名后逐个校验内容未变
-* 生成逆序 `rollback.sh`,执行前先 `bash -n` 校验语法
+* 生成逆序 `rollback.py`（跨平台）和原有 `rollback.sh`（POSIX 下校验语法）
 * 目标已存在时跳过该条并报告,**不覆盖**
 * 只改文件名,不动目录结构与文件内容
 
@@ -25,6 +25,38 @@ import os
 import pathlib
 import subprocess
 import sys
+
+
+_PORTABLE_ROLLBACK = """# Portable rollback: run with Python, from any working directory.
+import hashlib
+import json
+import os
+from pathlib import Path
+
+manifest = json.loads(Path(__file__).with_name("rename-manifest.json").read_text(encoding="utf-8"))
+root = Path(manifest["root"]).resolve()
+skipped = 0
+for item in reversed(manifest["entries"]):
+    source = root / item["new"]
+    target = root / item["old"]
+    if (source.resolve() != source or target.resolve() != target
+            or not source.is_relative_to(root) or not target.is_relative_to(root)):
+        raise SystemExit("Rollback path escapes the manual root or uses an alias")
+    if not source.is_file() or target.exists():
+        skipped += 1
+        continue
+    with source.open("rb") as handle:
+        if hashlib.file_digest(handle, "sha256").hexdigest() != item["sha256"]:
+            raise SystemExit("Rollback source content changed: " + str(source))
+    # Windows rename refuses to overwrite. Unix hardlink then unlink also
+    # cannot overwrite; both paths are on the same manual filesystem.
+    if os.name == "nt":
+        os.rename(source, target)
+    else:
+        os.link(source, target)
+        source.unlink()
+print("ROLLBACK_DONE; skipped:", skipped)
+"""
 
 
 def sha256(path: pathlib.Path) -> str:
@@ -94,7 +126,11 @@ def main() -> int:
     script = backup / "rollback.sh"
     script.write_text("\n".join(rollback) + "\n", encoding="utf-8")
     os.chmod(script, 0o755)
-    subprocess.run(["bash", "-n", str(script)], check=True)
+    if os.name != "nt":
+        subprocess.run(["bash", "-n", str(script)], check=True)
+    portable = backup / "rollback.py"
+    portable.write_text(_PORTABLE_ROLLBACK, encoding="utf-8")
+    compile(_PORTABLE_ROLLBACK, str(portable), "exec")
     print(f"已生成清单与回滚脚本:{backup}")
 
     if not args.execute:

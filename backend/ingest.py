@@ -17,7 +17,7 @@ import httpx
 import lancedb
 import pyarrow as pa
 
-from . import config
+from . import fs_compat, config
 from . import doc_utils
 from . import ingest_lock
 from . import ingest_recovery
@@ -828,7 +828,7 @@ def write_state(state: dict):
         tmp = STATE_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False)
-        os.replace(tmp, STATE_FILE)
+        fs_compat.replace(tmp, STATE_FILE)
     except Exception:
         pass
 

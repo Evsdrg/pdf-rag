@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
-from . import config, doc_utils
+from . import fs_compat, config, doc_utils
 from .file_guard import data_guard
 
 Identifier = Annotated[str, StringConstraints(pattern=r'^[A-Za-z0-9_-]{1,48}$')]
@@ -259,4 +259,4 @@ def save(rules: Rules) -> None:
             tmp.flush()
             os.fsync(tmp.fileno())
             tmp.close()
-            os.replace(tmp.name, target)
+            fs_compat.replace(tmp.name, target)

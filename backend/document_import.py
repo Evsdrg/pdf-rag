@@ -110,6 +110,10 @@ def store_pdf(provider: str, product_id: str, model: str, data: bytes, sha256: s
                 if target.is_file() and provider_bindings.document_hashes(target)[1] == sha256:
                     return rel, False
                 continue
+            except OSError as exc:
+                if os.name != "nt":
+                    raise
+                raise ImportFailure(503, "外部手册目录无法原子发布文件；请使用支持硬链接的本地 NTFS 存储") from exc
         return rel, True
     raise ImportFailure(409, "目标文件名冲突，拒绝覆盖")
 

@@ -18,7 +18,7 @@ import sys
 import tempfile
 import unicodedata
 
-from . import books
+from . import fs_compat, books
 
 SCHEMA_VERSION = 1
 MAX_LEXICON_BYTES = 256 * 1024
@@ -434,7 +434,7 @@ def build(c, graph_path, lexicon_path, *, max_blocks=DEFAULT_MAX_BLOCKS,
             _validate_existing_target(c, p)
             # Same filesystem atomic file replacement; keep old graph if anything
             # above failed. No aux WAL files are used/published.
-            os.replace(tmp, p)
+            fs_compat.replace(tmp, p)
             return result
     except (sqlite3.DatabaseError, OSError, ValueError, TypeError) as exc:
         raise GraphError(f"graph build failed: {exc}") from exc

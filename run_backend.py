@@ -10,6 +10,9 @@ import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
+
+from dotenv import dotenv_values
 
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "backend.log")
 MAX_LOG_BYTES = 20 * 1024 * 1024
@@ -34,13 +37,25 @@ def _rotate_log_if_needed(path: str = LOG_FILE, max_bytes: int = MAX_LOG_BYTES,
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 _rotate_log_if_needed()
 logging.basicConfig(
-    filename=LOG_FILE, level=logging.INFO,
+    filename=LOG_FILE, level=logging.INFO, encoding="utf-8",
     format="%(asctime)s %(levelname)s %(message)s",
 )
 logger = logging.getLogger("run_backend")
 
-HOST = os.getenv("BACKEND_HOST", "127.0.0.1")  # 容器/局域网部署设 0.0.0.0
-PORT = int(os.getenv("BACKEND_PORT", "8100"))
+def binding(env_file: Path, environ=None) -> tuple[str, int]:
+    """Only read listener settings here; do not promote .env credentials into
+    the parent process environment. Explicit process env wins over the file.
+    """
+    values = dotenv_values(env_file)
+    env = os.environ if environ is None else environ
+    host = env.get("BACKEND_HOST", values.get("BACKEND_HOST")) or "127.0.0.1"
+    port = int(env.get("BACKEND_PORT", values.get("BACKEND_PORT")) or "8100")
+    if not 1 <= port <= 65535:
+        raise ValueError("BACKEND_PORT 必须为 1–65535")
+    return host, port
+
+
+HOST, PORT = binding(Path(__file__).resolve().with_name(".env"))
 RESTART_DELAY_SECONDS = 5
 # 端口等待上限:重启场景下旧实例正在退出,等待它释放端口而不是立刻放弃
 PORT_WAIT_SECONDS = 30
@@ -104,7 +119,9 @@ def main():
         try:
             # 通过环境变量告知子进程"我被守护监管",供 /api/admin/restart 判断
             # 重启该由守护完成还是自行派生守护
-            child_env = dict(os.environ, BACKEND_DAEMON_PID=str(os.getpid()))
+            child_env = dict(os.environ, BACKEND_DAEMON_PID=str(os.getpid()),
+                             BACKEND_HOST=HOST, BACKEND_PORT=str(PORT))
+            child_env.setdefault("PYTHONIOENCODING", "utf-8")
             proc = subprocess.Popen(
                 [sys.executable, "-m", "uvicorn", "backend.main:app",
                  "--host", HOST, "--port", str(PORT)],

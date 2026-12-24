@@ -160,7 +160,8 @@ class ApplyRenameTest(unittest.TestCase):
             self.assertEqual(len(manifest["entries"]), 1)
             self.assertEqual(renamed.read_bytes(), b"%PDF-1.4 fake")
 
-            subprocess.run(["bash", str(backup / "rollback.sh")],
+            self.assertTrue((backup / "rollback.sh").exists())
+            subprocess.run([sys.executable, str(backup / "rollback.py")],
                            check=True, capture_output=True)
             self.assertTrue(src.exists())
             self.assertFalse(renamed.exists())

@@ -28,12 +28,34 @@ def pid_alive(pid: int) -> bool:
         except OSError:
             return False
         return True
+    return _windows_pid_alive(pid)
+
+
+def _windows_pid_alive(pid: int) -> bool:
+    """Open an actual waitable process handle (64-bit safe); not merely a PID."""
     import ctypes
-    handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+    from ctypes import wintypes
+    if pid > 0xffffffff:
+        return False
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
     if not handle:
-        return ctypes.GetLastError() == 5
-    ctypes.windll.kernel32.CloseHandle(handle)
-    return True
+        # Invalid PID means no owner; access denial or an unexpected error
+        # cannot prove the process is dead. Never permit a second writer.
+        return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER
+    try:
+        # A terminated process may remain openable while another process holds
+        # its handle. Only WAIT_OBJECT_0 proves termination; fail closed on
+        # WAIT_FAILED or unknown states.
+        return kernel.WaitForSingleObject(handle, 0) != 0
+    finally:
+        kernel.CloseHandle(handle)
 
 
 def _pid(path: Path) -> int:

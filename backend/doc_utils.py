@@ -4,6 +4,7 @@
 使搜索/读页/书签三处接口对两种格式行为一致。
 """
 import json
+import ntpath
 import os
 import re
 import stat
@@ -11,7 +12,7 @@ from collections.abc import Iterable, Iterator
 from functools import lru_cache
 from pathlib import Path
 
-from . import config, index_profile
+from . import config, fs_compat, index_profile
 
 
 def resolve_under(root: str, rel: str) -> str:
@@ -24,9 +25,12 @@ def resolve_under(root: str, rel: str) -> str:
     归一后两种平台都按穿越拦截(fail-closed;本语料没有含反斜杠的文件名)。
     """
     rel = rel.replace("\\", "/")
+    if (rel.startswith("/") or ntpath.splitdrive(rel)[0] or "\x00" in rel
+            or (os.name == "nt" and fs_compat.is_windows_reserved(rel))):
+        raise FileNotFoundError(f"非法的库内相对路径: {rel}")
     root_real = os.path.realpath(root)
     full = os.path.realpath(os.path.join(root_real, rel))
-    if full != root_real and not full.startswith(root_real + os.sep):
+    if not fs_compat.contains_path(root_real, full):
         raise FileNotFoundError(f"路径越界: {rel}")
     return full
 
@@ -92,7 +96,8 @@ def external_prefix(root_id: str) -> str:
 
 def _check_relative(rel: str) -> None:
     if ("\x00" in rel or "\\" in rel or re.search(r"(?:^|/)[a-zA-Z]:", rel)
-            or any(part in ("", ".", "..") for part in rel.split("/"))):
+            or any(part in ("", ".", "..") for part in rel.split("/"))
+            or (os.name == "nt" and fs_compat.is_windows_reserved(rel))):
         raise FileNotFoundError("非法的库内相对路径")
 
 
@@ -185,9 +190,20 @@ def iter_pdfs(root: str, *, exclude: tuple[str, ...] = ()):
         if (directory == root and root == os.path.realpath(config.EXTERNAL_ROOT)
                 and any(name.casefold() == "@roots" for name in (*subdirs, *names))):
             raise ValueError(_RESERVED_EXTERNAL_ERROR)
-        subdirs[:] = [d for d in subdirs if d not in config.SKIP_DIRS and
-                      not any(os.path.commonpath((os.path.realpath(os.path.join(directory, d)), item)) == item
-                              for item in excluded)]
+        permitted = []
+        for name in subdirs:
+            if name in config.SKIP_DIRS:
+                continue
+            child = os.path.join(directory, name)
+            if any(fs_compat.contains_path(item, os.path.realpath(child)) for item in excluded):
+                continue
+            # A Windows junction is not necessarily classified as a symlink by
+            # os.walk. Reject the scan rather than silently treating an old
+            # indexed subtree as deleted or traversing outside its source root.
+            if os.path.isjunction(child):
+                raise ValueError("手册目录包含 junction，拒绝扫描；请配置独立存储根")
+            permitted.append(name)
+        subdirs[:] = permitted
         for name in names:
             if not name.lower().endswith((".pdf", *MD_SUFFIXES)):
                 continue

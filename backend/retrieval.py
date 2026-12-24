@@ -523,7 +523,8 @@ class _LocalTable:
 
 
 def _table_key(table):
-    return library.table_identity(table) or _LocalTable(table)
+    return library.table_identity(table) or (
+        _LocalTable(table) if library._CACHE_INDEX_HANDLES else object())
 
 
 _REQUEST_PARTITIONS = contextvars.ContextVar("pdfrag_vector_partitions", default=None)

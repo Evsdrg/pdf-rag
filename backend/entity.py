@@ -25,7 +25,7 @@ MAX_INDEX_ROWS = 200_000
 MAX_INDEX_BYTES = 512_000_000
 MAX_INDEX_LINKS = 4_000_000
 
-from . import library
+from . import fs_compat, library
 from .query_lex import evidence_slots, extract_entities
 
 _WEIGHTS = {"model": 6, "symbol": 3, "interface": 2, "parameter": 2, "value": 1}
@@ -140,7 +140,7 @@ def _save_snapshot(index: EntityIndex, fingerprint: str | None) -> None:
             pickle.dump(payload, handle, protocol=pickle.HIGHEST_PROTOCOL)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        fs_compat.replace(tmp, path)
     except Exception:
         # 快照是纯加速手段:磁盘满、只读挂载、权限不足都不能影响检索本身。
         try:
@@ -205,25 +205,31 @@ def _cached_index(table) -> tuple[EntityIndex, bool, str, float]:
     # 一次只保留一份实体索引;同版本首批并发查询共享一次冷建。
     with _LOCK:
         version = int(table.version)
-        if _CACHE and _CACHE[0] is table and _CACHE[1] == version:
+        fingerprint = None if library._CACHE_INDEX_HANDLES else library.table_identity(table)
+        owner = table if library._CACHE_INDEX_HANDLES else fingerprint
+        def matches(record):
+            return record and owner is not None and record[1] == version and (
+                record[0] is owner if library._CACHE_INDEX_HANDLES else record[0] == owner)
+        if matches(_CACHE):
             return _CACHE[2], True, "memory", (time.perf_counter() - started) * 1000
-        if _LIMIT_FAILURE and _LIMIT_FAILURE[0] is table and _LIMIT_FAILURE[1] == version:
+        if matches(_LIMIT_FAILURE):
             raise IndexLimitError(_LIMIT_FAILURE[2])
         _CACHE = None
         # 冷建可能持续数十秒,不能在写入时才取身份、误把旧索引标成新库。
-        fingerprint = library.table_identity(table)
+        if library._CACHE_INDEX_HANDLES:
+            fingerprint = library.table_identity(table)
         snapshot = _load_snapshot(version, fingerprint)
         if snapshot is not None:
-            _CACHE = (table, version, snapshot)
+            _CACHE = (owner, version, snapshot)
             _LIMIT_FAILURE = None
             _release_heap()
             return snapshot, True, "snapshot", (time.perf_counter() - started) * 1000
         try:
             index = build(table)
         except IndexLimitError as error:
-            _LIMIT_FAILURE = (table, version, str(error))
+            _LIMIT_FAILURE = (owner, version, str(error))
             raise
-        _CACHE = (table, version, index)
+        _CACHE = (owner, version, index)
         _LIMIT_FAILURE = None
         try:
             _save_snapshot(index, fingerprint)
@@ -240,7 +246,9 @@ def get_index(table) -> EntityIndex:
 def index_for(table) -> EntityIndex | None:
     with _LOCK:
         cached = _CACHE
-    return cached[2] if cached and cached[0] is table and cached[1] == int(table.version) else None
+    owner = table if library._CACHE_INDEX_HANDLES else library.table_identity(table)
+    return cached[2] if cached and owner is not None and cached[1] == int(table.version) and (
+        cached[0] is owner if library._CACHE_INDEX_HANDLES else cached[0] == owner) else None
 
 
 def reset_cache(clear_snapshot: bool = False) -> None:

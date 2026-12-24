@@ -10,14 +10,14 @@ from pathlib import Path
 import lancedb
 import pyarrow as pa
 
-from . import library, vecstore
+from . import fs_compat, library, vecstore
 
 
 class Pending:
     """每个模型只记录已开始跨表写入、尚未确认的文件,不把部分覆盖当故障。"""
 
     def __init__(self, db, slug: str):
-        self.path = Path(db.uri) / f"{library.INGEST_PENDING_PREFIX}{slug}.json"
+        self.path = fs_compat.local_path(db.uri) / f"{library.INGEST_PENDING_PREFIX}{slug}.json"
         try:
             items = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -40,7 +40,7 @@ class Pending:
                 tmp.flush()
                 os.fsync(tmp.fileno())
                 tmp.close()
-                os.replace(tmp.name, self.path)
+                fs_compat.replace(tmp.name, self.path)
         self.files = files
 
 
@@ -96,7 +96,7 @@ _WORK = library.INGEST_REBUILD_DIR
 
 def recover(db) -> None:
     """上次进程若在切换途中退出,下次持锁启动时恢复原表。回滚本身可重入。"""
-    root = Path(db.uri)
+    root = fs_compat.local_path(db.uri)
     work = root / _WORK
     if not work.exists():
         return
@@ -107,9 +107,9 @@ def recover(db) -> None:
                 raise ValueError(f"未知重建恢复项: {backup.name}")
             live = root / backup.name
             if live.exists():
-                os.replace(live, work / "new" / backup.name)
+                fs_compat.replace(live, work / "new" / backup.name)
             if backup.is_dir():
-                os.replace(backup, live)
+                fs_compat.replace(backup, live)
             else:  # 新建的表原本不存在,切换前仅留下一个空文件。
                 backup.unlink()
     shutil.rmtree(work)
@@ -133,7 +133,7 @@ def copy_orphans(previous, target, main_uids: set[str]) -> int:
 @contextmanager
 def rebuild_stage(db, estimated_bytes: int, *, include_meta: bool):
     """只替换在暂存区构建的表，供文档重建和单分区重算共用。"""
-    root = Path(db.uri)
+    root = fs_compat.local_path(db.uri)
     # 为压缩、索引预留另一份空间。实际 ENOSPC 也只影响暂存区。
     if shutil.disk_usage(root).free < 2 * estimated_bytes + 8 * 1024 * 1024:
         raise OSError("可用磁盘空间不足以同盘重建索引")
@@ -152,11 +152,11 @@ def rebuild_stage(db, estimated_bytes: int, *, include_meta: bool):
             live = root / f"{name}.lance"
             backup = old / live.name
             if live.exists():
-                os.replace(live, backup)
+                fs_compat.replace(live, backup)
             else:
                 backup.touch()
-            os.replace(work / "new" / live.name, live)
+            fs_compat.replace(work / "new" / live.name, live)
         # 目录改名是提交点。此后即便进程退出,下次也只清理备份,不再回滚。
-        os.replace(old, work / "retired")
+        fs_compat.replace(old, work / "retired")
     finally:
         recover(db)

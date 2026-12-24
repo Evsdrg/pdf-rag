@@ -7,7 +7,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from . import config, doc_utils, library
+from . import fs_compat, config, doc_utils, library
 from .file_guard import file_guard
 
 _FORMAT_VERSION = 1
@@ -60,7 +60,7 @@ def _write(value: dict) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(name, path)
+        fs_compat.replace(name, path)
     finally:
         try:
             os.unlink(name)
