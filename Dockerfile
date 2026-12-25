@@ -2,11 +2,13 @@
 # 配置和运行数据由 Compose 挂载，构建上下文由 .dockerignore 限定。
 FROM python:3.14-slim
 
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+
 # 中文路径/文件名必需:slim 默认 POSIX locale 会让文件系统编码退化为 ASCII
 ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     PYTHONUNBUFFERED=1 \
-    PIP_INDEX_URL=https://mirrors.cernet.edu.cn/pypi/web/simple
+    PIP_INDEX_URL=${PIP_INDEX_URL}
 
 WORKDIR /app
 
