@@ -176,7 +176,7 @@ def classify_words(rest: str, directory: str) -> tuple[list[str], list[str]]:
                 remainder = remainder.replace(vendor, "")
             if remainder:
                 described.append(remainder)
-        elif upper in CATEGORY_ORDER and pathlib.Path(directory).name == "02_存储":
+        elif upper in CATEGORY_ORDER and pathlib.PurePosixPath(directory).name == "02_存储":
             if upper not in found:
                 found.append(upper)
         elif token:
@@ -187,8 +187,8 @@ def classify_words(rest: str, directory: str) -> tuple[list[str], list[str]]:
         if ordered == ["NOR"]:
             ordered = ["NOR", "FLASH"]
         merged.append("+".join(ordered))
-    elif pathlib.Path(directory).name in DIR_CATEGORY:
-        merged.append(DIR_CATEGORY[pathlib.Path(directory).name])
+    elif pathlib.PurePosixPath(directory).name in DIR_CATEGORY:
+        merged.append(DIR_CATEGORY[pathlib.PurePosixPath(directory).name])
     return merged, described
 
 
@@ -214,10 +214,10 @@ def needs_rename(stem: str) -> bool:
 
 
 def plan_one(rel: str) -> tuple[str, str] | None:
-    path = pathlib.Path(rel)
+    path = pathlib.PurePosixPath(rel)
     directory, filename = str(path.parent), path.name
     if rel in MANUAL_OVERRIDES:
-        return rel, str(pathlib.Path(directory) / MANUAL_OVERRIDES[rel])
+        return rel, str(pathlib.PurePosixPath(directory) / MANUAL_OVERRIDES[rel])
     stem, suffix = filename.rsplit(".", 1)
     suffix = "." + suffix
 
@@ -235,7 +235,7 @@ def plan_one(rel: str) -> tuple[str, str] | None:
         vendor, topic, kind = GENERIC_META[filename]
         _, version = split_version(stem)
         new_stem = f"{vendor}_{topic}_{kind}" + (f"_{version}" if version else "")
-        return rel, str(pathlib.Path(directory) / (new_stem + suffix))
+        return rel, str(pathlib.PurePosixPath(directory) / (new_stem + suffix))
     if not model:
         return None
 
@@ -283,7 +283,7 @@ def plan_one(rel: str) -> tuple[str, str] | None:
     # 只差一个分隔符(- vs _)不改:收益低却要重跑索引
     if new_stem.replace("_", "-") == stem.replace("_", "-") or new_stem == stem:
         return None
-    return rel, str(pathlib.Path(directory) / (new_stem + suffix))
+    return rel, str(pathlib.PurePosixPath(directory) / (new_stem + suffix))
 
 
 def collect(root: pathlib.Path) -> list[str]:

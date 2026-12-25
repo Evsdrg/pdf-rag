@@ -1,6 +1,5 @@
 """有界列表、章节和跨页续读的离线回归。"""
 import json
-import socket
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import pymupdf as fitz
 from backend import agent_api, agent_documents, agent_paging, config, library
-from tests.fixtures import override_config
+from tests.fixtures import offline_network, override_config
 
 
 class PagingTest(unittest.TestCase):
@@ -20,9 +19,7 @@ class PagingTest(unittest.TestCase):
             patcher = patch.object(config, target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        patcher = patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden"))
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.enterContext(offline_network("network forbidden"))
         agent_documents.clear_cache()
         self.addCleanup(agent_documents.clear_cache)
 

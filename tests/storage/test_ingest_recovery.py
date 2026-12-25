@@ -211,7 +211,7 @@ class IngestRecoveryTest(unittest.TestCase):
         failed = []
 
         def fail_once(src, dst):
-            if Path(dst) == self.db_path / "chunks.lance" and not failed:
+            if Path(dst).resolve() == (self.db_path / "chunks.lance").resolve() and not failed:
                 failed.append(True)
                 raise OSError("publish failed")
             return replace(src, dst)
@@ -368,7 +368,7 @@ class IngestRecoveryTest(unittest.TestCase):
         replace = os.replace
 
         def stop_at_main(src, dst):
-            if Path(dst) == self.db_path / "chunks.lance":
+            if Path(dst).resolve() == (self.db_path / "chunks.lance").resolve():
                 raise KeyboardInterrupt
             return replace(src, dst)
 

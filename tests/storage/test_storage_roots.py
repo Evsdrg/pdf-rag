@@ -2,7 +2,6 @@
 import hashlib
 import json
 import os
-import socket
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -25,7 +24,7 @@ from backend import (
     scope,
     vecstore,
 )
-from tests.fixtures import integration
+from tests.fixtures import integration, offline_network
 
 
 @integration
@@ -44,7 +43,7 @@ class StorageRootsTest(unittest.TestCase):
                                    embed_workers=1, ocr_min_chars=0, min_chars_per_page=0))
         self.enterContext(patch.multiple(ingest, STATE_FILE=str(self.root / "state.json"),
                                          LOCK_FILE=str(self.root / "ingest.lock")))
-        self.enterContext(patch.object(socket.socket, "connect", side_effect=AssertionError("no network")))
+        self.enterContext(offline_network("no network"))
         self.enterContext(patch.object(ingest, "ProcessPoolExecutor", side_effect=lambda n, **_: ThreadPoolExecutor(n)))
         self.enterContext(patch.object(ingest.ocr_queue, "OCRPool"))
         self.enterContext(patch.object(ingest, "_new_client", side_effect=AssertionError("no model")))
@@ -73,16 +72,18 @@ class StorageRootsTest(unittest.TestCase):
         return {name: db.open_table(name).version for name in library.db_table_names(db)}
 
     def test_mapping_and_reserved_namespace(self):
-        self.assertEqual(doc_utils.source_roots(), (str(self.internal), str(self.default)))
-        self.assertEqual(doc_utils.external_roots(), {"default": str(self.default), "lab": str(self.lab)})
+        self.assertEqual(doc_utils.source_roots(),
+                         (os.path.realpath(self.internal), os.path.realpath(self.default)))
+        self.assertEqual(doc_utils.external_roots(),
+                         {"default": str(self.default.resolve()), "lab": str(self.lab.resolve())})
         for key, root, prefix in (("default", self.default, "external/"), ("lab", self.lab, "external/@roots/lab/")):
             rel = "user/分类/same.pdf"
             logical = prefix + rel
             self.assertEqual(doc_utils.external_prefix(key), prefix)
             self.assertEqual(doc_utils.external_parts(logical), (key, rel))
-            self.assertEqual(Path(doc_utils.resolve_source(logical.replace("/", "\\"))), root / rel)
+            self.assertEqual(Path(doc_utils.resolve_source(logical.replace("/", "\\"))), (root / rel).resolve())
             self.assertEqual(doc_utils.source_relative(root, root / rel, external=True), logical)
-            self.assertEqual(ingest.source_root(logical), str(root))
+            self.assertEqual(ingest.source_root(logical), str(root.resolve()))
         for rel in ("ordinary.pdf", "external", "external/", "external/@roots", "external/@roots/lab",
                     "external/@roots/default/x.pdf", "external/@roots/absent/x.pdf", "external/@roots//x.pdf",
                     "external/@roots/lab/../x.pdf", "external/@roots/lab/C:/x.pdf", "external/./@roots/lab/x.pdf",
@@ -299,7 +300,8 @@ class StorageRootsTest(unittest.TestCase):
             self.assertEqual((status["source_status"], status["indexed_files"]), ("unavailable", 3))
             self.assertEqual(status["warnings"][0]["code"], "SOURCE_UNAVAILABLE")
         access = os.access
-        with patch.object(os, "access", side_effect=lambda path, mode: Path(path) != self.lab and access(path, mode)):
+        with patch.object(os, "access", side_effect=lambda path, mode: (
+                Path(path).resolve() != self.lab.resolve() and access(path, mode))):
             assert_preserved()
         self.lab.rename(self.root / "offline")
         assert_preserved()

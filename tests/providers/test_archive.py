@@ -3,7 +3,6 @@ import asyncio
 import hashlib
 import json
 import secrets
-import socket
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -17,7 +16,7 @@ from fastapi.testclient import TestClient
 from fastmcp import Client
 from pydantic import ValidationError
 import server
-from tests.fixtures import symlink_or_skip
+from tests.fixtures import offline_network, symlink_or_skip
 from backend import (
     agent_api,
     agent_documents,
@@ -134,7 +133,7 @@ class IngestSchedulingTest(unittest.TestCase):
         self.enterContext(patch.object(library, 'get_table', return_value=None))
         self.enterContext(patch.object(provider_service, '_REGISTRY', ProviderRegistry([
             LCSCProvider(enabled=False)])))
-        self.enterContext(patch.object(socket.socket, 'connect', side_effect=AssertionError('offline')))
+        self.enterContext(offline_network('offline'))
         simulated_pid = 987654321
         process = SimpleNamespace(pid=simulated_pid, wait=lambda: 0)
         launch = self.enterContext(patch.object(ingest_lock.subprocess, 'Popen', return_value=process))
@@ -195,7 +194,7 @@ class ArchiveIntegrationTest(unittest.TestCase):
                                          EXTERNAL_ROOTS_JSON=json.dumps({'lab': str(self.lab)}),
                                          DB_PATH=str(root / 'index'), SETTINGS_FILE=root / 'data/settings.json',
                                          ADMIN_TOKEN=secrets.token_hex(16), _loaded=False, _overrides={}))
-        self.enterContext(patch.object(socket.socket, 'connect', side_effect=AssertionError('offline')))
+        self.enterContext(offline_network('offline'))
         self.enterContext(patch.object(ingest_lock, 'busy', return_value=''))
         self.enterContext(patch.object(ingest, 'STATE_FILE', str(root / 'state.json')))
         self.enterContext(patch.object(ingest, 'ProcessPoolExecutor', side_effect=lambda n, **_: ThreadPoolExecutor(n)))

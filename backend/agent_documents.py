@@ -1,13 +1,12 @@
 """按需文档读取、章节导航与有界续读;不改变索引中的页号或块标识。"""
 import copy
 import hashlib
+import os
 import re
 import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
-
-import pymupdf as fitz
 
 from . import config, doc_utils, fs_compat, index_profile, library
 from .agent_paging import (MAX_RESPONSE_BYTES, bounded_items, decode_cursor,
@@ -119,7 +118,14 @@ class Reader:
                 self.md = _cached((self.revision, "md"), lambda: doc_utils.md_pages(self.full))
                 self.total = len(self.md)
             else:
-                self.doc = fitz.open(self.full)
+                if os.name == "nt":
+                    # Windows cannot replace a file while PyMuPDF holds its
+                    # handle, so read the bytes once and release the source.
+                    with open(self.full, "rb") as stream:
+                        data = stream.read()
+                    self.doc = doc_utils.open_pdf_bytes(data)
+                else:
+                    self.doc = doc_utils.open_pdf(self.full)
                 if self.doc.needs_pass:
                     raise library.LibraryError("文档已加密,无法读取", code="DOCUMENT_ENCRYPTED")
                 self.total = len(self.doc)

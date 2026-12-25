@@ -35,7 +35,7 @@ from backend import (
     provider_service,
     retrieval,
 )
-from tests.fixtures import integration
+from tests.fixtures import integration, offline_network
 
 
 # manufacturer
@@ -47,7 +47,7 @@ def answers(*addresses):
 
 class ManufacturerTest(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.object(socket.socket, 'connect', side_effect=AssertionError('offline')))
+        self.enterContext(offline_network('offline'))
         self.lookup = self.enterContext(patch.object(socket, 'getaddrinfo', return_value=answers('1.1.1.1')))
         self.send = self.enterContext(patch.object(httpx.HTTPTransport, 'handle_request'))
         self.url = 'https://vendor.example/get?file=manual%20v2#page=1'
@@ -169,7 +169,7 @@ class ManufacturerScopeTest(unittest.TestCase):
         cls.enterClassContext(patch.multiple(config, PDF_ROOT=str(root / "docs"), DB_PATH=str(root / "db"),
                                              EXTERNAL_ROOT=str(root / "ext"), SETTINGS_FILE=root / "settings.json",
                                              LCSC_ENABLED=False))
-        cls.enterClassContext(patch.object(socket.socket, "connect", side_effect=AssertionError("禁止联网")))
+        cls.enterClassContext(offline_network("禁止联网"))
         cls.enterClassContext(patch.object(retrieval, "_post_retry", side_effect=AssertionError("禁止请求模型")))
         cls.enterClassContext(patch.object(provider_service, "search", side_effect=AssertionError("禁止商城搜索")))
         for reset in (library.reset_table, agent_grep.clear_cache, agent_documents.clear_cache, retrieval.reset_cache):

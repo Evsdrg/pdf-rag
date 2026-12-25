@@ -6,6 +6,7 @@ import math
 import os
 import re
 import stat
+import weakref
 from pathlib import Path
 
 from . import fs_compat, config, doc_utils, index_profile
@@ -73,6 +74,46 @@ def index_disk_usage(path: str | Path) -> tuple[int, int]:
 # Windows may deny replacement while another process retains a Lance handle.
 # Retain materialized metadata, not long-lived native file handles, on this OS.
 _CACHE_INDEX_HANDLES = os.name != "nt"
+
+
+class LocalTableKey:
+    """Identity key for a table without a stable manifest fingerprint.
+
+    Same live object and version compare equal; different objects never do.
+    Real Lance tables are weak-referenced so cache keys cannot keep native
+    handles alive and block index replacement on Windows.
+    """
+    __slots__ = ("_id", "_ref", "_strong", "version")
+
+    def __init__(self, table):
+        self._id = id(table)
+        self.version = getattr(table, "version", None)
+        try:
+            self._ref = weakref.ref(table)
+            self._strong = None
+        except TypeError:
+            self._ref = None
+            self._strong = table
+
+    def _target(self):
+        return self._strong if self._ref is None else self._ref()
+
+    def __hash__(self):
+        return hash((self._id, self.version))
+
+    def __eq__(self, other):
+        if not isinstance(other, LocalTableKey) or self._id != other._id or self.version != other.version:
+            return False
+        target = self._target()
+        return target is not None and target is other._target()
+
+
+def table_key(table):
+    """Stable cache key: manifest identity when available, else object identity."""
+    identity = table_identity(table)
+    return identity if identity is not None else LocalTableKey(table)
+
+
 _DB_CACHE = None
 _TABLE_CACHE = None
 _TABLE_IDENTITY = None

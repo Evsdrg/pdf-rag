@@ -4,7 +4,7 @@ import math
 
 import pymupdf as fitz
 
-from . import agent_documents, library
+from . import agent_documents, doc_utils, library
 
 MAX_IMAGE_BYTES = 2_000_000
 
@@ -21,7 +21,7 @@ def _render(file: str, page: int, clip: list[float] | None = None, max_size: int
     if expected_md5:
         revision = agent_documents.revision(full)
         digest = agent_documents.verify_source(full, expected_md5, revision)
-    with fitz.open(full) as doc:
+    with doc_utils.open_pdf(full) as doc:
         if doc.needs_pass:
             raise library.LibraryError("文档已加密,无法渲染", code="DOCUMENT_ENCRYPTED")
         if page > len(doc):

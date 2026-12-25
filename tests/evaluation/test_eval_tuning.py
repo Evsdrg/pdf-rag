@@ -3,14 +3,13 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
-import socket
 import tempfile
 import unittest
 from unittest.mock import patch
 import lancedb
 import eval_retrieval
 from backend import config, ingest, retrieval
-from tests.fixtures import integration
+from tests.fixtures import integration, offline_network
 
 
 @integration
@@ -30,7 +29,7 @@ class EvalTuningTest(unittest.TestCase):
         ingest.ensure_fts_index(self.table)
         self.enterContext(patch.object(eval_retrieval, 'load_queries', return_value=[
             dict(query='supply voltage', expect=[row['file']], must_contain=['2.75 V'])]))
-        self.network = self.enterContext(patch.object(socket.socket, 'connect', side_effect=AssertionError('offline')))
+        self.network = self.enterContext(offline_network('offline'))
         self.http = self.enterContext(patch.object(retrieval, '_post_retry', side_effect=AssertionError('offline')))
         self.render = retrieval._build_results
         self.enterContext(redirect_stdout(io.StringIO()))
@@ -39,7 +38,7 @@ class EvalTuningTest(unittest.TestCase):
 
     def tearDown(self):
         self.http.assert_not_called()
-        self.network.assert_not_called()
+        self.assertEqual(self.network, [])
         self.assertIs(retrieval._build_results, self.render)
         self.assertEqual(config.current_overrides(), self.settings)
         self.assertEqual(config.SETTINGS_FILE.read_bytes(), self.original)

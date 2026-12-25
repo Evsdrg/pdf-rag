@@ -1,10 +1,59 @@
 """测试公共设施:配置覆盖的临时生效与还原。"""
 import contextlib
 import os
+import socket
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from backend import config
+
+
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def is_loopback(address) -> bool:
+    """Whether a socket address targets the local loopback interface."""
+    return (isinstance(address, tuple) and bool(address)
+            and str(address[0]).strip("[]").lower() in LOOPBACK_HOSTS)
+
+
+@contextlib.contextmanager
+def offline_network(message="network forbidden"):
+    """Fail outbound connections while allowing loopback socketpairs.
+
+    Windows asyncio's ProactorEventLoop implements its self-pipe with
+    socket.socketpair(), which falls back to a loopback TCP connection there.
+    Rejecting that connection breaks TestClient, asyncio.run and lancedb on
+    Windows, so only non-loopback destinations are denied.
+    """
+    denied = []
+    real_connect = socket.socket.connect
+    real_connect_ex = socket.socket.connect_ex
+    real_create_connection = socket.create_connection
+
+    def guarded_connect(sock, address, *args, **kwargs):
+        if is_loopback(address):
+            return real_connect(sock, address, *args, **kwargs)
+        denied.append(address)
+        raise AssertionError(message)
+
+    def guarded_connect_ex(sock, address, *args, **kwargs):
+        if is_loopback(address):
+            return real_connect_ex(sock, address, *args, **kwargs)
+        denied.append(address)
+        raise AssertionError(message)
+
+    def guarded_create_connection(address, *args, **kwargs):
+        if is_loopback(address):
+            return real_create_connection(address, *args, **kwargs)
+        denied.append(address)
+        raise AssertionError(message)
+
+    with patch.object(socket.socket, "connect", guarded_connect), \
+            patch.object(socket.socket, "connect_ex", guarded_connect_ex), \
+            patch.object(socket, "create_connection", guarded_create_connection):
+        yield denied
 
 
 @contextlib.contextmanager

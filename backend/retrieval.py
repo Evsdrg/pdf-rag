@@ -508,23 +508,8 @@ def _hydrate(main_table, uids: list[str]) -> dict[str, dict]:
     return {r["uid"]: r for r in rows}
 
 
-class _LocalTable:
-    """没有稳定清单身份时仅复用同一进程内的同一对象,包括不可哈希的替身。"""
-    def __init__(self, table):
-        self.table = table
-        self.version = getattr(table, "version", None)
-
-    def __hash__(self):
-        return hash((id(self.table), self.version))
-
-    def __eq__(self, other):
-        return (isinstance(other, _LocalTable) and self.table is other.table
-                and self.version == other.version)
-
-
 def _table_key(table):
-    return library.table_identity(table) or (
-        _LocalTable(table) if library._CACHE_INDEX_HANDLES else object())
+    return library.table_key(table)
 
 
 _REQUEST_PARTITIONS = contextvars.ContextVar("pdfrag_vector_partitions", default=None)

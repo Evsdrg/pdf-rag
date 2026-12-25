@@ -39,7 +39,7 @@ from backend.providers import (
     manufacturer,
 )
 from backend.providers.lcsc import LCSCAttachment
-from tests.fixtures import override_config
+from tests.fixtures import override_config, offline_network
 from tests.fixtures import integration
 
 
@@ -55,8 +55,8 @@ class ExternalSourceTest(unittest.TestCase):
         self.external.mkdir(parents=True)
         self.settings = self.root / "data" / "settings.json"
         self.settings.parent.mkdir(parents=True, exist_ok=True)
+        self.network = self.enterContext(offline_network("network forbidden"))
         self.patchers = [
-            patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")),
             patch.object(config, "DB_PATH", str(self.root / "index.lance")),
             patch.object(ingest, "STATE_FILE", str(self.root / "run_state.json")),
             patch.object(ingest_lock, "LOCK_FILE", self.root / "ingest.lock"),
@@ -77,7 +77,7 @@ class ExternalSourceTest(unittest.TestCase):
         manual = self.external / "lcsc" / "C123" / "manual.pdf"
         manual.parent.mkdir(parents=True)
         manual.write_bytes(b"fixture")
-        self.assertEqual(Path(doc_utils.resolve_source("external/lcsc/C123/manual.pdf")), manual)
+        self.assertEqual(Path(doc_utils.resolve_source("external/lcsc/C123/manual.pdf")), manual.resolve())
         with self.assertRaises(FileNotFoundError):
             doc_utils.resolve_source("external/../../etc/passwd")
         with self.assertRaises(FileNotFoundError):
@@ -642,6 +642,7 @@ class ExternalSourceTest(unittest.TestCase):
         attachment = {"url": "https://atta.szlcsc.com/d.pdf", "name": "d.pdf"}
         table = SimpleNamespace(version=1)
         with patch.object(library, "get_table", return_value=table), \
+             patch.object(library, "table_identity", return_value="fixture"), \
              patch.object(library, "scan_columns", return_value=rows) as scan, \
              patch.object(ingest_lock, "busy", return_value=""), \
              patch.object(ingest_lock, "spawn") as spawn, \

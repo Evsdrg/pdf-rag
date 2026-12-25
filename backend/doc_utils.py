@@ -15,6 +15,53 @@ from pathlib import Path
 from . import config, fs_compat, index_profile
 
 
+def _clear_exception_frames(error) -> None:
+    """Drop references held by an exception traceback before re-raising.
+
+    PyMuPDF keeps the failed document stream in its traceback frames; on
+    Windows that leaves the source file locked until the exception is freed.
+    """
+    seen = set()
+    stack = [error]
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        stack.append(current.__context__)
+        stack.append(current.__cause__)
+        tb = current.__traceback__
+        while tb is not None:
+            try:
+                tb.tb_frame.clear()
+            except RuntimeError:
+                pass
+            tb = tb.tb_next
+        current.__traceback__ = None
+        current.__context__ = None
+        current.__cause__ = None
+
+
+def open_pdf(path):
+    """Open a PDF path without leaking its handle when PyMuPDF rejects it."""
+    import pymupdf
+    try:
+        return pymupdf.open(str(path))
+    except Exception as error:
+        _clear_exception_frames(error)
+        raise
+
+
+def open_pdf_bytes(data: bytes):
+    """Open PDF bytes in memory, so the source file is not locked on Windows."""
+    import pymupdf
+    try:
+        return pymupdf.open(stream=data, filetype="pdf")
+    except Exception as error:
+        _clear_exception_frames(error)
+        raise
+
+
 def resolve_under(root: str, rel: str) -> str:
     """把客户端传入的相对路径解析到 root 之下,越界抛 FileNotFoundError。
 

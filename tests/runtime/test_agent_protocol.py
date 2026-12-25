@@ -1,7 +1,6 @@
 """MCP/REST 的关键读取、错误和图片链路;使用隔离文档夹具。"""
 import asyncio
 import json
-import socket
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,7 +11,7 @@ from fastapi import FastAPI, Response
 from fastapi.testclient import TestClient
 from fastmcp import Client
 from backend import agent_api, agent_routes, config, doc_utils
-from tests.fixtures import override_config
+from tests.fixtures import offline_network, override_config
 import server
 from tests.fixtures import integration
 
@@ -26,9 +25,7 @@ class ProtocolTest(unittest.TestCase):
         self.root_patch = patch.object(config, "PDF_ROOT", str(self.root))
         self.root_patch.start()
         self.addCleanup(self.root_patch.stop)
-        self.network = patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden"))
-        self.network.start()
-        self.addCleanup(self.network.stop)
+        self.network = self.enterContext(offline_network("network forbidden"))
         (self.root / "guide.md").write_text("# Introduction\nAlpha\n# Commands\nBeta", encoding="utf-8")
         app = FastAPI()
         app.include_router(agent_routes.router)
