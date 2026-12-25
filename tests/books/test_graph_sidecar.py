@@ -11,8 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from backend import books, graph_sidecar as graph
-from tests.fixtures import requires_books_source
-from tests.fixtures import integration
+from tests.fixtures import integration, offline_network, requires_books_source
 
 
 @integration
@@ -270,8 +269,7 @@ class GraphTests(unittest.TestCase):
         self.assertTrue(json.loads(on.stdout)["graph"]["enabled"])
         off=subprocess.run(prefix+["search","blue comet","--graph","off","--root","a"],capture_output=True,text=True,check=True)
         self.assertEqual(json.loads(off.stdout),books.search(self.c,"blue comet",root_id="a"))
-        with patch("socket.create_connection",side_effect=AssertionError("network forbidden")), \
-                patch("socket.socket.connect",side_effect=AssertionError("network forbidden")):
+        with offline_network("network forbidden"):
             self.build()
             self.assertTrue(graph.search(self.c,self.graph,"blue comet")["results"])
 

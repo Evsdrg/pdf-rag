@@ -100,6 +100,13 @@ def page_error(page: int, total: int):
                                 details={"page": page, "total_pages": total})
 
 
+_IS_WINDOWS = os.name == "nt"
+# Windows cannot replace a file while PyMuPDF holds its handle; buffer normal
+# datasheets into memory once and release the source handle, while bounding RAM
+# for very large books/manuals.
+_WIN_MEMORY_PDF_BYTES = 32 * 1024 * 1024
+
+
 class Reader:
     def __init__(self, file: str, expected_md5: str = ""):
         self.file = file
@@ -118,12 +125,15 @@ class Reader:
                 self.md = _cached((self.revision, "md"), lambda: doc_utils.md_pages(self.full))
                 self.total = len(self.md)
             else:
-                if os.name == "nt":
-                    # Windows cannot replace a file while PyMuPDF holds its
-                    # handle, so read the bytes once and release the source.
+                if _IS_WINDOWS:
+                    # Read bounded PDFs once so Windows does not keep the source
+                    # file locked while pages are read or replaced.
+                    data = None
                     with open(self.full, "rb") as stream:
-                        data = stream.read()
-                    self.doc = doc_utils.open_pdf_bytes(data)
+                        if os.fstat(stream.fileno()).st_size <= _WIN_MEMORY_PDF_BYTES:
+                            data = stream.read()
+                    self.doc = (doc_utils.open_pdf_bytes(data) if data is not None
+                                else doc_utils.open_pdf(self.full))
                 else:
                     self.doc = doc_utils.open_pdf(self.full)
                 if self.doc.needs_pass:

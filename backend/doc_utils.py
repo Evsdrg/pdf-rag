@@ -15,6 +15,9 @@ from pathlib import Path
 from . import config, fs_compat, index_profile
 
 
+_IS_WINDOWS = os.name == "nt"
+
+
 def _clear_exception_frames(error) -> None:
     """Drop references held by an exception traceback before re-raising.
 
@@ -48,18 +51,15 @@ def open_pdf(path):
     try:
         return pymupdf.open(str(path))
     except Exception as error:
-        _clear_exception_frames(error)
+        if _IS_WINDOWS:
+            _clear_exception_frames(error)
         raise
 
 
 def open_pdf_bytes(data: bytes):
     """Open PDF bytes in memory, so the source file is not locked on Windows."""
     import pymupdf
-    try:
-        return pymupdf.open(stream=data, filetype="pdf")
-    except Exception as error:
-        _clear_exception_frames(error)
-        raise
+    return pymupdf.open(stream=data, filetype="pdf")
 
 
 def resolve_under(root: str, rel: str) -> str:

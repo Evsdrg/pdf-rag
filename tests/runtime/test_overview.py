@@ -1,7 +1,6 @@
 """Bounded local overview with isolated sources, no external network."""
 import json
 import os
-import socket
 import tempfile
 import time
 import unittest
@@ -15,7 +14,7 @@ from fastapi.testclient import TestClient
 from lancedb.index import FTS
 
 from backend import config, index_profile, ingest_lock, library, overview, provider_service
-from tests.fixtures import integration
+from tests.fixtures import integration, offline_network
 
 
 @integration
@@ -33,7 +32,7 @@ class OverviewTest(unittest.TestCase):
         self.enterContext(patch.object(overview, '_cached', None))
         self.enterContext(patch.object(overview, 'STATE_PATH', self.root / 'run_state.json'))
         self.enterContext(patch.object(ingest_lock, 'LOCK_FILE', self.root / 'ingest.lock'))
-        self.enterContext(patch.object(socket.socket, 'connect', side_effect=AssertionError('network forbidden')))
+        self.enterContext(offline_network('network forbidden'))
         self.enterContext(patch.object(library, '_arrow_bytes', side_effect=AssertionError('vector scan forbidden')))
         # Provider metadata is local-only; test the actual registry separately.
         self.enterContext(patch.object(provider_service, 'list_providers', return_value={
@@ -182,8 +181,7 @@ class OverviewTest(unittest.TestCase):
 
     def test_actual_app_exposes_overview_contract_and_current_task_state(self):
         from backend import main
-        with patch.object(main, "STATE_FILE", overview.STATE_PATH):
-            client = TestClient(main.app)
+        with patch.object(main, "STATE_FILE", overview.STATE_PATH), TestClient(main.app) as client:
             result = client.get("/api/overview")
             self.assertEqual(result.status_code, 200, result.text)
             self.assertEqual(result.json()["schema_version"], 1)

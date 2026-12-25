@@ -3,6 +3,7 @@ import errno
 import hashlib
 import ntpath
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -19,8 +20,7 @@ from backend import (
     ingest_lock,
     library,
 )
-from tests.fixtures import REPO_ROOT
-from tests.fixtures import integration
+from tests.fixtures import REPO_ROOT, integration, offline_network
 
 
 class PortablePaths(unittest.TestCase):
@@ -188,6 +188,80 @@ class EvidenceChangeTime(unittest.TestCase):
                 with self.assertRaises(agent_documents.SourceChanged):
                     agent_api.read_page("guide.md", 1, expected_md5=expected)
                 self.assertIn("5.0", agent_api.read_page("guide.md", 1)["text"])
+
+
+class WindowsOfflineAndPdfGuards(unittest.TestCase):
+    def test_offline_network_allows_fallback_socketpair_but_blocks_loopback_tcp(self):
+        with offline_network("blocked") as denied:
+            # Simulates Windows ProactorEventLoop self-pipe (loopback TCP socketpair).
+            left, right = socket._fallback_socketpair()
+            try:
+                left.sendall(b"x")
+                self.assertEqual(right.recv(1), b"x")
+            finally:
+                left.close()
+                right.close()
+            self.assertEqual(denied, [])
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                with self.assertRaisesRegex(AssertionError, "blocked"):
+                    sock.connect(("127.0.0.1", 9))
+                with self.assertRaisesRegex(AssertionError, "blocked"):
+                    sock.connect_ex(("127.0.0.1", 9))
+            with self.assertRaisesRegex(AssertionError, "blocked"):
+                socket.create_connection(("127.0.0.1", 9), timeout=0.1)
+            self.assertEqual(len(denied), 3)
+
+    def test_windows_reader_bounds_in_memory_pdf_buffering(self):
+        import pymupdf
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            pdf = root / "sample.pdf"
+            with pymupdf.open() as doc:
+                doc.new_page().insert_text((72, 72), "Hello Windows")
+                doc.save(pdf)
+            with patch.multiple(config, PDF_ROOT=str(root), EXTERNAL_ROOT=str(root.parent / "external-unused")), \
+                    patch.object(agent_documents, "_IS_WINDOWS", True):
+                with patch.object(doc_utils, "open_pdf_bytes", wraps=doc_utils.open_pdf_bytes) as mem_open, \
+                        patch.object(doc_utils, "open_pdf", wraps=doc_utils.open_pdf) as path_open:
+                    with agent_documents.Reader("sample.pdf") as reader:
+                        self.assertIn("Hello Windows", reader.page(1)["text"])
+                    mem_open.assert_called_once()
+                    path_open.assert_not_called()
+                with patch.object(agent_documents, "_WIN_MEMORY_PDF_BYTES", 1), \
+                        patch.object(doc_utils, "open_pdf_bytes", wraps=doc_utils.open_pdf_bytes) as mem_open, \
+                        patch.object(doc_utils, "open_pdf", wraps=doc_utils.open_pdf) as path_open:
+                    with agent_documents.Reader("sample.pdf") as reader:
+                        self.assertIn("Hello Windows", reader.page(1)["text"])
+                    mem_open.assert_not_called()
+                    path_open.assert_called_once()
+
+    def test_open_pdf_clears_exception_frames_only_on_windows(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bad = Path(folder) / "bad.pdf"
+            bad.write_bytes(b"not a pdf")
+            with patch.object(doc_utils, "_clear_exception_frames", wraps=doc_utils._clear_exception_frames) as clear:
+                with patch.object(doc_utils, "_IS_WINDOWS", False):
+                    try:
+                        doc_utils.open_pdf(bad)
+                    except Exception as posix_err:
+                        # Catch directly (assertRaises strips __traceback__ on exit)
+                        # and verify inner pymupdf frames remain intact on POSIX.
+                        self.assertIsNotNone(posix_err.__traceback__)
+                        self.assertIsNotNone(posix_err.__traceback__.tb_next)
+                        self.assertIsNotNone(posix_err.__traceback__.tb_next.tb_next)
+                    else:
+                        self.fail("open_pdf unexpectedly accepted non-PDF bytes")
+                    clear.assert_not_called()
+                with patch.object(doc_utils, "_IS_WINDOWS", True):
+                    try:
+                        doc_utils.open_pdf(bad)
+                    except Exception as win_err:
+                        # Inner pymupdf frames were cleared before re-raising.
+                        self.assertIsNotNone(win_err.__traceback__)
+                        self.assertIsNone(win_err.__traceback__.tb_next)
+                    else:
+                        self.fail("open_pdf unexpectedly accepted non-PDF bytes")
+                    clear.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -15,10 +15,9 @@ import unittest
 from unittest.mock import patch
 from backend import books, books_exact as exact
 from backend.books_sidecar import SidecarError, build_sidecar
-from tests.fixtures import requires_books_source
 from decimal import Decimal
 from backend import books_quantity as q, books_sidecar
-from tests.fixtures import integration
+from tests.fixtures import integration, offline_network, requires_books_source
 
 
 # books_exact
@@ -237,7 +236,7 @@ class ExactTests(unittest.TestCase):
     @requires_books_source
     def test_no_network_model_call_path(self):
         self.index("a","analog/a.txt","TPS55289-Q1")
-        with patch("socket.socket.connect",side_effect=AssertionError("network denied")), \
+        with offline_network("network denied"), \
              patch("socket.getaddrinfo",side_effect=AssertionError("DNS denied")):
             exact.build(self.c,self.side)
             self.assertEqual(len(self.query("TPS55289-Q1")["results"]),1)
@@ -423,8 +422,7 @@ class SidecarTests(unittest.TestCase):
         self.assertEqual(json.loads(plain.stdout),books.search(self.c,"voltage",root_id="a"))
         bad=subprocess.run(prefix+["search","voltage","--concept","voltage"],capture_output=True,text=True)
         self.assertEqual(bad.returncode,2)
-        with patch("socket.create_connection",side_effect=AssertionError("network forbidden")), \
-                patch("socket.socket.connect",side_effect=AssertionError("network forbidden")):
+        with offline_network("network forbidden"):
             q.build(self.c,self.side)
             self.assertTrue(q.search(self.c,self.side,"voltage",request())["matches"])
 

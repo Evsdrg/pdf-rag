@@ -13,7 +13,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import socket
 import tempfile
 import time
 from urllib.parse import urlencode
@@ -111,7 +110,7 @@ def isolated_full(root: Path):
     """No real deployment data/config/credentials/upstream are touched."""
     from unittest.mock import patch
     from backend import config, ingest, library, search_cache
-    from tests.fixtures import override_config
+    from tests.fixtures import offline_network, override_config
 
     internal, external, index = root / "manuals", root / "external", root / "index.lance"
     for folder in (internal, external):
@@ -130,21 +129,8 @@ def isolated_full(root: Path):
                                              embed_workers=1, embed_base_url="http://127.0.0.1:9",
                                              ocr_url="http://127.0.0.1:9/ocr"))
         # No outbound HTTP even if a future code change tries to contact a model.
-        # Loopback stays available for Windows asyncio's socketpair self-pipe.
-        loopback = {"127.0.0.1", "::1", "localhost"}
-        real_connect, real_connect_ex = socket.socket.connect, socket.socket.connect_ex
-
-        def guarded(original):
-            def call(sock, address, *args, **kwargs):
-                local = (isinstance(address, tuple) and bool(address)
-                         and str(address[0]).strip("[]").lower() in loopback)
-                if local:
-                    return original(sock, address, *args, **kwargs)
-                raise AssertionError("NETWORK_DENIED")
-            return call
-
-        stack.enter_context(patch.object(socket.socket, "connect", guarded(real_connect)))
-        stack.enter_context(patch.object(socket.socket, "connect_ex", guarded(real_connect_ex)))
+        # Loopback stays available only inside socket.socketpair() for Windows asyncio.
+        stack.enter_context(offline_network("NETWORK_DENIED"))
         try:
             yield internal, index
         finally:

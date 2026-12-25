@@ -2,7 +2,6 @@
 from contextlib import closing
 import json
 import os
-import socket
 import sqlite3
 from pathlib import Path
 import tempfile
@@ -13,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from backend import books, books_exact, books_quantity, graph_sidecar, collection_routes, collection_service
-from tests.fixtures import integration, requires_books_source
+from tests.fixtures import integration, offline_network, requires_books_source
 
 
 @integration
@@ -199,7 +198,7 @@ class CollectionWebTests(unittest.TestCase):
         before = alpha.database.read_bytes(), graph.read_bytes(), quantity.read_bytes()
         with patch.dict(os.environ, {collection_service.SIDECARS_ENV: json.dumps(
                 {"alpha": {"quantity": str(quantity), "graph": str(graph)}})}):
-            with patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")):
+            with offline_network("network forbidden"):
                 status = self.client.get(self.url("/alpha/status"))
                 self.assertIn("quantity", status.json()["capabilities"])
                 self.assertIn("graph", status.json()["capabilities"])

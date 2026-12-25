@@ -13,8 +13,7 @@ import subprocess
 import sys
 import unittest
 from backend import books, document_contract
-from tests.fixtures import requires_books_source
-from tests.fixtures import integration
+from tests.fixtures import integration, offline_network, requires_books_source
 
 
 @integration
@@ -231,7 +230,7 @@ class BooksTests(unittest.TestCase):
             self.assertEqual([row["file"] for row in page["results"]], paths[3:])
             scan.reset_mock()
             books.index_root(self.c, "a", after=paths[-1])
-            self.assertNotIn(self.a/"A", [Path(c.args[0]) for c in scan.call_args_list])
+            self.assertNotIn((self.a / "A").resolve(), [Path(c.args[0]).resolve() for c in scan.call_args_list])
             (self.a/paths[2]).unlink()
             with self.assertRaises(books.BooksError):
                 books.index_root(self.c, "a", after=paths[2])
@@ -302,7 +301,7 @@ class BooksTests(unittest.TestCase):
         read=subprocess.run(base+["read","--doc-id",hit["doc_id"],"--block-id",hit["block_id"],
                          "--expected-version",hit["version_id"]],capture_output=True,text=True,check=True)
         self.assertIn("Asteria",json.loads(read.stdout)["text"])
-        with patch("socket.create_connection",side_effect=AssertionError("network forbidden")), patch("socket.socket.connect",side_effect=AssertionError("network forbidden")):
+        with offline_network("network forbidden"):
             self.assertTrue(books.search(self.c,"Asteria")["results"])
             self.assertEqual(books.index_file(self.c,"a","Fiction/book.txt")["status"],"unchanged")
             self.write(self.a,"Fiction/book.txt","New Asteria phrase.")

@@ -1,7 +1,6 @@
 """Offline coverage for source namespaces, bounded deployment options, and adapter ownership."""
 import hashlib
 import os
-import socket
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -21,6 +20,7 @@ from backend.providers.base import ProviderRequestError
 from backend.providers.settings import lcsc_options
 from backend.providers import registry as registry_module
 from backend.providers.registry import ProviderSpec, create_configured_registry, validate_deployment_options
+from tests.fixtures import offline_network
 
 
 class OtherArchiveProvider(Provider):
@@ -101,7 +101,7 @@ class ProviderArchitectureTest(unittest.TestCase):
         with patch.object(config, 'LCSC_ENABLED', False), patch.object(config, 'ADMIN_TOKEN', 'fixture-secret'), \
              patch.dict(os.environ, {'LCSC_TIMEOUT_SECONDS': '9.5'}), \
              patch.object(provider_service, '_REGISTRY', None), \
-             patch.object(socket.socket, 'connect', side_effect=AssertionError('网络禁止')), \
+             offline_network('网络禁止'), \
              patch.object(library, 'get_table', side_effect=AssertionError('禁止扫描本地库')):
             with TestClient(app) as client:
                 response = client.get('/api/providers/plugins')

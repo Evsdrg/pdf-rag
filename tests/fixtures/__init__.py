@@ -2,6 +2,7 @@
 import contextlib
 import os
 import socket
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -10,6 +11,7 @@ from backend import config
 
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_SOCKETPAIR_STATE = threading.local()
 
 
 def is_loopback(address) -> bool:
@@ -20,39 +22,60 @@ def is_loopback(address) -> bool:
 
 @contextlib.contextmanager
 def offline_network(message="network forbidden"):
-    """Fail outbound connections while allowing loopback socketpairs.
+    """Fail TCP/UDP connections (including loopback) except inside socketpair().
 
     Windows asyncio's ProactorEventLoop implements its self-pipe with
     socket.socketpair(), which falls back to a loopback TCP connection there.
-    Rejecting that connection breaks TestClient, asyncio.run and lancedb on
-    Windows, so only non-loopback destinations are denied.
+    Allowing loopback strictly during socket.socketpair() keeps TestClient and
+    asyncio.run working on Windows while still rejecting accidental calls to
+    local services such as http://127.0.0.1:9 or http://127.0.0.1:11434.
     """
     denied = []
     real_connect = socket.socket.connect
     real_connect_ex = socket.socket.connect_ex
-    real_create_connection = socket.create_connection
+    real_socketpair = socket.socketpair
+    real_fallback_socketpair = getattr(socket, "_fallback_socketpair", None)
+
+    def wrap_socketpair(original):
+        def guarded_socketpair(*args, **kwargs):
+            depth = getattr(_SOCKETPAIR_STATE, "depth", 0)
+            _SOCKETPAIR_STATE.depth = depth + 1
+            try:
+                return original(*args, **kwargs)
+            finally:
+                _SOCKETPAIR_STATE.depth = depth
+        return guarded_socketpair
+
+    def allowed(sock, address) -> bool:
+        if sock.family not in (socket.AF_INET, socket.AF_INET6):
+            return True
+        return getattr(_SOCKETPAIR_STATE, "depth", 0) > 0 and is_loopback(address)
 
     def guarded_connect(sock, address, *args, **kwargs):
-        if is_loopback(address):
+        if allowed(sock, address):
             return real_connect(sock, address, *args, **kwargs)
         denied.append(address)
         raise AssertionError(message)
 
     def guarded_connect_ex(sock, address, *args, **kwargs):
-        if is_loopback(address):
+        if allowed(sock, address):
             return real_connect_ex(sock, address, *args, **kwargs)
         denied.append(address)
         raise AssertionError(message)
 
     def guarded_create_connection(address, *args, **kwargs):
-        if is_loopback(address):
-            return real_create_connection(address, *args, **kwargs)
         denied.append(address)
         raise AssertionError(message)
 
-    with patch.object(socket.socket, "connect", guarded_connect), \
-            patch.object(socket.socket, "connect_ex", guarded_connect_ex), \
-            patch.object(socket, "create_connection", guarded_create_connection):
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patch.object(socket, "socketpair", wrap_socketpair(real_socketpair)))
+        if real_fallback_socketpair is not None:
+            stack.enter_context(
+                patch.object(socket, "_fallback_socketpair", wrap_socketpair(real_fallback_socketpair))
+            )
+        stack.enter_context(patch.object(socket.socket, "connect", guarded_connect))
+        stack.enter_context(patch.object(socket.socket, "connect_ex", guarded_connect_ex))
+        stack.enter_context(patch.object(socket, "create_connection", guarded_create_connection))
         yield denied
 
 

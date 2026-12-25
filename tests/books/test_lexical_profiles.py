@@ -12,9 +12,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from backend import books, books_lexicon
-from tests.fixtures import requires_books_source, REPO_ROOT
+from tests.fixtures import integration, offline_network, requires_books_source, REPO_ROOT
 import random
-from tests.fixtures import integration
 
 
 # books_natural_profile
@@ -188,8 +187,7 @@ class NaturalProfileTests(unittest.TestCase):
         self.assertFalse((self.f.path/"db-words").exists())
 
     def test_natural_and_dictionary_are_offline(self):
-        with patch("socket.socket.connect", side_effect=AssertionError("unexpected network")), \
-             patch("socket.socket.connect_ex", side_effect=AssertionError("unexpected network")):
+        with offline_network("unexpected network"):
             c = self.f.index("words")
             result = books.search(c, "自然语言 missing", category=["literature"], match="natural")
             h = result["results"][0]

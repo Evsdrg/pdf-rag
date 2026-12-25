@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import socket
 import sys
 import tempfile
 import unittest
@@ -13,7 +12,7 @@ from unittest.mock import patch
 import lancedb
 import pymupdf as fitz
 from backend import config, index_profile, library, vecstore
-from tests.fixtures import integration
+from tests.fixtures import integration, offline_network
 
 
 @integration
@@ -29,23 +28,38 @@ class FTSOnlyIntegration(unittest.TestCase):
         deny = self.root / "deny"
         deny.mkdir()
         # Also imported by spawned extraction workers; leave Unix IPC alone.
-        # Windows asyncio's self-pipe uses a loopback socketpair, so loopback
-        # stays reachable while every external destination is denied.
+        # Windows asyncio's self-pipe uses socket.socketpair(); permit loopback
+        # strictly inside socketpair() while denying every other TCP/UDP target.
         (deny / "sitecustomize.py").write_text(
-            """import socket
+            """import socket, threading
 _orig_connect=socket.socket.connect
 _orig_connect_ex=socket.socket.connect_ex
+_orig_socketpair=socket.socketpair
+_orig_fallback=getattr(socket, "_fallback_socketpair", None)
 _LOOPBACK={"127.0.0.1", "::1", "localhost"}
+_STATE=threading.local()
 def _loopback(address):
     return isinstance(address, tuple) and bool(address) and str(address[0]).strip("[]").lower() in _LOOPBACK
+def _wrap_pair(fn):
+    def call(*args, **kwargs):
+        depth=getattr(_STATE, "depth", 0)
+        _STATE.depth=depth+1
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _STATE.depth=depth
+    return call
 def guarded_connect(self, address):
-    if self.family in (socket.AF_INET, socket.AF_INET6) and not _loopback(address):
+    if self.family in (socket.AF_INET, socket.AF_INET6) and not (getattr(_STATE, "depth", 0) > 0 and _loopback(address)):
         raise AssertionError("TEST_NETWORK_DENIED")
     return _orig_connect(self, address)
 def guarded_connect_ex(self, address):
-    if self.family in (socket.AF_INET, socket.AF_INET6) and not _loopback(address):
+    if self.family in (socket.AF_INET, socket.AF_INET6) and not (getattr(_STATE, "depth", 0) > 0 and _loopback(address)):
         raise AssertionError("TEST_NETWORK_DENIED")
     return _orig_connect_ex(self, address)
+socket.socketpair=_wrap_pair(_orig_socketpair)
+if _orig_fallback is not None:
+    socket._fallback_socketpair=_wrap_pair(_orig_fallback)
 socket.socket.connect=guarded_connect
 socket.socket.connect_ex=guarded_connect_ex
 """, encoding="utf-8")
@@ -93,28 +107,13 @@ socket.socket.connect_ex=guarded_connect_ex
         from backend import ingest
         self.md(name, text)
         source = self.pdf / name
-        attempts = []
-        original_connect = socket.socket.connect
-        original_connect_ex = socket.socket.connect_ex
-
-        def guarded(original):
-            def call(sock, address):
-                loopback = (isinstance(address, tuple) and bool(address)
-                            and str(address[0]).strip("[]").lower() in {"127.0.0.1", "::1", "localhost"})
-                if sock.family in (socket.AF_INET, socket.AF_INET6) and not loopback:
-                    attempts.append(address)
-                    raise AssertionError("TEST_NETWORK_DENIED")
-                return original(sock, address)
-            return call
-
         with ExitStack() as stack:
             stack.enter_context(patch.dict(os.environ, {"INDEX_PROFILE": "fts_only"}))
             stack.enter_context(patch.multiple(config, PDF_ROOT=str(self.pdf), DB_PATH=str(self.db_path),
                                                EXTERNAL_ROOT=str(self.root / "external"), EXTERNAL_ROOTS_JSON="{}",
                                                SETTINGS_FILE=self.repo / "data" / "settings.json",
                                                _loaded=False, _overrides={}))
-            stack.enter_context(patch.object(socket.socket, "connect", guarded(original_connect)))
-            stack.enter_context(patch.object(socket.socket, "connect_ex", guarded(original_connect_ex)))
+            attempts = stack.enter_context(offline_network("TEST_NETWORK_DENIED"))
             db = lancedb.connect(str(self.db_path))
             self.assertTrue(index_profile.prepare_write(db))
             digest = ingest.file_md5(source)

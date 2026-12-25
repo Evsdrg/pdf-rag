@@ -85,7 +85,7 @@ class AtomicConfigTest(unittest.TestCase):
                 self.assertEqual(config.SETTINGS_FILE.read_bytes(), before)
 
     def test_io_failure_does_not_publish_new_values(self):
-        with patch.object(Path, 'replace', side_effect=OSError('fixture error')):
+        with patch.object(config.fs_compat, 'replace', side_effect=OSError('fixture error')):
             with self.assertRaises(OSError):
                 config.set_many({'rrf_k': 42})
         self.assertEqual(config.get('rrf_k'), 60)

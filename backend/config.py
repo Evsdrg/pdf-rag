@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
+from . import fs_compat
 from .cpu_capacity import default_extract_workers
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -518,7 +519,7 @@ def _commit(values: dict) -> None:
         tmp = SETTINGS_FILE.with_suffix(".json.tmp")
         try:
             tmp.write_text(json.dumps(values, ensure_ascii=False, indent=1, allow_nan=False), encoding="utf-8")
-            tmp.replace(SETTINGS_FILE)
+            fs_compat.replace(tmp, SETTINGS_FILE)
         finally:
             tmp.unlink(missing_ok=True)
     else:
