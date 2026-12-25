@@ -8,6 +8,7 @@ import { useMessage } from 'naive-ui'
 import { useRoute, useRouter } from 'vue-router'
 import { docLabel, getCategoryInfo, categoryOptions, parseExactFiles, searchDocs, searchMessages, searchOptions, pdfUrl } from '../api'
 import type { SearchHit, SearchResponse, SearchDetail } from '../api'
+import { appendSearchHistory, readSearchHistory } from '../searchHistory'
 import { useSearchProfile } from '../composables/useSearchProfile'
 import PageDrawer from '../components/PageDrawer.vue'
 import StructuredEvidence from '../components/StructuredEvidence.vue'
@@ -43,7 +44,7 @@ const categoryWarning = ref('')
 const fileFilter = ref('')
 const manufacturer = ref('')
 const exactFiles = computed(() => parseExactFiles(route.query.files))
-const history = ref<string[]>(JSON.parse(localStorage.getItem('search_history') || '[]'))
+const history = ref<string[]>(readSearchHistory())
 
 /** 读页抽屉的目标(翻页/加载由 PageDrawer 自己负责) */
 const viewer = shallowRef<{ file: string; page: number; expectedMd5?: string | null } | null>(null)
@@ -133,9 +134,7 @@ function setExactFiles(files?: string[]) {
 }
 
 function pushHistory(query: string) {
-  const h = [query, ...history.value.filter((x) => x !== query)].slice(0, 10)
-  history.value = h
-  localStorage.setItem('search_history', JSON.stringify(h))
+  history.value = appendSearchHistory(history.value, query)
 }
 
 async function run(query?: string) {
@@ -372,7 +371,7 @@ function fileBase(file: string) {
 </template>
 
 <style scoped>
-.diagnostics { color: #f9e2af; margin: 0; font-size: 13px; }
+.diagnostics { color: var(--rag-warning); margin: 0; font-size: 13px; }
 .timing-summary { color: var(--rag-muted); margin: -6px 0 0; font-size: 12px; line-height: 1.5; }
 .timing-note { display: block; color: var(--rag-muted); font-size: 11px; }
 .row {

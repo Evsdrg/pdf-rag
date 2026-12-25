@@ -38,13 +38,13 @@ defineProps<{ hit: SearchHit }>()
 </template>
 
 <style scoped>
-.evidence { margin-top: 10px; font-size: 12px; color: #a6adc8; border-top: 1px solid #313244; padding-top: 8px; }
+.evidence { margin-top: 10px; font-size: 12px; color: var(--rag-muted); border-top: 1px solid var(--rag-border); padding-top: 8px; }
 .evidence summary { cursor: pointer; }
 .trace { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 8px; }
-.note { color: #9399b2; margin: 6px 0; }
+.note { color: var(--rag-muted); margin: 6px 0; }
 .trace .note { width: 100%; margin-top: 0; }
-.trace a { color: #89b4fa; }
+.trace a { color: var(--rag-accent); }
 .facts { overflow-x: auto; }
 .facts table { border-collapse: collapse; width: 100%; text-align: left; }
-.facts th, .facts td { border: 1px solid #45475a; padding: 6px; vertical-align: top; white-space: pre-wrap; }
+.facts th, .facts td { border: 1px solid var(--rag-border); padding: 6px; vertical-align: top; white-space: pre-wrap; }
 </style>

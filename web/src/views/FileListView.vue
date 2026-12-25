@@ -170,7 +170,7 @@ const columns = computed<DataTableColumns<Row>>(() => [
       const aliases = r.manufacturer_aliases?.join('、')
       if (!names && !aliases) return model
       return h('div', [model, h('div', {
-        style: 'color: #a6adc8; font-size: 12px', title: aliases ? `别名：${aliases}` : undefined,
+        style: 'color: var(--rag-muted); font-size: 12px', title: aliases ? `别名：${aliases}` : undefined,
       }, names || aliases)])
     },
   },
@@ -302,6 +302,6 @@ const columns = computed<DataTableColumns<Row>>(() => [
 }
 .muted { color: var(--rag-muted); }
 .small { font-size: 12px; }
-.ok { color: #a6e3a1; font-size: 12.5px; }
+.ok { color: var(--rag-success); font-size: 12.5px; }
 .gap { margin: 12px 0; }
 </style>

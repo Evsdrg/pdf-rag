@@ -175,7 +175,7 @@ const histCols: DataTableColumns<HistoryRow> = [
 .skip {
   font-family: Consolas, monospace;
   font-size: 12px;
-  color: #f9a8a8;
+  color: var(--rag-error);
   margin: 4px 0;
 }
 .hint {
@@ -187,7 +187,7 @@ const histCols: DataTableColumns<HistoryRow> = [
   line-height: 1.7;
 }
 :deep(.row-on td) {
-  background: rgba(137, 180, 250, 0.06);
+  background: var(--rag-accent-soft);
 }
 .empty {
   padding: 60px 0;

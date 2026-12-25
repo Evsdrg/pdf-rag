@@ -1,16 +1,21 @@
-import { computed, onMounted, ref, shallowRef } from 'vue'
+import { computed, onMounted, onScopeDispose, ref, shallowRef } from 'vue'
 import { useMessage } from 'naive-ui'
-import { getConfig, resetConfig, saveConfig, type ConfigPayload } from '../api'
+import { getConfig, resetConfig, saveConfig, type ConfigPayload } from '../api.ts'
 
 export type SettingValue = number | boolean | string
+export interface SettingsNotifier {
+  success(content: string): void
+  error(content: string): void
+}
 
-export function useSettings() {
-  const message = useMessage()
+export function useSettings(notifier?: SettingsNotifier, autoMount = true) {
+  const message = notifier ?? useMessage()
   const payload = ref<ConfigPayload | null>(null)
   const draft = ref<Record<string, SettingValue>>({})
   const loading = shallowRef(false)
   const saving = shallowRef(false)
   const error = shallowRef('')
+  let inFlight: AbortController | null = null
   const specs = computed(() => payload.value?.specs ?? {})
   const dirtyNames = computed(() => Object.keys(draft.value).filter((name) =>
     specs.value[name] && draft.value[name] !== specs.value[name].value))
@@ -24,15 +29,24 @@ export function useSettings() {
   }
 
   async function load() {
+    inFlight?.abort()
+    const controller = new AbortController()
+    inFlight = controller
     loading.value = true
     error.value = ''
     try {
-      payload.value = await getConfig()
+      const data = await getConfig(controller.signal)
+      if (inFlight !== controller || controller.signal.aborted) return
+      payload.value = data
       revert()
     } catch (cause) {
+      if (inFlight !== controller || controller.signal.aborted) return
       error.value = (cause as Error).message
     } finally {
-      loading.value = false
+      if (inFlight === controller) {
+        loading.value = false
+        inFlight = null
+      }
     }
   }
 
@@ -72,6 +86,10 @@ export function useSettings() {
     }
   }
 
-  onMounted(load)
+  onScopeDispose(() => {
+    inFlight?.abort()
+    inFlight = null
+  })
+  if (autoMount) onMounted(load)
   return { payload, specs, draft, loading, saving, error, dirtyNames, update, revert, load, save, reset }
 }

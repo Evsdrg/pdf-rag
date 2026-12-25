@@ -192,12 +192,12 @@ function showRender() {
 
 <style scoped>
 .page-nav { margin-bottom: 12px; }
-.page-warning { color: #f9e2af; font-size: 13px; }
-.page-text { white-space: pre-wrap; overflow-wrap: anywhere; font-family: Consolas, monospace; font-size: 12.5px; line-height: 1.7; color: #cdd6f4; max-height: 60vh; overflow: auto; }
-.advanced { border-top: 1px solid var(--rag-border, #45475a); margin-top:16px; padding-top:8px; }
+.page-warning { color: var(--rag-warning); font-size: 13px; }
+.page-text { white-space: pre-wrap; overflow-wrap: anywhere; font-family: Consolas, monospace; font-size: 12.5px; line-height: 1.7; color: var(--rag-text); background: var(--rag-surface-subtle); padding: 10px 12px; border-radius: var(--rag-radius); border: 1px solid var(--rag-border); max-height: 60vh; overflow: auto; }
+.advanced { border-top: 1px solid var(--rag-border); margin-top:16px; padding-top:8px; }
 .entry { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:8px 0; }
 .entry span { overflow-wrap:anywhere; }
-.note { font-size:12px; color:#a6adc8; }
+.note { font-size:12px; color: var(--rag-muted); }
 .batch { margin-top:12px; }
 .page-image { max-width:100%; height:auto; display:block; }
 </style>

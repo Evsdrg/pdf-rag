@@ -189,5 +189,5 @@ function select(file: string) {
 .result { margin: 8px 0; }
 .manual { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin: 6px 0; }
 .manual > span { overflow-wrap:anywhere; }
-pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:18em; overflow:auto; background:var(--rag-surface, #181825); padding:8px; }
+pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:18em; overflow:auto; background: var(--rag-surface-subtle); border: 1px solid var(--rag-border); border-radius: var(--rag-radius); padding:8px; }
 </style>

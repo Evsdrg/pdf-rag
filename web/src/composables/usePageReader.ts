@@ -61,7 +61,7 @@ export function usePageReader(target: PageTarget) {
 
   function turn(delta: number) {
     const page = current.value + delta
-    if (page < 1) return
+    if (page < 1 || (content.value?.total_pages && page > content.value.total_pages)) return
     current.value = page
     return load()
   }

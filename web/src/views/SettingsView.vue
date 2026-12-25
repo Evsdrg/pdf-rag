@@ -218,7 +218,7 @@ onBeforeRouteLeave(async () => !hasDraft.value || await confirmRisk('未保存�
 .category-heading { display: flex; justify-content: space-between; align-items: center; font-size: 14px; font-weight: 600; }
 .category-description { display: block; margin-top: 4px; color: var(--rag-muted); font-size: 11px; line-height: 1.5; }
 .selected .category-heading { color: var(--rag-accent); }
-.modified-dot { min-width: 17px; text-align: center; font-size: 10px; color: #f9e2af; }
+.modified-dot { min-width: 17px; text-align: center; font-size: 10px; color: var(--rag-warning); }
 .nav-note { margin: 18px 12px; color: var(--rag-muted); font-size: 11px; line-height: 1.8; }
 .settings-content { min-width: 0; border: 1px solid var(--rag-border); border-radius: var(--rag-radius); background: var(--rag-surface); padding: 24px; }
 .section-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 18px; }

@@ -208,7 +208,7 @@ const eta = computed(() => {
 .stat b {
   display: block;
   font-size: 20px;
-  color: #f9e2af;
+  color: var(--rag-warning);
 }
 .stat span {
   font-size: 11px;
@@ -217,7 +217,7 @@ const eta = computed(() => {
 .current {
   font-family: Consolas, monospace;
   font-size: 13px;
-  color: #a6e3a1;
+  color: var(--rag-success);
   word-break: break-all;
   margin: 8px 0;
 }

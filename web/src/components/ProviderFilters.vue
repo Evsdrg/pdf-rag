@@ -68,8 +68,8 @@ const parameters = computed(() => props.facets?.params.map(({ code, name, values
 
 <style scoped>
 .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 10px 14px; }
-.fields > div { min-width: 0; color: #a6adc8; font-size: 13px; line-height: 2; }
+.fields > div { min-width: 0; color: var(--rag-muted); font-size: 13px; line-height: 2; }
 .prices { display: flex; align-items: center; gap: 8px; }
-.hint { font-size: 12px; color: #a6adc8; }
+.hint { font-size: 12px; color: var(--rag-muted); }
 @media (min-width: 1050px) { .params { grid-column: span 2; } }
 </style>

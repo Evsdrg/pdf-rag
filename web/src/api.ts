@@ -499,31 +499,44 @@ export function categoryOptions(data: CategoriesResponse) {
 // 这里保留最近一次成功结果:再次进入先用旧值立即渲染,同时后台刷新覆盖。
 // 只用于"可容忍短暂陈旧"的只读列表;检索/读页等强时效请求不走缓存。
 const swr = new Map<string, { at: number; value: unknown }>()
+const swrInFlight = new Map<string, Promise<unknown>>()
 const SWR_TTL_MS = 5 * 60 * 1000
 
 /**
  * 先交付缓存的旧值(若有),再后台刷新并回调新值。
- * 无缓存时等待请求完成;TTL 内且已有缓存则不再发请求。
+ * 无缓存时等待请求完成;TTL 内且已有缓存则不再发请求;并发同 key 复用在途请求。
  */
 export function getSWR<T>(
   key: string,
   fetcher: () => Promise<T>,
   onFresh: (v: T) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (signal?.aborted) return Promise.resolve()
   const hit = swr.get(key)
   if (hit) {
     onFresh(hit.value as T)                       // 先给旧值,页面立即可用
     if (Date.now() - hit.at < SWR_TTL_MS) return Promise.resolve()
   }
-  return fetcher().then((v) => {
-    swr.set(key, { at: Date.now(), value: v })
-    onFresh(v)
+  let pending = swrInFlight.get(key) as Promise<T> | undefined
+  if (!pending) {
+    pending = fetcher().then((v) => {
+      swr.set(key, { at: Date.now(), value: v })
+      return v
+    }).finally(() => {
+      if (swrInFlight.get(key) === pending) swrInFlight.delete(key)
+    })
+    swrInFlight.set(key, pending)
+  }
+  return pending.then((v) => {
+    if (!signal?.aborted) onFresh(v)
   })
 }
 
 /** 手动失效(ingest 完成、主动刷新时用) */
 export function invalidateSWR(prefix = '') {
   for (const k of [...swr.keys()]) if (k.startsWith(prefix)) swr.delete(k)
+  for (const k of [...swrInFlight.keys()]) if (k.startsWith(prefix)) swrInFlight.delete(k)
 }
 
 /** 路由既接受手册关联页的 JSON 数组，也接受重复的 files 参数。仅缺省表示不限。 */
@@ -725,7 +738,7 @@ export const getExtractReport = (limit = 200) =>
 /** 本地 OCR 服务状态 */
 export const getOcrHealth = () => get<OcrHealth>('/ocr/health')
 
-export const getConfig = () => get<ConfigPayload>('/config')
+export const getConfig = (signal?: AbortSignal) => get<ConfigPayload>('/config', signal)
 export const saveConfig = (values: Record<string, unknown>) =>
   put<{ ok: boolean; specs: Record<string, ConfigSpec> }>('/config', { values })
 export const resetConfig = (names?: string[]) =>

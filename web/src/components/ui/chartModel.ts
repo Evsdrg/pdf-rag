@@ -42,14 +42,17 @@ export function buildChartOption(spec: RagChartSpec, palette: Record<string,stri
   const horizontal = spec.kind === 'horizontal-bar'
   const legend = spec.showLegend !== false
   const muted = palette['--rag-muted'] || '#acb2c4'
+  const surface = palette['--rag-surface'] || '#1e1e2c'
+  const border = palette['--rag-border'] || '#38394b'
+  const text = palette['--rag-text'] || '#e2e6f1'
   const fmt = (v:unknown) => typeof v === 'number' && Number.isFinite(v)
     ? v.toLocaleString('zh-CN',{maximumFractionDigits:2})+(spec.unit||'') : '未知'
   const categories=spec.categories.map((s,i)=>spec.incompleteLast&&i===spec.categories.length-1?s+'（进行中）':s)
   const categoryAxis={type:'category' as const,data:categories,axisLabel:{hideOverlap:true,color:muted,overflow:'truncate' as const,width:horizontal?90:undefined},inverse:horizontal}
-  const numericAxis={type:'value' as const,min:0,minInterval:spec.unit?undefined:1,axisLabel:{color:muted,formatter:(v:number)=>fmt(v)},splitLine:{lineStyle:{color:palette['--rag-border']||'#38394b',type:'dashed' as const}}}
+  const numericAxis={type:'value' as const,min:0,minInterval:spec.unit?undefined:1,axisLabel:{color:muted,formatter:(v:number)=>fmt(v)},splitLine:{lineStyle:{color:border,type:'dashed' as const}}}
   return {
     animation:false,aria:{enabled:true,label:{description:spec.description}},color:spec.series.map(s=>colorOf(s.color)),
-    tooltip:{trigger:'axis' as const, renderMode:'richText' as const, confine:true, valueFormatter:fmt},
+    tooltip:{trigger:'axis' as const, renderMode:'richText' as const, confine:true, backgroundColor:surface, borderColor:border, textStyle:{color:text}, valueFormatter:fmt},
     legend:{show:legend,top:0,textStyle:{color:muted}},
     grid:{left:8,right:10,top:legend?36:14,bottom:10,containLabel:true},
     xAxis:horizontal?numericAxis:categoryAxis,yAxis:horizontal?categoryAxis:numericAxis,
