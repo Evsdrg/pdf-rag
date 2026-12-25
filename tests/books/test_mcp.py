@@ -98,7 +98,7 @@ class LexicalMCPTests(unittest.IsolatedAsyncioTestCase):
                 for tool in tools:
                     self.assertTrue(tool.annotations.read_only_hint)
                     self.assertFalse(tool.annotations.open_world_hint)
-                    self.assertNotIn("sidecar",tool.inputSchema.get("properties",{}))
+                    self.assertNotIn("sidecar",tool.input_schema.get("properties",{}))
                 async def call(name,args):
                     r=await client.call_tool(name,args)
                     self.assertLessEqual(len(r.content[0].text.encode()),32_000)
