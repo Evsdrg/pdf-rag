@@ -201,3 +201,19 @@ class OverviewTest(unittest.TestCase):
             overview._cached = (time.monotonic() - overview.TTL_SECONDS - 1, real)
             overview.snapshot()
             self.assertEqual(sampler.call_count, 2)
+
+    def test_windows_direntry_zero_st_dev_does_not_split_volume(self):
+        # On Windows, os.DirEntry.stat(follow_symlinks=False) sets st_dev to 0
+        # while os.stat(root) returns the real NTFS volume serial number.
+        real_stat = os.stat(self.source)
+        zero_dev_stat = os.stat_result((real_stat.st_mode, 0, 0, 0, 0, 0, 10, 0, 0, 0))
+        volumes = overview.Volumes()
+        with patch.object(overview, '_IS_WINDOWS', True), \
+                patch.object(overview.os, 'stat', return_value=real_stat) as stat_call:
+            volumes.note(self.source, '内部文档')
+            volumes.note(self.source / 'existing.pdf', '内部文档', zero_dev_stat)
+            volumes.note(self.source / 'other.pdf', '外部文档/default', zero_dev_stat)
+        self.assertEqual(len(volumes.rows), 1)
+        row = next(iter(volumes.rows.values()))
+        self.assertEqual(set(row.labels), {'内部文档', '外部文档/default'})
+        self.assertEqual(stat_call.call_count, 2)

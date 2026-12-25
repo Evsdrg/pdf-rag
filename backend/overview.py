@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from . import collection_service, config, doc_utils, index_profile, ingest_lock, library, provider_service
 
 TTL_SECONDS = 60
+_IS_WINDOWS = os.name == "nt"
 MAX_ENTRIES = 100_000
 MAX_ROWS = 200_000
 MAX_ROOTS = 128
@@ -128,8 +129,16 @@ class Volumes:
 
     def note(self, path, label: str, info: os.stat_result | None = None) -> None:
         try:
-            info = info if info is not None else os.stat(path)
+            if info is None:
+                info = os.stat(path)
             device = info.st_dev
+            if device == 0 and _IS_WINDOWS:
+                # Windows os.DirEntry.stat() always sets st_dev to 0. Avoid
+                # creating a phantom device "0" when the root volume is already
+                # noted, and fall back to os.stat() only for an unnoted label.
+                if any(label in row.labels for row in self.rows.values()):
+                    return
+                device = os.stat(path).st_dev
             if device in self.rows:
                 labels = self.rows[device].labels
                 if label not in labels:
